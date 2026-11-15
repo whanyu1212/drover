@@ -1,0 +1,204 @@
+import sqlite3
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from drover.core.models import (
+    Bar,
+    BarInterval,
+    CashBalance,
+    Order,
+    OrderSide,
+    OrderStatus,
+    Position,
+    Quote,
+)
+from drover.core.store import StateStore
+
+T0 = datetime(2026, 11, 16, 15, 0, tzinfo=UTC)
+
+
+@pytest.fixture
+def db_path(tmp_path: Path) -> Path:
+    return tmp_path / "state" / "drover.db"
+
+
+@pytest.fixture
+def store(db_path: Path) -> StateStore:
+    return StateStore(db_path)
+
+
+def _bar(end: datetime, close: float = 100.0) -> Bar:
+    return Bar(
+        symbol="US.AAPL",
+        interval=BarInterval.M15,
+        end=end,
+        open=close,
+        high=close + 1,
+        low=close - 1,
+        close=close,
+        volume=1000,
+    )
+
+
+def _order(**overrides: Any) -> Order:
+    fields: dict[str, Any] = {
+        "order_id": "1",
+        "symbol": "US.AAPL",
+        "side": OrderSide.BUY,
+        "qty": 10,
+        "limit_price": 101.0,
+        "status": OrderStatus.SUBMITTED,
+        "status_code": 2,
+        "filled_qty": 0,
+        "avg_fill_price": None,
+        "ref": "evt-1:US.AAPL:0",
+        "created_at": T0,
+        "updated_at": T0,
+    }
+    fields.update(overrides)
+    return Order(**fields)
+
+
+def test_schema_created_once(db_path: Path) -> None:
+    first = StateStore(db_path)
+    first.replace_positions([Position(symbol="US.AAPL", qty=5, avg_cost=100, market_value=500)])
+    first.close()
+
+    second = StateStore(db_path)
+
+    assert second.schema_version == 2
+    assert [p.symbol for p in second.positions()] == ["US.AAPL"]
+
+
+def test_forming_bar_reported_when_closed(store: StateStore) -> None:
+    end = T0 + timedelta(minutes=15)
+
+    while_forming = store.upsert_bars([_bar(end, 100.0)], now=T0 + timedelta(minutes=10))
+    at_close = store.upsert_bars([_bar(end, 100.5)], now=end)
+    again = store.upsert_bars([_bar(end, 100.5)], now=end + timedelta(minutes=1))
+
+    assert while_forming == []
+    assert [b.close for b in at_close] == [100.5]
+    assert again == []
+    assert store.bars("US.AAPL", BarInterval.M15, 5)[0].close == 100.5
+
+
+def test_bars_oldest_first_and_limited(store: StateStore) -> None:
+    ends = [T0 + timedelta(minutes=15 * i) for i in range(4)]
+    store.upsert_bars([_bar(end, 100 + i) for i, end in enumerate(ends)], now=ends[-1])
+
+    bars = store.bars("US.AAPL", BarInterval.M15, 2)
+
+    assert [b.end for b in bars] == ends[2:]
+    assert bars[0].end.tzinfo is UTC
+
+
+def test_positions_replaced_whole(store: StateStore) -> None:
+    store.replace_positions(
+        [
+            Position(symbol="US.AAPL", qty=5, avg_cost=100, market_value=500),
+            Position(symbol="US.SPY", qty=1, avg_cost=750, market_value=750),
+        ]
+    )
+    store.replace_positions([Position(symbol="US.SPY", qty=2, avg_cost=751, market_value=1502)])
+
+    assert [(p.symbol, p.qty) for p in store.positions()] == [("US.SPY", 2)]
+
+
+def test_partial_then_full_fill(store: StateStore) -> None:
+    store.apply_orders([_order()], synced_at=T0)
+
+    first = store.apply_orders(
+        [_order(filled_qty=4, avg_fill_price=100.0, status=OrderStatus.PARTIALLY_FILLED)],
+        synced_at=T0,
+    )
+    second = store.apply_orders(
+        [_order(filled_qty=10, avg_fill_price=100.6, status=OrderStatus.FILLED)], synced_at=T0
+    )
+
+    assert [(f.qty, f.price) for f in first] == [(4, 100.0)]
+    assert [(f.qty, f.price) for f in second] == [(6, 101.0)]
+    assert [f.qty for f in store.fills()] == [4, 6]
+
+
+def test_fills_not_repeated_after_restart(db_path: Path) -> None:
+    filled = _order(filled_qty=10, avg_fill_price=100.0, status=OrderStatus.FILLED)
+    before = StateStore(db_path)
+    first = before.apply_orders([filled], synced_at=T0)
+    before.close()
+
+    after = StateStore(db_path)
+    repeat = after.apply_orders([filled], synced_at=T0)
+
+    assert [f.qty for f in first] == [10]
+    assert repeat == []
+    assert len(after.fills()) == 1
+
+
+def test_oldest_open_order_ignores_closed(store: StateStore) -> None:
+    store.apply_orders(
+        [
+            _order(order_id="old", created_at=T0, status=OrderStatus.CANCELLED, status_code=5),
+            _order(order_id="open", created_at=T0 + timedelta(hours=1)),
+        ],
+        synced_at=T0,
+    )
+
+    assert store.oldest_open_order_time() == T0 + timedelta(hours=1)
+    assert [o.order_id for o in store.orders(open_only=True)] == ["open"]
+    assert [o.order_id for o in store.orders()] == ["open", "old"]
+
+
+def test_cash_and_equity_curve(store: StateStore) -> None:
+    start = CashBalance(cash=1e6, buying_power=2e6, total_assets=1e6, market_value=0)
+    later = CashBalance(cash=9e5, buying_power=1.8e6, total_assets=1.001e6, market_value=1.01e5)
+    store.save_cash(start, T0, snapshot=True)
+    store.save_cash(later, T0 + timedelta(seconds=15), snapshot=False)
+
+    assert store.cash() == later
+    assert store.equity_points() == [(T0, 1e6)]
+    assert store.last_equity_time() == T0
+
+
+def test_quote_round_trip(store: StateStore) -> None:
+    quote = Quote(
+        symbol="US.AAPL",
+        last_price=356.27,
+        prev_close=354.88,
+        open=357.96,
+        high=360.83,
+        low=355.75,
+        volume=40_027_467,
+        ts=T0,
+    )
+    store.upsert_quotes([quote])
+
+    assert store.quote("US.AAPL") == quote
+    assert store.quote("US.TSLA") is None
+
+
+def test_upgrades_older_schema(db_path: Path) -> None:
+    """A version 1 file gains the sync table and keeps its data."""
+    store = StateStore(db_path)
+    store.replace_positions([Position(symbol="US.AAPL", qty=5, avg_cost=100, market_value=500)])
+    store.close()
+    raw = sqlite3.connect(db_path)
+    raw.executescript("DROP TABLE sync_state; PRAGMA user_version = 1;")
+    raw.close()
+
+    upgraded = StateStore(db_path)
+
+    assert upgraded.schema_version == 2
+    assert upgraded.last_order_sync() is None
+    assert [p.symbol for p in upgraded.positions()] == ["US.AAPL"]
+
+
+def test_sync_time_saved_with_orders(store: StateStore) -> None:
+    assert store.last_order_sync() is None
+
+    store.apply_orders([], synced_at=T0)
+
+    assert store.last_order_sync() == T0

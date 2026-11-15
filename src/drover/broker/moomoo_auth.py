@@ -13,7 +13,7 @@ from typing import Any
 
 import httpx
 
-from drover.broker.base import BrokerError
+from drover.broker.base import BrokerAuthError, BrokerTransportError
 
 logger = logging.getLogger(__name__)
 
@@ -24,7 +24,7 @@ DEFAULT_STORE_PATH = Path.home() / ".config" / "drover" / "moomoo_oauth.json"
 REFRESH_MARGIN_S = 300
 
 
-class MoomooAuthError(BrokerError):
+class MoomooAuthError(BrokerAuthError):
     """The moomoo login could not produce an access token."""
 
 
@@ -76,8 +76,12 @@ class MoomooTokenProvider:
                     },
                 )
         except httpx.HTTPError as err:
-            raise MoomooAuthError(f"moomoo token refresh failed in transit: {err!r}") from err
+            # The refresh token may still be good; the caller should retry later.
+            raise BrokerTransportError(f"moomoo token refresh failed in transit: {err!r}") from err
+        if response.status_code >= 500:
+            raise BrokerTransportError(f"moomoo token refresh failed: HTTP {response.status_code}")
         if response.status_code != 200:
+            # moomoo rejected the credentials: only a new browser login fixes that.
             raise MoomooAuthError(
                 f"moomoo token refresh failed: HTTP {response.status_code}; "
                 f"run `spikes/moomoo_oauth.py login` if the refresh token has expired"

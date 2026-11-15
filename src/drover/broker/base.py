@@ -19,6 +19,10 @@ class BrokerError(Exception):
     """Base class for broker failures."""
 
 
+class BrokerAuthError(BrokerError):
+    """The broker login is gone; retrying will not help until a person logs in again."""
+
+
 class BrokerTransportError(BrokerError):
     """The broker could not be reached, or the call timed out."""
 

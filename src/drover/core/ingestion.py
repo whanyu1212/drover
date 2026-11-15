@@ -1,0 +1,176 @@
+"""Polls the broker and keeps the state store current (spec section 4, milestone 2).
+
+The hosted MCP cannot push, so ingestion polls: quotes often, the account (cash, positions,
+orders) less often, and bars just after each bar boundary. Each poll is one step that tests
+call directly; `run` only schedules them. On start, `rebuild` loads the broker's state
+before anything else runs.
+
+Not yet: market-hours gating (milestone 3 adds session events), so polls run whenever the
+loop does.
+"""
+
+import asyncio
+import contextlib
+import logging
+from collections.abc import Callable, Collection
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+
+from drover.broker.base import BrokerAdapter, BrokerAuthError, BrokerError
+from drover.core.models import Bar, BarInterval, Fill, Quote
+from drover.core.store import StateStore
+
+logger = logging.getLogger(__name__)
+
+_INTERVAL_LENGTH = {
+    BarInterval.M1: timedelta(minutes=1),
+    BarInterval.M5: timedelta(minutes=5),
+    BarInterval.M15: timedelta(minutes=15),
+    BarInterval.M30: timedelta(minutes=30),
+    BarInterval.M60: timedelta(minutes=60),
+}
+
+_EQUITY_EVERY = timedelta(minutes=1)
+# Allowance for the broker's clock running ahead of ours when reaching back to a sync.
+_CLOCK_SKEW = timedelta(minutes=5)
+
+
+@dataclass(frozen=True)
+class IngestionConfig:
+    """Polling cadence. Each MCP call costs a session (0.3 to 1 s) and rate limits are
+    untested, so bars are polled per boundary rather than on the quote cadence."""
+
+    quote_every_s: float = 5.0
+    account_every_s: float = 15.0
+    bar_interval: BarInterval = BarInterval.M15
+    bar_delay_s: float = 5.0  # wait after a boundary so the closed bar is published
+    backfill_bars: int = 52  # two sessions of 15-minute bars
+    bar_poll_count: int = 3
+    order_lookback: timedelta = timedelta(days=1)
+
+
+class Ingestor:
+    """Owns the polling for one broker account and writes to one store."""
+
+    def __init__(
+        self,
+        broker: BrokerAdapter,
+        store: StateStore,
+        watchlist: Collection[str],
+        config: IngestionConfig = IngestionConfig(),  # frozen, so sharing the default is safe
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> None:
+        if config.bar_interval not in _INTERVAL_LENGTH:
+            raise ValueError(f"bar_interval must be intraday, got {config.bar_interval}")
+        self._broker = broker
+        self._store = store
+        self._watchlist = frozenset(watchlist)
+        self._config = config
+        self._clock = clock
+        self._next_quotes = datetime.min.replace(tzinfo=UTC)
+        self._next_account = datetime.min.replace(tzinfo=UTC)
+        self._next_bars = datetime.min.replace(tzinfo=UTC)
+
+    def set_watchlist(self, symbols: Collection[str]) -> None:
+        self._watchlist = frozenset(symbols)
+
+    def symbols(self) -> list[str]:
+        """The watchlist plus anything held, which is always tracked (spec section 7)."""
+        held = {position.symbol for position in self._store.positions()}
+        return sorted(self._watchlist | held)
+
+    async def rebuild(self) -> list[Fill]:
+        """Load the broker's state before anything else runs.
+
+        Raises:
+            BrokerError: Any failure. The core must not start on stale state.
+        """
+        fills = await self.poll_account(lookback=self._config.order_lookback)
+        for symbol in self.symbols():
+            bars = await self._broker.get_bars(
+                symbol, self._config.bar_interval, self._config.backfill_bars
+            )
+            await asyncio.to_thread(self._store.upsert_bars, bars, self._clock())
+        await self.poll_quotes()
+        logger.info("rebuilt state: %d symbols, %d new fills", len(self.symbols()), len(fills))
+        return fills
+
+    async def poll_quotes(self) -> list[Quote]:
+        quotes = await self._broker.get_quotes(self.symbols())
+        await asyncio.to_thread(self._store.upsert_quotes, quotes)
+        return quotes
+
+    async def poll_bars(self) -> list[Bar]:
+        """Fetch the latest few bars per symbol; return the bars that have just closed."""
+        newly_closed: list[Bar] = []
+        for symbol in self.symbols():
+            bars = await self._broker.get_bars(
+                symbol, self._config.bar_interval, self._config.bar_poll_count
+            )
+            newly_closed += await asyncio.to_thread(self._store.upsert_bars, bars, self._clock())
+        return newly_closed
+
+    async def poll_account(self, lookback: timedelta = timedelta(hours=1)) -> list[Fill]:
+        """Refresh cash, positions and orders; return fills not recorded before."""
+        now = self._clock()
+        since = now - lookback
+        # list_orders filters on creation time, so reach back to every open order, and
+        # to the last sync so that orders created during an outage are not missed.
+        last_sync = await asyncio.to_thread(self._store.last_order_sync)
+        oldest_open = await asyncio.to_thread(self._store.oldest_open_order_time)
+        reach_back = last_sync - _CLOCK_SKEW if last_sync else None
+        for bound in (oldest_open, reach_back):
+            if bound is not None and bound < since:
+                since = bound
+        orders = await self._broker.list_orders(since)
+        positions = await self._broker.get_positions()
+        cash = await self._broker.get_cash()
+        fills = await asyncio.to_thread(self._store.apply_orders, orders, synced_at=now)
+        await asyncio.to_thread(self._store.replace_positions, positions)
+        last_point = await asyncio.to_thread(self._store.last_equity_time)
+        # The equity curve gets a point every minute and on every fill (spec section 13).
+        snapshot = bool(fills) or last_point is None or now - last_point >= _EQUITY_EVERY
+        await asyncio.to_thread(self._store.save_cash, cash, now, snapshot=snapshot)
+        for fill in fills:
+            logger.info(
+                "fill: %s %s %s @ %s (%s)", fill.side, fill.qty, fill.symbol, fill.price, fill.ref
+            )
+        return fills
+
+    async def tick(self) -> None:
+        """Run every poll that is due now."""
+        now = self._clock()
+        if now >= self._next_account:
+            await self.poll_account()
+            self._next_account = now + timedelta(seconds=self._config.account_every_s)
+        if now >= self._next_quotes:
+            await self.poll_quotes()
+            self._next_quotes = now + timedelta(seconds=self._config.quote_every_s)
+        if now >= self._next_bars:
+            await self.poll_bars()
+            self._next_bars = self._next_bar_poll(now)
+
+    async def run(self, stop: asyncio.Event) -> None:
+        """Poll until `stop` is set. Broker hiccups are logged and retried next tick.
+
+        Raises:
+            BrokerAuthError: The login is gone; retrying cannot fix that.
+        """
+        while not stop.is_set():
+            try:
+                await self.tick()
+            except BrokerAuthError:
+                logger.exception("broker login lost; stopping ingestion")
+                raise
+            except BrokerError:
+                logger.exception("poll failed; retrying on the next tick")
+            due = min(self._next_quotes, self._next_account, self._next_bars)
+            wait_s = max((due - self._clock()).total_seconds(), 0.5)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(stop.wait(), timeout=wait_s)
+
+    def _next_bar_poll(self, now: datetime) -> datetime:
+        length = _INTERVAL_LENGTH[self._config.bar_interval]
+        epoch = datetime(1970, 1, 1, tzinfo=UTC)
+        boundary = epoch + ((now - epoch) // length + 1) * length
+        return boundary + timedelta(seconds=self._config.bar_delay_s)
