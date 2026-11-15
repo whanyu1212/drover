@@ -8,7 +8,7 @@ account. Real-money `trading_*` and `crypto_*` tools can never be reached from h
 import asyncio
 import json
 import logging
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, Protocol
@@ -16,7 +16,7 @@ from typing import Any, Protocol
 import httpx
 from mcp import ClientSession, McpError
 from mcp.client.streamable_http import streamable_http_client
-from mcp.types import CallToolResult
+from mcp.types import CallToolResult, ListToolsResult
 
 from drover.broker.base import (
     AccountMismatchError,
@@ -77,6 +77,23 @@ class HostedMcpCaller:
         self._timeout_s = timeout_s
 
     async def call(self, tool: str, args: Mapping[str, Any]) -> dict[str, Any]:
+        async def call_tool(session: ClientSession) -> CallToolResult:
+            return await session.call_tool(tool, dict(args))
+
+        return decode_tool_result(tool, await self._in_session(tool, call_tool))
+
+    async def list_tool_names(self) -> list[str]:
+        """Names of every tool the server offers this login, read fresh."""
+
+        async def list_tools(session: ClientSession) -> ListToolsResult:
+            return await session.list_tools()
+
+        listed = await self._in_session("tools/list", list_tools)
+        return [listed_tool.name for listed_tool in listed.tools]
+
+    async def _in_session[T](
+        self, label: str, operation: Callable[[ClientSession], Awaitable[T]]
+    ) -> T:
         headers = {"Authorization": f"Bearer {await self._tokens.access_token()}"}
         try:
             async with asyncio.timeout(self._timeout_s):
@@ -91,12 +108,11 @@ class HostedMcpCaller:
                     ) as session,
                 ):
                     await session.initialize()
-                    result = await session.call_tool(tool, dict(args))
+                    return await operation(session)
         except TimeoutError as err:
-            raise BrokerTransportError(f"{tool} timed out after {self._timeout_s}s") from err
+            raise BrokerTransportError(f"{label} timed out after {self._timeout_s}s") from err
         except (httpx.HTTPError, McpError, ExceptionGroup) as err:
-            raise BrokerTransportError(f"{tool} failed in transit: {err!r}") from err
-        return decode_tool_result(tool, result)
+            raise BrokerTransportError(f"{label} failed in transit: {err!r}") from err
 
 
 def decode_tool_result(tool: str, result: CallToolResult) -> dict[str, Any]:
