@@ -199,17 +199,21 @@ async def run_agent(
         on_mcp_oauth_required=_refuse_interactive_oauth,
         max_turns=role.max_turns,
     )
+    client = QoderSDKClient(options)
     started = time.monotonic()
-    # Leaving the client context disconnects it, which ends the CLI subprocess (stdin EOF,
-    # then SIGTERM, then SIGKILL), including after the timeout fires.
-    async with QoderSDKClient(options) as client:
-        try:
-            async with timeout(role.timeout_s):
-                await client.query(prompt)
-                async for message in client.receive_response():
-                    run.record(message)
-        except TimeoutError:
-            run.timed_out = True
-            logger.warning("%s run timed out after %ss", role.name, role.timeout_s)
+    try:
+        # The deadline covers start-up too. If it fires mid-start, the SDK closes the
+        # half-started CLI itself before re-raising.
+        async with timeout(role.timeout_s):
+            await client.connect()
+            await client.query(prompt)
+            async for message in client.receive_response():
+                run.record(message)
+    except TimeoutError:
+        run.timed_out = True
+        logger.warning("%s run timed out after %ss", role.name, role.timeout_s)
+    finally:
+        # Ends the CLI subprocess: stdin EOF, then SIGTERM, then SIGKILL.
+        await client.disconnect()
     run.duration_s = time.monotonic() - started
     return run

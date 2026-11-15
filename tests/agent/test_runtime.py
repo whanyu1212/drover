@@ -1,5 +1,7 @@
-from collections.abc import Mapping
-from typing import Any
+import asyncio
+import dataclasses
+from collections.abc import AsyncIterator, Mapping
+from typing import Any, ClassVar
 
 import pytest
 from qoder_agent_sdk import (
@@ -11,6 +13,7 @@ from qoder_agent_sdk import (
     ToolPermissionContext,
 )
 
+from drover.agent import runtime
 from drover.agent.runtime import (
     AgentRole,
     AgentRun,
@@ -122,3 +125,69 @@ async def test_hook_answers(tool_name: str, decision: str) -> None:
     )
 
     assert output.get("hookSpecificOutput", {}).get("permissionDecision") == decision
+
+
+class _FakeClient:
+    """Stands in for QoderSDKClient: optionally slow to start, then answers once."""
+
+    connect_delay_s = 0.0
+    instances: ClassVar[list["_FakeClient"]] = []
+
+    def __init__(self, options: object) -> None:
+        self.disconnected = False
+        _FakeClient.instances.append(self)
+
+    async def connect(self) -> None:
+        await asyncio.sleep(self.connect_delay_s)
+
+    async def query(self, prompt: str) -> None:
+        pass
+
+    async def receive_response(self) -> AsyncIterator[object]:
+        yield ResultMessage(
+            subtype="success",
+            duration_ms=1,
+            duration_api_ms=1,
+            is_error=False,
+            num_turns=1,
+            session_id="s",
+        )
+
+    async def disconnect(self) -> None:
+        self.disconnected = True
+
+
+@pytest.fixture
+def fake_client(monkeypatch: pytest.MonkeyPatch) -> type[_FakeClient]:
+    _FakeClient.instances = []
+    _FakeClient.connect_delay_s = 0.0
+    monkeypatch.setattr(runtime, "QoderSDKClient", _FakeClient)
+    return _FakeClient
+
+
+async def _run(role: AgentRole) -> AgentRun:
+    return await runtime.run_agent(
+        role,
+        "snapshot",
+        output_tools=[],
+        qoder_token="pat",
+        moomoo_token="token",
+        offered_moomoo_tools=["quote_stock_quote"],
+    )
+
+
+async def test_completed_run_disconnects(fake_client: type[_FakeClient]) -> None:
+    run = await _run(ROLE)
+
+    assert (run.timed_out, run.num_turns) == (False, 1)
+    assert fake_client.instances[0].disconnected
+
+
+async def test_timeout_covers_startup(fake_client: type[_FakeClient]) -> None:
+    fake_client.connect_delay_s = 0.5
+
+    run = await _run(dataclasses.replace(ROLE, timeout_s=0.05))
+
+    assert run.timed_out
+    assert run.duration_s < 0.5
+    assert fake_client.instances[0].disconnected
