@@ -180,6 +180,21 @@ async def test_equity_point_each_minute_and_fill(
     assert len(store.equity_points()) == 3
 
 
+async def test_long_outage_order_recovered(
+    broker: CountingBroker, store: StateStore, clock: Clock
+) -> None:
+    """An order placed and filled during a long outage is still found on recovery."""
+    await _ingestor(broker, store, clock).rebuild()
+    clock.now += timedelta(hours=1)  # the core goes down; an order is placed and fills
+    order_id = await broker.place_limit_order(_buy("US.AAPL", 3, "evt-9"))
+    broker.fill(order_id, 3, 100.0)
+    clock.now += timedelta(days=3)  # recovery, well past the one-day lookback
+
+    fills = await _ingestor(broker, store, clock).rebuild()
+
+    assert [(f.order_id, f.qty) for f in fills] == [(order_id, 3)]
+
+
 async def test_old_open_order_still_polled(
     broker: CountingBroker, store: StateStore, clock: Clock
 ) -> None:

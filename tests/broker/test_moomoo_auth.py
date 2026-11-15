@@ -6,6 +6,7 @@ from urllib.parse import parse_qs
 import httpx
 import pytest
 
+from drover.broker.base import BrokerAuthError, BrokerTransportError
 from drover.broker.moomoo_auth import MoomooAuthError, MoomooTokenProvider
 
 OBTAINED_AT = 1_794_700_000.0
@@ -103,3 +104,28 @@ async def test_failed_refresh_hides_tokens(store: Path) -> None:
 def test_missing_store_explains_login(tmp_path: Path) -> None:
     with pytest.raises(MoomooAuthError, match="login"):
         MoomooTokenProvider(tmp_path / "absent.json")
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        httpx.Response(503, json={"error": "unavailable"}),
+        httpx.ConnectError("connection refused"),
+    ],
+)
+async def test_transient_refresh_failure_retryable(
+    store: Path, reply: httpx.Response | httpx.ConnectError
+) -> None:
+    def handle(request: httpx.Request) -> httpx.Response:
+        if isinstance(reply, httpx.ConnectError):
+            raise reply
+        return reply
+
+    provider = MoomooTokenProvider(
+        store, clock=lambda: OBTAINED_AT + 7000, transport=httpx.MockTransport(handle)
+    )
+
+    with pytest.raises(BrokerTransportError) as caught:
+        await provider.access_token()
+
+    assert not isinstance(caught.value, BrokerAuthError)

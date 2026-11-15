@@ -96,8 +96,15 @@ _MIGRATIONS: list[str] = [
         PRIMARY KEY (order_id, cum_qty)
     );
     """,
+    """
+    CREATE TABLE sync_state (
+        key TEXT PRIMARY KEY,
+        ts_us INTEGER NOT NULL
+    );
+    """,
 ]
 
+_ORDER_SYNC_KEY = "orders"
 _OPEN_STATUSES = (OrderStatus.SUBMITTED.value, OrderStatus.PARTIALLY_FILLED.value)
 
 
@@ -281,15 +288,20 @@ class StateStore:
 
     # Orders and fills
 
-    def apply_orders(self, orders: Sequence[Order]) -> list[Fill]:
+    def apply_orders(self, orders: Sequence[Order], *, synced_at: datetime) -> list[Fill]:
         """Store the broker's view of orders and return fills not recorded before.
 
         A fill is the increase in an order's filled quantity over what the store last
         held, keyed on (order id, cumulative quantity), so a restart neither repeats nor
-        loses one.
+        loses one. `synced_at` is when the broker was asked; it is saved in the same
+        transaction, so the next sync can reach back over any gap.
         """
         fills: list[Fill] = []
         with self._transaction() as db:
+            db.execute(
+                "INSERT OR REPLACE INTO sync_state VALUES (?, ?)",
+                (_ORDER_SYNC_KEY, _us(synced_at)),
+            )
             for order in orders:
                 row = db.execute(
                     "SELECT filled_qty, avg_fill_price FROM orders WHERE order_id=?",
@@ -357,6 +369,13 @@ class StateStore:
             )
             for row in rows
         ]
+
+    def last_order_sync(self) -> datetime | None:
+        """When the broker's orders were last stored, or None before the first sync."""
+        row = self._db.execute(
+            "SELECT ts_us FROM sync_state WHERE key=?", (_ORDER_SYNC_KEY,)
+        ).fetchone()
+        return _dt(row["ts_us"]) if row else None
 
     def oldest_open_order_time(self) -> datetime | None:
         row = self._db.execute(

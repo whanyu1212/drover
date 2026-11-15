@@ -1,3 +1,4 @@
+import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -68,7 +69,7 @@ def test_schema_created_once(db_path: Path) -> None:
 
     second = StateStore(db_path)
 
-    assert second.schema_version == 1
+    assert second.schema_version == 2
     assert [p.symbol for p in second.positions()] == ["US.AAPL"]
 
 
@@ -108,13 +109,14 @@ def test_positions_replaced_whole(store: StateStore) -> None:
 
 
 def test_partial_then_full_fill(store: StateStore) -> None:
-    store.apply_orders([_order()])
+    store.apply_orders([_order()], synced_at=T0)
 
     first = store.apply_orders(
-        [_order(filled_qty=4, avg_fill_price=100.0, status=OrderStatus.PARTIALLY_FILLED)]
+        [_order(filled_qty=4, avg_fill_price=100.0, status=OrderStatus.PARTIALLY_FILLED)],
+        synced_at=T0,
     )
     second = store.apply_orders(
-        [_order(filled_qty=10, avg_fill_price=100.6, status=OrderStatus.FILLED)]
+        [_order(filled_qty=10, avg_fill_price=100.6, status=OrderStatus.FILLED)], synced_at=T0
     )
 
     assert [(f.qty, f.price) for f in first] == [(4, 100.0)]
@@ -125,11 +127,11 @@ def test_partial_then_full_fill(store: StateStore) -> None:
 def test_fills_not_repeated_after_restart(db_path: Path) -> None:
     filled = _order(filled_qty=10, avg_fill_price=100.0, status=OrderStatus.FILLED)
     before = StateStore(db_path)
-    first = before.apply_orders([filled])
+    first = before.apply_orders([filled], synced_at=T0)
     before.close()
 
     after = StateStore(db_path)
-    repeat = after.apply_orders([filled])
+    repeat = after.apply_orders([filled], synced_at=T0)
 
     assert [f.qty for f in first] == [10]
     assert repeat == []
@@ -141,7 +143,8 @@ def test_oldest_open_order_ignores_closed(store: StateStore) -> None:
         [
             _order(order_id="old", created_at=T0, status=OrderStatus.CANCELLED, status_code=5),
             _order(order_id="open", created_at=T0 + timedelta(hours=1)),
-        ]
+        ],
+        synced_at=T0,
     )
 
     assert store.oldest_open_order_time() == T0 + timedelta(hours=1)
@@ -175,3 +178,27 @@ def test_quote_round_trip(store: StateStore) -> None:
 
     assert store.quote("US.AAPL") == quote
     assert store.quote("US.TSLA") is None
+
+
+def test_upgrades_older_schema(db_path: Path) -> None:
+    """A version 1 file gains the sync table and keeps its data."""
+    store = StateStore(db_path)
+    store.replace_positions([Position(symbol="US.AAPL", qty=5, avg_cost=100, market_value=500)])
+    store.close()
+    raw = sqlite3.connect(db_path)
+    raw.executescript("DROP TABLE sync_state; PRAGMA user_version = 1;")
+    raw.close()
+
+    upgraded = StateStore(db_path)
+
+    assert upgraded.schema_version == 2
+    assert upgraded.last_order_sync() is None
+    assert [p.symbol for p in upgraded.positions()] == ["US.AAPL"]
+
+
+def test_sync_time_saved_with_orders(store: StateStore) -> None:
+    assert store.last_order_sync() is None
+
+    store.apply_orders([], synced_at=T0)
+
+    assert store.last_order_sync() == T0

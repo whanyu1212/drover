@@ -31,6 +31,8 @@ _INTERVAL_LENGTH = {
 }
 
 _EQUITY_EVERY = timedelta(minutes=1)
+# Allowance for the broker's clock running ahead of ours when reaching back to a sync.
+_CLOCK_SKEW = timedelta(minutes=5)
 
 
 @dataclass(frozen=True)
@@ -112,14 +114,18 @@ class Ingestor:
         """Refresh cash, positions and orders; return fills not recorded before."""
         now = self._clock()
         since = now - lookback
+        # list_orders filters on creation time, so reach back to every open order, and
+        # to the last sync so that orders created during an outage are not missed.
+        last_sync = await asyncio.to_thread(self._store.last_order_sync)
         oldest_open = await asyncio.to_thread(self._store.oldest_open_order_time)
-        if oldest_open is not None and oldest_open < since:
-            # list_orders filters on creation time, so reach back to every open order.
-            since = oldest_open
+        reach_back = last_sync - _CLOCK_SKEW if last_sync else None
+        for bound in (oldest_open, reach_back):
+            if bound is not None and bound < since:
+                since = bound
         orders = await self._broker.list_orders(since)
         positions = await self._broker.get_positions()
         cash = await self._broker.get_cash()
-        fills = await asyncio.to_thread(self._store.apply_orders, orders)
+        fills = await asyncio.to_thread(self._store.apply_orders, orders, synced_at=now)
         await asyncio.to_thread(self._store.replace_positions, positions)
         last_point = await asyncio.to_thread(self._store.last_equity_time)
         # The equity curve gets a point every minute and on every fill (spec section 13).
