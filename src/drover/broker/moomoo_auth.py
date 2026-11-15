@@ -13,7 +13,7 @@ from typing import Any
 
 import httpx
 
-from drover.broker.base import BrokerError
+from drover.broker.base import BrokerAuthError
 
 logger = logging.getLogger(__name__)
 
@@ -24,7 +24,7 @@ DEFAULT_STORE_PATH = Path.home() / ".config" / "drover" / "moomoo_oauth.json"
 REFRESH_MARGIN_S = 300
 
 
-class MoomooAuthError(BrokerError):
+class MoomooAuthError(BrokerAuthError):
     """The moomoo login could not produce an access token."""
 
 
