@@ -1,0 +1,51 @@
+[project]
+name = "drover"
+version = "0.1.0"
+description = "Event-driven AI paper-trading agent for the Moomoo SG x Qoder AI Trading Agent Challenge"
+readme = "README.md"
+authors = [
+    { name = "whanyu1212", email = "whanyu1212@hotmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.163.0",
+    "google-cloud-secret-manager>=2.32.0",
+    "google-cloud-storage>=3.17.1",
+    "httpx>=0.28.1",
+    "mcp>=1.30.0",
+    "moomoo-api>=10.12.7208",
+    "pandas>=3.1.1",
+    "pydantic>=2.14.3",
+    "qoder-agent-sdk>=1.0.17",
+    "sse-starlette>=3.7.0",
+    "uvicorn[standard]>=0.54.0",
+]
+
+[build-system]
+requires = ["uv_build>=0.9.8,<0.10.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pyright>=1.1.414",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "ruff>=0.17.5",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
+
+[tool.pyright]
+include = ["src", "tests", "scripts"]
+pythonVersion = "3.12"
+typeCheckingMode = "strict"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

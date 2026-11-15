@@ -1,0 +1,154 @@
+"""Calls to moomoo's hosted MCP server, behind Drover's exact-name allowlist.
+
+Layer 5 of the permission gate (spec section 6): the core and the executor may call only
+the tools in `ALLOWED_TOOLS`, and every account-scoped call must name the configured paper
+account. Real-money `trading_*` and `crypto_*` tools can never be reached from here.
+"""
+
+import asyncio
+import json
+import logging
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import timedelta
+from typing import Any, Protocol
+
+import httpx
+from mcp import ClientSession, McpError
+from mcp.client.streamable_http import streamable_http_client
+from mcp.types import CallToolResult
+
+from drover.broker.base import (
+    AccountMismatchError,
+    BrokerApiError,
+    BrokerResponseError,
+    BrokerTransportError,
+    ToolNotAllowedError,
+)
+from drover.broker.moomoo_auth import MoomooTokenProvider
+
+logger = logging.getLogger(__name__)
+
+MCP_URL = "https://mcp.moomoo.com/mcp"
+US_MARGIN_MARKET = 100
+
+# Which account fields each allowed tool takes. moomoo does not reject an unknown account id
+# (a wrong id returns an empty position list), so the guard checks them itself.
+_ACCOUNT_FIELDS: dict[str, tuple[str, ...]] = {
+    "quote_stock_quote": (),
+    "quote_cur_kline": (),
+    "sim_trade_account_list": (),
+    "sim_trade_cash_info": ("acc_id",),
+    "sim_trade_position_list": ("acc_id", "market"),
+    "sim_trade_history_order_list": ("acc_id", "market"),
+    "sim_trade_input_order": ("acc_id", "market"),
+    "sim_trade_cancel_order": ("acc_id", "market"),
+}
+ALLOWED_TOOLS = frozenset(_ACCOUNT_FIELDS)
+
+
+@dataclass(frozen=True)
+class PaperAccount:
+    acc_id: str
+    market: int = US_MARGIN_MARKET
+
+
+class McpToolCaller(Protocol):
+    async def call(self, tool: str, args: Mapping[str, Any]) -> dict[str, Any]:
+        """Call one MCP tool and return its decoded JSON reply."""
+        ...
+
+
+class HostedMcpCaller:
+    """Calls moomoo's hosted MCP over streamable HTTP, one short session per call.
+
+    A session per call costs a handshake but keeps no connection state across tasks or
+    token refreshes, which keeps failure handling simple at Drover's call rate.
+    """
+
+    def __init__(
+        self,
+        tokens: MoomooTokenProvider,
+        url: str = MCP_URL,
+        timeout_s: float = 15.0,
+    ) -> None:
+        self._tokens = tokens
+        self._url = url
+        self._timeout_s = timeout_s
+
+    async def call(self, tool: str, args: Mapping[str, Any]) -> dict[str, Any]:
+        headers = {"Authorization": f"Bearer {await self._tokens.access_token()}"}
+        try:
+            async with asyncio.timeout(self._timeout_s):
+                async with (
+                    httpx.AsyncClient(headers=headers, timeout=self._timeout_s) as http,
+                    # moomoo answers the session DELETE with a 404, so skip it.
+                    streamable_http_client(
+                        self._url, http_client=http, terminate_on_close=False
+                    ) as (read, write, _),
+                    ClientSession(
+                        read, write, read_timeout_seconds=timedelta(seconds=self._timeout_s)
+                    ) as session,
+                ):
+                    await session.initialize()
+                    result = await session.call_tool(tool, dict(args))
+        except TimeoutError as err:
+            raise BrokerTransportError(f"{tool} timed out after {self._timeout_s}s") from err
+        except (httpx.HTTPError, McpError, ExceptionGroup) as err:
+            raise BrokerTransportError(f"{tool} failed in transit: {err!r}") from err
+        return decode_tool_result(tool, result)
+
+
+def decode_tool_result(tool: str, result: CallToolResult) -> dict[str, Any]:
+    """Turn an MCP tool result into moomoo's JSON reply object."""
+    text = getattr(result.content[0], "text", None) if result.content else None
+    if result.isError:
+        raise BrokerApiError(tool, None, (text or "")[:200])
+    if text is None:
+        raise BrokerResponseError(f"{tool} returned no text content")
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError as err:
+        raise BrokerResponseError(f"{tool} returned non-JSON: {text[:200]!r}") from err
+    if not isinstance(payload, dict):
+        raise BrokerResponseError(f"{tool} returned {type(payload).__name__}, not an object")
+    return payload  # pyright: ignore[reportUnknownVariableType]
+
+
+class GuardedToolCaller:
+    """Enforces the allowlist and the paper account, and turns moomoo errors into raises.
+
+    moomoo reports failures as a non-zero `ret_code` in a normal reply, not as an MCP error.
+    """
+
+    def __init__(self, inner: McpToolCaller, account: PaperAccount) -> None:
+        self._inner = inner
+        self._account = account
+
+    @property
+    def account(self) -> PaperAccount:
+        return self._account
+
+    async def call(self, tool: str, args: Mapping[str, Any]) -> dict[str, Any]:
+        account_fields = _ACCOUNT_FIELDS.get(tool)
+        if account_fields is None:
+            raise ToolNotAllowedError(f"{tool} is not on Drover's broker allowlist")
+        self._check_account(tool, account_fields, args)
+        payload = await self._inner.call(tool, args)
+        ret_code = payload.get("ret_code")
+        if ret_code != 0:
+            raise BrokerApiError(tool, ret_code, str(payload.get("ret_msg", "")))
+        return payload
+
+    def _check_account(
+        self, tool: str, account_fields: tuple[str, ...], args: Mapping[str, Any]
+    ) -> None:
+        expected = {"acc_id": self._account.acc_id, "market": self._account.market}
+        for field in ("acc_id", "market"):
+            if field in account_fields:
+                if args.get(field) != expected[field]:
+                    raise AccountMismatchError(
+                        f"{tool} {field}={args.get(field)!r}, expected {expected[field]!r}"
+                    )
+            elif field in args:
+                raise AccountMismatchError(f"{tool} does not take {field}")
