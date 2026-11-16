@@ -1,29 +1,89 @@
 # drover
 
-Event-driven AI paper-trading agent for the Moomoo SG x Qoder AI Trading Agent Challenge.
+Plan-driven AI paper-trading system for the **Moomoo SG x Qoder AI Trading Agent Challenge**.
 
-A deterministic always-on core streams market data, detects events and enforces risk limits.
-An LLM agent (Qoder Agent SDK) is woken only when an event fires and returns one structured
-decision, which must pass a code-based risk gate before any simulated order is placed.
+## How It Works
 
-## Layout
+Instead of wiring an LLM directly to an order pipe (`Event → LLM → Order`), SQLite (`StateStore`) acts as a **shared whiteboard** holding one structured `SymbolPlan` per watched or held US stock:
 
-| Package | Spec component |
+```
+                  SHARED WHITEBOARD (SQLite StateStore)
+        ┌───────────────────────────────────────────────────────┐
+        │  Regime Quotes/Bars: SPY, QQQ, IWM, TLT, XLK, SOXX    │
+        │  Portfolio State:    Positions, Cash, RiskMode        │
+        │  Active SymbolPlans: target_weight, stop_price,       │
+        │                      watch_levels, urgency, thesis    │
+        └──────────▲─────────────────────────────────┬──────────┘
+                   │                                 │
+      Reads state &│writes                           │Reads every 5s &
+      PlanUpdates  │(via Risk Engine)                │converges book
+                   │                                 ▼
+        ┌──────────┴──────────┐           ┌─────────────────────┐
+        │   SLOW BRAIN        │           │   FAST REFLEXES     │
+        │   (Lanes 1 & 2)     │           │   (Lane 0 Core)     │
+        │                     │           │                     │
+        │ • Qoder Agent SDK   │           │ • Pure Python       │
+        │ • Mediated tools    │           │ • Virtual stops     │
+        │ • Coalesced mailbox │           │ • Risk state machine│
+        │ • Zero broker creds │           │ • Order convergence │
+        └─────────────────────┘           └──────────┬──────────┘
+                                                     │ Sole holder of
+                                                     │ broker credentials
+                                                     ▼
+                                          ┌─────────────────────┐
+                                          │  moomoo Paper MCP   │
+                                          └─────────────────────┘
+```
+
+- **Plans, not one-shot orders:** Agents submit `PlanUpdate`s (`TARGET` weight, `KEEP` to trail stops/levels without trading, or `EXIT`), never raw share counts. Deterministic code clamps weights, enforces `NORMAL → DEFENSIVE → HALTED` drawdown modes, fires tick-level stops, and converges limit orders.
+- **Three-lane scheduler:** **Lane 0** runs `<10 ms` Python reflexes on every poll; **Lane 1** runs scheduled portfolio reviews and `08:45` / `10:05 ET` screens; **Lane 2** coalesces per-symbol triggers into fresh snapshots built at pull time.
+- **Zero-credential agent boundary:** Agents connect only to Drover's in-process MCP server (`drover`), never directly to `mcp.moomoo.com`. Broker tokens stay in the core, news HTML is stripped in Python, and swapping `MoomooBroker` for `ReplayBroker` or `HistoricalSim` gives zero-lookahead parity.
+
+## Repository Layout
+
+| Path | Responsibility |
 | --- | --- |
-| `drover.core` | Ingestion, state store, event detector, event queue |
-| `drover.broker` | Broker adapter over moomoo (OpenD or hosted API) |
-| `drover.agent` | Decision agent and daily shortlist on the Qoder Agent SDK |
-| `drover.risk` | Risk gate |
-| `drover.execution` | Executor and fill reconciliation |
-| `drover.screener` | Daily universe and quant screen |
-| `drover.research` | Offline backtest harness and promotion check |
-| `drover.dashboard` | Read-only FastAPI dashboard with Server-Sent Events |
+| `src/drover/core` | `StateStore` (SQLite WAL), two-tier quote/bar/account ingestion, domain models, 3-lane scheduler |
+| `src/drover/broker` | `BrokerAdapter` protocol, guarded moomoo hosted MCP client, headless PKCE OAuth refresh, `FakeBroker` |
+| `src/drover/agent` | Qoder Agent SDK runtime sandbox, mediated `drover` MCP context tools, Decision & Shortlist agents |
+| `src/drover/risk` | Pure-code `NORMAL / DEFENSIVE / HALTED` state machine, weight clamping, asymmetric hysteresis |
+| `src/drover/execution` | Urgency-aware limit order convergence, `ref`-idempotent retries, fill reconciliation |
+| `src/drover/screener` | Two-pass US universe filter, quantitative factor ranker, shortlist seeding |
+| `src/drover/research` | Historical 15m/1d bar backtest harness, `ReplayBroker`, nightly drift report |
+| `src/drover/dashboard` | Read-only FastAPI backend streaming live `StateStore` updates over Server-Sent Events |
+| `web/` | Astro live dashboard, audit feed, and architecture view |
+| `scripts/` & `spikes/` | Live broker smoke checks, ingestion runner, moomoo PKCE OAuth login, Qoder SDK probes |
 
-## Setup
+## Setup & Development
+
+### Python core
 
 ```bash
 uv sync
-cp .env.example .env   # add your Qoder personal access token
+cp .env.example .env   # set QODER_PERSONAL_ACCESS_TOKEN
+
+# Run tests, linter, formatter check, and type checker
 uv run pytest
 uv run ruff check . && uv run ruff format --check . && uv run pyright
+```
+
+### Broker login & live smoke checks (paper account)
+
+```bash
+# One-time browser PKCE login (stores refresh token at ~/.config/drover/moomoo_oauth.json)
+uv run python spikes/moomoo_oauth.py login
+
+# Verify paper account, poll quotes/bars, and place/find/cancel a $1.00 non-filling test order
+uv run python scripts/broker_smoke.py --account <PAPER_ACCOUNT_ID>
+
+# Poll live quotes, bars, and account state into SQLite (read-only on orders)
+uv run python scripts/run_ingestion.py --account <PAPER_ACCOUNT_ID> --seconds 60
+```
+
+### Web dashboard (`web/`)
+
+```bash
+cd web
+npm install
+npx astro dev --background   # inspect with `npx astro dev status` / `npx astro dev logs`
 ```

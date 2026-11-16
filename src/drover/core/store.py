@@ -1,19 +1,22 @@
-"""SQLite state store: the core's single source of truth (spec section 4).
+"""SQLite state store: the core's single source of truth and shared whiteboard (spec section 4).
 
-One writer only: the core's ingestion task owns the connection. The dashboard will open the
-file read-only. The schema is versioned with `PRAGMA user_version`; later milestones add
-their tables (events, the decision log) as further migrations.
+One writer only: the core process owns the writable connection. The dashboard opens the file
+with `read_only=True` (`?mode=ro`). The schema is versioned with `PRAGMA user_version` so new
+tables arrive as append-only migrations.
 
 Times are stored as UTC epoch microseconds and returned as UTC-aware datetimes.
 """
 
+import json
 import sqlite3
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any, Literal, cast
 
 from drover.core.models import (
+    AgentRunRecord,
     Bar,
     BarInterval,
     CashBalance,
@@ -21,8 +24,17 @@ from drover.core.models import (
     Order,
     OrderSide,
     OrderStatus,
+    PendingTrigger,
+    PlanStance,
+    PlanUpdate,
+    PortfolioRiskMode,
     Position,
     Quote,
+    RiskStateSnapshot,
+    SymbolPlan,
+    TriggerType,
+    Urgency,
+    WatchlistEntry,
 )
 
 _MIGRATIONS: list[str] = [
@@ -102,6 +114,88 @@ _MIGRATIONS: list[str] = [
         ts_us INTEGER NOT NULL
     );
     """,
+    """
+    CREATE TABLE watchlist (
+        symbol TEXT PRIMARY KEY,
+        thesis TEXT NOT NULL,
+        watch_levels_json TEXT NOT NULL,
+        stop_price REAL,
+        screen_score REAL NOT NULL,
+        updated_us INTEGER NOT NULL
+    );
+    CREATE TABLE plan_history (
+        plan_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        symbol TEXT NOT NULL,
+        stance TEXT NOT NULL,
+        requested_weight REAL,
+        approved_weight REAL,
+        urgency TEXT NOT NULL,
+        limit_low REAL,
+        limit_high REAL,
+        stop_price REAL,
+        take_profit_price REAL,
+        watch_levels_json TEXT NOT NULL,
+        hold_overnight INTEGER NOT NULL,
+        confidence REAL NOT NULL,
+        thesis TEXT NOT NULL,
+        invalidation TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        config_hash TEXT NOT NULL,
+        updated_us INTEGER NOT NULL
+    );
+    CREATE INDEX plan_history_by_symbol ON plan_history (symbol, plan_id DESC);
+    CREATE TABLE symbol_plans (
+        symbol TEXT PRIMARY KEY,
+        plan_id INTEGER NOT NULL REFERENCES plan_history (plan_id),
+        stance TEXT NOT NULL,
+        requested_weight REAL,
+        approved_weight REAL,
+        urgency TEXT NOT NULL,
+        limit_low REAL,
+        limit_high REAL,
+        stop_price REAL,
+        take_profit_price REAL,
+        watch_levels_json TEXT NOT NULL,
+        hold_overnight INTEGER NOT NULL,
+        confidence REAL NOT NULL,
+        thesis TEXT NOT NULL,
+        invalidation TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        config_hash TEXT NOT NULL,
+        updated_us INTEGER NOT NULL
+    );
+    CREATE TABLE risk_state (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        mode TEXT NOT NULL,
+        day_start_equity REAL NOT NULL,
+        session_peak_equity REAL NOT NULL,
+        updated_us INTEGER NOT NULL
+    );
+    CREATE TABLE triggers (
+        trigger_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        type TEXT NOT NULL,
+        symbol TEXT,
+        ts_us INTEGER NOT NULL,
+        details_json TEXT NOT NULL,
+        consumed_by_run_id INTEGER
+    );
+    CREATE INDEX pending_triggers_idx ON triggers (consumed_by_run_id, symbol, ts_us);
+    CREATE TABLE agent_runs (
+        run_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        lane INTEGER NOT NULL,
+        role TEXT NOT NULL,
+        symbols_json TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        tool_calls_json TEXT NOT NULL,
+        accepted_count INTEGER NOT NULL,
+        rejected_json TEXT NOT NULL,
+        num_turns INTEGER,
+        credits REAL,
+        duration_s REAL NOT NULL,
+        timed_out INTEGER NOT NULL,
+        started_us INTEGER NOT NULL
+    );
+    """,
 ]
 
 _ORDER_SYNC_KEY = "orders"
@@ -117,11 +211,17 @@ def _dt(micros: int) -> datetime:
 
 
 class StateStore:
-    """Positions, cash, orders, fills, bars and quotes in one SQLite file."""
+    """Market data, account state, active SymbolPlans and audit history in one SQLite file."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, read_only: bool = False) -> None:
+        self._read_only = read_only
+        if read_only:
+            self._db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, check_same_thread=False)
+            self._db.row_factory = sqlite3.Row
+            return
+
         path.parent.mkdir(parents=True, exist_ok=True)
-        # The ingestion task is the only writer but may call in from worker threads
+        # The core process is the only writer but may call in from worker threads
         # (asyncio.to_thread), one call at a time.
         self._db = sqlite3.connect(path, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
@@ -131,6 +231,10 @@ class StateStore:
 
     def close(self) -> None:
         self._db.close()
+
+    @property
+    def read_only(self) -> bool:
+        return self._read_only
 
     @property
     def schema_version(self) -> int:
@@ -216,18 +320,20 @@ class StateStore:
 
     def quote(self, symbol: str) -> Quote | None:
         row = self._db.execute("SELECT * FROM quotes WHERE symbol=?", (symbol,)).fetchone()
-        if row is None:
-            return None
-        return Quote(
-            symbol=row["symbol"],
-            last_price=row["last_price"],
-            prev_close=row["prev_close"],
-            open=row["open"],
-            high=row["high"],
-            low=row["low"],
-            volume=row["volume"],
-            ts=_dt(row["ts_us"]),
-        )
+        return _row_to_quote(row) if row is not None else None
+
+    def quotes(self, symbols: Sequence[str] | None = None) -> list[Quote]:
+        if symbols is None:
+            rows = self._db.execute("SELECT * FROM quotes ORDER BY symbol").fetchall()
+        elif not symbols:
+            return []
+        else:
+            placeholders = ",".join("?" for _ in symbols)
+            rows = self._db.execute(
+                f"SELECT * FROM quotes WHERE symbol IN ({placeholders}) ORDER BY symbol",
+                tuple(symbols),
+            ).fetchall()
+        return [_row_to_quote(row) for row in rows]
 
     # Account
 
@@ -397,6 +503,330 @@ class StateStore:
             )
             for row in rows
         ]
+
+    # Watchlist
+
+    def replace_watchlist(self, entries: Sequence[WatchlistEntry], *, updated_at: datetime) -> None:
+        stamp = _us(updated_at)
+        with self._transaction() as db:
+            db.execute("DELETE FROM watchlist")
+            db.executemany(
+                "INSERT INTO watchlist VALUES (?,?,?,?,?,?)",
+                [
+                    (
+                        e.symbol,
+                        e.thesis,
+                        json.dumps(list(e.watch_levels)),
+                        e.stop_price,
+                        e.screen_score,
+                        stamp,
+                    )
+                    for e in entries
+                ],
+            )
+
+    def watchlist(self) -> list[WatchlistEntry]:
+        rows = self._db.execute(
+            "SELECT * FROM watchlist ORDER BY screen_score DESC, symbol ASC"
+        ).fetchall()
+        return [
+            WatchlistEntry(
+                symbol=row["symbol"],
+                thesis=row["thesis"],
+                watch_levels=_decode_floats(row["watch_levels_json"]),
+                stop_price=row["stop_price"],
+                screen_score=row["screen_score"],
+            )
+            for row in rows
+        ]
+
+    # SymbolPlans (Whiteboard + append-only plan_history)
+
+    def save_plan(
+        self,
+        update: PlanUpdate,
+        *,
+        approved_weight: float | None,
+        updated_at: datetime,
+        config_hash: str = "",
+    ) -> SymbolPlan:
+        """Append a new revision to `plan_history` and update the active `symbol_plans` row."""
+        requested_weight = 0.0 if update.stance is PlanStance.EXIT else update.target_weight
+        limit_low = update.limit_band[0] if update.limit_band is not None else None
+        limit_high = update.limit_band[1] if update.limit_band is not None else None
+        levels_json = json.dumps(list(update.watch_levels))
+        stamp = _us(updated_at)
+        # Validate the persisted SymbolPlan before touching SQLite so rejected inputs
+        # cannot commit an unreadable row or overwrite the active plan.
+        provisional = SymbolPlan(
+            plan_id=1,
+            symbol=update.symbol,
+            stance=update.stance,
+            requested_weight=requested_weight,
+            approved_weight=approved_weight,
+            urgency=update.urgency,
+            limit_band=update.limit_band,
+            stop_price=update.stop_price,
+            take_profit_price=update.take_profit_price,
+            watch_levels=update.watch_levels,
+            hold_overnight=update.hold_overnight,
+            confidence=update.confidence,
+            thesis=update.thesis,
+            invalidation=update.invalidation,
+            reason=update.reason,
+            config_hash=config_hash,
+            updated_at=_dt(stamp),
+        )
+        values = (
+            update.symbol,
+            update.stance.value,
+            requested_weight,
+            approved_weight,
+            update.urgency.value,
+            limit_low,
+            limit_high,
+            update.stop_price,
+            update.take_profit_price,
+            levels_json,
+            int(update.hold_overnight),
+            update.confidence,
+            update.thesis,
+            update.invalidation,
+            update.reason,
+            config_hash,
+            stamp,
+        )
+        with self._transaction() as db:
+            cursor = db.execute(
+                """INSERT INTO plan_history (
+                    symbol, stance, requested_weight, approved_weight, urgency,
+                    limit_low, limit_high, stop_price, take_profit_price,
+                    watch_levels_json, hold_overnight, confidence,
+                    thesis, invalidation, reason, config_hash, updated_us
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                values,
+            )
+            plan_id = cursor.lastrowid
+            if plan_id is None:
+                raise RuntimeError("sqlite INSERT INTO plan_history returned no lastrowid")
+            db.execute(
+                """INSERT OR REPLACE INTO symbol_plans VALUES (
+                    ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
+                )""",
+                (update.symbol, plan_id, *values[1:]),
+            )
+        return provisional.model_copy(update={"plan_id": plan_id})
+
+    def plan(self, symbol: str) -> SymbolPlan | None:
+        row = self._db.execute("SELECT * FROM symbol_plans WHERE symbol=?", (symbol,)).fetchone()
+        return _row_to_plan(row) if row is not None else None
+
+    def plans(self) -> list[SymbolPlan]:
+        rows = self._db.execute("SELECT * FROM symbol_plans ORDER BY symbol").fetchall()
+        return [_row_to_plan(row) for row in rows]
+
+    def plan_history(self, symbol: str | None = None, *, limit: int = 50) -> list[SymbolPlan]:
+        """Past plan revisions, newest (`plan_id DESC`) first."""
+        if symbol is None:
+            rows = self._db.execute(
+                "SELECT * FROM plan_history ORDER BY plan_id DESC LIMIT ?", (limit,)
+            ).fetchall()
+        else:
+            rows = self._db.execute(
+                "SELECT * FROM plan_history WHERE symbol=? ORDER BY plan_id DESC LIMIT ?",
+                (symbol, limit),
+            ).fetchall()
+        return [_row_to_plan(row) for row in rows]
+
+    def remove_plan(self, symbol: str) -> None:
+        """Remove the active whiteboard slot for a flat symbol; `plan_history` stays intact."""
+        with self._transaction() as db:
+            db.execute("DELETE FROM symbol_plans WHERE symbol=?", (symbol,))
+
+    # Portfolio risk state
+
+    def save_risk_state(self, state: RiskStateSnapshot) -> None:
+        with self._transaction() as db:
+            db.execute(
+                "INSERT OR REPLACE INTO risk_state VALUES (1,?,?,?,?)",
+                (
+                    state.mode.value,
+                    state.day_start_equity,
+                    state.session_peak_equity,
+                    _us(state.updated_at),
+                ),
+            )
+
+    def risk_state(self) -> RiskStateSnapshot | None:
+        row = self._db.execute("SELECT * FROM risk_state WHERE id=1").fetchone()
+        if row is None:
+            return None
+        return RiskStateSnapshot(
+            mode=PortfolioRiskMode(row["mode"]),
+            day_start_equity=row["day_start_equity"],
+            session_peak_equity=row["session_peak_equity"],
+            updated_at=_dt(row["updated_us"]),
+        )
+
+    # Triggers and agent run audit log
+
+    def add_trigger(self, trigger: PendingTrigger) -> PendingTrigger:
+        with self._transaction() as db:
+            cursor = db.execute(
+                """INSERT INTO triggers (type, symbol, ts_us, details_json, consumed_by_run_id)
+                VALUES (?,?,?,?,NULL)""",
+                (
+                    trigger.type.value,
+                    trigger.symbol,
+                    _us(trigger.ts),
+                    json.dumps(trigger.details),
+                ),
+            )
+            trigger_id = cursor.lastrowid
+            if trigger_id is None:
+                raise RuntimeError("sqlite INSERT INTO triggers returned no lastrowid")
+        return trigger.model_copy(update={"trigger_id": trigger_id, "ts": _dt(_us(trigger.ts))})
+
+    def pending_triggers(self, symbol: str | None = None) -> list[PendingTrigger]:
+        """Unconsumed triggers ordered oldest first."""
+        if symbol is None:
+            rows = self._db.execute(
+                """SELECT * FROM triggers WHERE consumed_by_run_id IS NULL
+                ORDER BY ts_us ASC, trigger_id ASC"""
+            ).fetchall()
+        else:
+            rows = self._db.execute(
+                """SELECT * FROM triggers
+                WHERE consumed_by_run_id IS NULL AND symbol=?
+                ORDER BY ts_us ASC, trigger_id ASC""",
+                (symbol,),
+            ).fetchall()
+        return [_row_to_trigger(row) for row in rows]
+
+    def record_agent_run(
+        self, record: AgentRunRecord, *, consumed_trigger_ids: Sequence[int] = ()
+    ) -> int:
+        """Persist an agent run and atomically mark its triggers consumed."""
+        with self._transaction() as db:
+            cursor = db.execute(
+                """INSERT INTO agent_runs (
+                    lane, role, symbols_json, prompt, tool_calls_json,
+                    accepted_count, rejected_json, num_turns, credits,
+                    duration_s, timed_out, started_us
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    record.lane,
+                    record.role,
+                    json.dumps(list(record.symbols)),
+                    record.prompt,
+                    record.tool_calls_json,
+                    record.accepted_count,
+                    json.dumps(list(record.rejected_errors)),
+                    record.num_turns,
+                    record.credits,
+                    record.duration_s,
+                    int(record.timed_out),
+                    _us(record.started_at),
+                ),
+            )
+            run_id = cursor.lastrowid
+            if run_id is None:
+                raise RuntimeError("sqlite INSERT INTO agent_runs returned no lastrowid")
+            if consumed_trigger_ids:
+                placeholders = ",".join("?" for _ in consumed_trigger_ids)
+                db.execute(
+                    f"""UPDATE triggers SET consumed_by_run_id=?
+                    WHERE trigger_id IN ({placeholders})""",
+                    (run_id, *consumed_trigger_ids),
+                )
+        return run_id
+
+    def agent_runs(self, *, limit: int = 50) -> list[AgentRunRecord]:
+        rows = self._db.execute(
+            "SELECT * FROM agent_runs ORDER BY run_id DESC LIMIT ?", (limit,)
+        ).fetchall()
+        return [
+            AgentRunRecord(
+                run_id=row["run_id"],
+                lane=cast(Literal[1, 2], int(row["lane"])),
+                role=row["role"],
+                symbols=_decode_strings(row["symbols_json"]),
+                prompt=row["prompt"],
+                tool_calls_json=row["tool_calls_json"],
+                accepted_count=row["accepted_count"],
+                rejected_errors=_decode_strings(row["rejected_json"]),
+                num_turns=row["num_turns"],
+                credits=row["credits"],
+                duration_s=row["duration_s"],
+                timed_out=bool(row["timed_out"]),
+                started_at=_dt(row["started_us"]),
+            )
+            for row in rows
+        ]
+
+
+def _row_to_quote(row: sqlite3.Row) -> Quote:
+    return Quote(
+        symbol=row["symbol"],
+        last_price=row["last_price"],
+        prev_close=row["prev_close"],
+        open=row["open"],
+        high=row["high"],
+        low=row["low"],
+        volume=row["volume"],
+        ts=_dt(row["ts_us"]),
+    )
+
+
+def _row_to_plan(row: sqlite3.Row) -> SymbolPlan:
+    low = row["limit_low"]
+    high = row["limit_high"]
+    band = (float(low), float(high)) if low is not None and high is not None else None
+    return SymbolPlan(
+        plan_id=row["plan_id"],
+        symbol=row["symbol"],
+        stance=PlanStance(row["stance"]),
+        requested_weight=row["requested_weight"],
+        approved_weight=row["approved_weight"],
+        urgency=Urgency(row["urgency"]),
+        limit_band=band,
+        stop_price=row["stop_price"],
+        take_profit_price=row["take_profit_price"],
+        watch_levels=_decode_floats(row["watch_levels_json"]),
+        hold_overnight=bool(row["hold_overnight"]),
+        confidence=row["confidence"],
+        thesis=row["thesis"],
+        invalidation=row["invalidation"],
+        reason=row["reason"],
+        config_hash=row["config_hash"],
+        updated_at=_dt(row["updated_us"]),
+    )
+
+
+def _row_to_trigger(row: sqlite3.Row) -> PendingTrigger:
+    raw: Any = json.loads(row["details_json"])
+    details = dict(cast(dict[str, Any], raw)) if isinstance(raw, dict) else {}
+    return PendingTrigger(
+        trigger_id=row["trigger_id"],
+        type=TriggerType(row["type"]),
+        symbol=row["symbol"],
+        ts=_dt(row["ts_us"]),
+        details=details,
+    )
+
+
+def _decode_floats(payload: str) -> tuple[float, ...]:
+    raw: Any = json.loads(payload)
+    if not isinstance(raw, list):
+        return ()
+    return tuple(float(item) for item in cast(list[Any], raw))
+
+
+def _decode_strings(payload: str) -> tuple[str, ...]:
+    raw: Any = json.loads(payload)
+    if not isinstance(raw, list):
+        return ()
+    return tuple(str(item) for item in cast(list[Any], raw))
 
 
 def _new_fill(order: Order, old_qty: int, old_avg: float) -> Fill | None:
