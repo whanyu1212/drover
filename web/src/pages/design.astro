@@ -86,20 +86,24 @@ const modules = [
       <ol class="steps">
         <li><div><b>An event fires.</b><p>The detector watches the store: PRICE_BREAK, VOL_SPIKE, BAR_CLOSE, FILL, RISK_WARN, SCREEN and session events. Each event has a deterministic id so a duplicate cannot double an order.</p></div></li>
         <li><div><b>The agent wakes.</b><p>One event, one run, one timeout. It answers through <span class="mono">submit_decision</span> — a frozen pydantic model: action, symbol, qty, order type, prices, confidence, reason. Anything malformed is rejected before risk.</p></div></li>
-        <li><div><b>The gate decides.</b><p>Pure code checks the decision against position, sector and loss limits. Rejections are logged with the rule that fired.</p></div></li>
+        <li><div><b>The gate decides.</b><p>Pure code checks the decision against size, exposure and loss limits. Size breaches are resized down; anything else is rejected with the rule that fired logged.</p></div></li>
         <li><div><b>The executor places.</b><p>Limit orders carry a unique ref in moomoo's order note, tying every fill back to the decision that caused it.</p></div></li>
       </ol>
     </div>
     <div class="panel">
-      <div class="panel-title">Risk gate rules</div>
+      <div class="panel-title">Risk gate rules <span class="hint">starting defaults</span></div>
       <ul class="rules">
         <li>Max single position <span class="lim mono">10% of equity</span></li>
-        <li>Sector exposure cap <span class="lim mono">20%</span></li>
-        <li>Daily loss stop <span class="lim mono">−2% → halt</span></li>
-        <li>Minimum holding period <span class="lim mono">1 session</span></li>
-        <li>Account guard <span class="lim mono">paper only</span></li>
+        <li>Max gross exposure <span class="lim mono">100% · no leverage</span></li>
+        <li>Daily loss stop <span class="lim mono">−3% → flatten &amp; halt</span></li>
+        <li>Order rate <span class="lim mono">5 / min · 50 / day</span></li>
+        <li>No-trade band <span class="lim mono">skip &lt; 1.5% of equity</span></li>
+        <li>Minimum holding period <span class="lim mono">30 min · stops exempt</span></li>
+        <li>Order sanity <span class="lim mono">limit within 1% of last</span></li>
+        <li>Allowed symbols <span class="lim mono">watchlist + holdings</span></li>
+        <li>Shorting &amp; options <span class="lim mono">off</span></li>
       </ul>
-      <p class="note" style="margin:10px 0">The gate rejected 2 of 5 decisions in the sample log. Every rejection shows the rule that fired.</p>
+      <p class="note" style="margin:10px 0">Size breaches are resized down, not rejected; anything else is rejected with the rule logged. The gate rejected 2 of 5 decisions in the sample log.</p>
       <a class="link-btn" href="/decisions?gate=rejected">View rejected decisions in the log →</a>
     </div>
   </div>
