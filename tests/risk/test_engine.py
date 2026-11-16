@@ -136,18 +136,24 @@ def test_risk_mode_transitions_and_next_session_reset(store: StateStore, tmp_pat
     kill.touch()
     s_halt, _ = engine.update_risk_mode(at=T0 + timedelta(minutes=30))
     assert s_halt.mode is PortfolioRiskMode.HALTED
+    assert s_halt.halted_at == T0 + timedelta(minutes=30)
+    continued, _ = engine.update_risk_mode(at=T0 + timedelta(minutes=31))
+    assert continued.halted_at == s_halt.halted_at
 
     # Owner manual reset returns HALTED -> NORMAL immediately.
     reset = engine.reset_risk_mode(at=T0 + timedelta(minutes=35))
     assert reset.mode is PortfolioRiskMode.NORMAL
+    assert reset.halted_at is None
 
     # Re-halt via kill switch, then verify next US trading session also resets to NORMAL.
-    engine.update_risk_mode(at=T0 + timedelta(minutes=40))
+    second_halt, _ = engine.update_risk_mode(at=T0 + timedelta(minutes=40))
+    assert second_halt.halted_at == T0 + timedelta(minutes=40)
     kill.unlink()
     next_day = T0 + timedelta(days=1)
     s_next, _ = engine.update_risk_mode(at=next_day)
     assert s_next.mode is PortfolioRiskMode.NORMAL
     assert s_next.day_start_equity == 1_005_000
+    assert s_next.halted_at is None
 
 
 def test_clamps_symbol_and_gross_weights_across_pending_plans(store: StateStore) -> None:

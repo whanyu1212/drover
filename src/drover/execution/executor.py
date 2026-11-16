@@ -46,6 +46,7 @@ class ActionKind(StrEnum):
     SKIPPED_COLLAR = "SKIPPED_COLLAR"
     RATE_LIMITED = "RATE_LIMITED"
     OUTCOME_UNKNOWN = "OUTCOME_UNKNOWN"
+    REJECTED = "REJECTED"
 
 
 @dataclass(frozen=True)
@@ -130,6 +131,12 @@ class OrderExecutor:
         if plan.stance is PlanStance.KEEP or plan.approved_weight is None:
             return actions, fills
 
+        # A cancel acknowledgement can precede terminal broker status. Never cross an
+        # older revision with a replacement while that revision can still fill.
+        sym_open = await self._open_orders_for(plan.symbol)
+        if any(not _matches_plan_id(order, plan.plan_id) for order in sym_open):
+            return actions, fills
+
         delta, quote = await self._compute_share_delta(plan)
         if quote is None:
             return actions, fills
@@ -168,6 +175,8 @@ class OrderExecutor:
             w_act, w_fills = await self._cancel_orders(sym_open, reason=cancel_why, at=at)
             actions.extend(w_act)
             fills.extend(w_fills)
+            if await self._open_orders_for(plan.symbol):
+                return actions, fills
             delta, _ = await self._compute_share_delta(plan)
             if delta == 0:
                 return actions, fills
@@ -252,6 +261,14 @@ class OrderExecutor:
         req = OrderRequest(symbol=plan.symbol, side=side, qty=qty, limit_price=price, ref=ref)
         try:
             order_id = await self._broker.place_limit_order(req)
+        except BrokerApiError as err:
+            logger.warning("order rejected for %s (%s): %s", plan.symbol, ref, err)
+            return OrderAction(
+                kind=ActionKind.REJECTED,
+                symbol=plan.symbol,
+                detail=str(err),
+                ref=ref,
+            )
         except OrderOutcomeUnknownError:
             self._unknown_since[plan.symbol] = at
             logger.error(

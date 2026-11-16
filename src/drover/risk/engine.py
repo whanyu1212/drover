@@ -96,11 +96,19 @@ class RiskEngine:
 
         computed = self._target_mode(equity, day_start=day_start, peak=peak, force_halt=force_halt)
         next_mode = computed if _MODE_RANK[computed] > _MODE_RANK[base_mode] else base_mode
+        halted_at = None
+        if next_mode is PortfolioRiskMode.HALTED:
+            halted_at = (
+                prior.halted_at or at
+                if prior is not None and base_mode is PortfolioRiskMode.HALTED
+                else at
+            )
         snapshot = RiskStateSnapshot(
             mode=next_mode,
             day_start_equity=day_start,
             session_peak_equity=peak,
             updated_at=at,
+            halted_at=halted_at,
         )
         self._store.save_risk_state(snapshot)
 

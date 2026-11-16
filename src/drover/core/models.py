@@ -160,6 +160,7 @@ class RiskStateSnapshot(_Model):
     day_start_equity: float = Field(gt=0)
     session_peak_equity: float = Field(gt=0)
     updated_at: datetime
+    halted_at: datetime | None = None
 
 
 class AgentRunRecord(_Model):

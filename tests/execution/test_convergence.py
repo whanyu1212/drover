@@ -1,10 +1,11 @@
+import asyncio
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from drover.broker.base import OrderOutcomeUnknownError
+from drover.broker.base import BrokerApiError, BrokerAuthError, OrderOutcomeUnknownError
 from drover.broker.fake import FakeBroker
 from drover.core.ingestion import Ingestor, TickUpdate
 from drover.core.models import (
@@ -71,6 +72,12 @@ async def env(
     tmp_path: Path, clock: Clock
 ) -> tuple[FakeBroker, StateStore, RiskEngine, OrderExecutor, Lane0Runner]:
     broker = FakeBroker(cash=1_000_000.0, clock=clock)
+    return await _environment(broker, tmp_path, clock)
+
+
+async def _environment(
+    broker: FakeBroker, tmp_path: Path, clock: Clock
+) -> tuple[FakeBroker, StateStore, RiskEngine, OrderExecutor, Lane0Runner]:
     for sym, price in (("US.NVDA", 100.0), ("US.AAPL", 200.0)):
         broker.set_quote(_quote(sym, price, clock.now))
     store = StateStore(tmp_path / "drover.db")
@@ -81,6 +88,216 @@ async def env(
     executor = OrderExecutor(broker, store, cfg)
     lane0 = Lane0Runner(store, risk, executor)
     return broker, store, risk, executor, lane0
+
+
+@pytest.mark.parametrize("cancel_rejected", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_waits_for_cancel_confirmation(
+    tmp_path: Path, clock: Clock, cancel_rejected: bool, reverse: bool
+) -> None:
+    class DelayedCancelBroker(FakeBroker):
+        blocked = True
+
+        async def cancel_order(self, order_id: str) -> None:
+            if self.blocked:
+                if cancel_rejected:
+                    raise BrokerApiError("cancel", -5, "order still working")
+                return  # The broker acknowledges cancellation before it becomes terminal.
+            await super().cancel_order(order_id)
+
+    broker = DelayedCancelBroker(clock=clock)
+    _, store, risk, executor, _ = await _environment(broker, tmp_path, clock)
+    risk.evaluate_plan(_target(), tradable_symbols={"US.NVDA"}, at=clock.now)
+    [placed], _ = await executor.converge(at=clock.now)
+    assert placed.order_id is not None
+    if reverse:
+        broker.fill(placed.order_id, 400, 100.0)
+        risk.evaluate_plan(
+            PlanUpdate(
+                symbol="US.NVDA",
+                stance=PlanStance.EXIT,
+                urgency=Urgency.IMMEDIATE,
+                confidence=1.0,
+                thesis="Exit.",
+                invalidation="Reversal.",
+                reason="Exit.",
+            ),
+            tradable_symbols={"US.NVDA"},
+            at=clock.now,
+            bypass_min_hold=True,
+        )
+    clock.now += timedelta(seconds=21)
+
+    blocked, _ = await executor.converge(at=clock.now)
+
+    assert all(action.kind is not ActionKind.PLACED for action in blocked)
+    assert [order.order_id for order in store.orders(open_only=True)] == [placed.order_id]
+    assert len(await broker.list_orders(T0)) == 1
+
+    # The gate must also survive an executor restart while cancellation is still pending.
+    executor = OrderExecutor(broker, store, risk.config)
+    still_blocked, _ = await executor.converge(at=clock.now)
+    assert all(action.kind is not ActionKind.PLACED for action in still_blocked)
+    broker.blocked = False
+    recovered, _ = await executor.converge(at=clock.now)
+    assert [action.kind for action in recovered] == [ActionKind.CANCELLED, ActionKind.PLACED]
+    [working] = store.orders(open_only=True)
+    assert (working.side, working.qty) == (
+        (OrderSide.SELL, 400) if reverse else (OrderSide.BUY, 1000)
+    )
+
+
+async def test_rejection_keeps_ingestion_running(tmp_path: Path, clock: Clock) -> None:
+    class RejectingBroker(FakeBroker):
+        async def place_limit_order(self, request: OrderRequest) -> str:
+            if request.symbol == "US.AAPL":
+                raise BrokerApiError("place", -5, "order rejected")
+            return await super().place_limit_order(request)
+
+    broker = RejectingBroker(clock=clock)
+    _, store, risk, executor, lane0 = await _environment(broker, tmp_path, clock)
+    risk.evaluate_plan(_target(), tradable_symbols={"US.NVDA"}, at=clock.now)
+    [entry], _ = await executor.converge(at=clock.now)
+    assert entry.order_id is not None
+    broker.fill(entry.order_id, 1000, 100.0)
+    ingestor = Ingestor(broker, store, ["US.AAPL", "US.NVDA"], clock=clock, regime_symbols=())
+    await ingestor.poll_account()
+    risk.evaluate_plan(
+        _target("US.AAPL", stop_price=192.0), tradable_symbols={"US.AAPL"}, at=clock.now
+    )
+    stop = asyncio.Event()
+    ticks = 0
+
+    async def on_tick(update: TickUpdate) -> None:
+        nonlocal ticks
+        outcome = await lane0.on_tick(update)
+        ticks += 1
+        if ticks == 1:
+            assert any(action.kind is ActionKind.REJECTED for action in outcome.order_actions)
+            clock.now += timedelta(seconds=5)
+            broker.set_quote(_quote("US.NVDA", 96.0, clock.now))
+        else:
+            assert outcome.stop_exits == ("US.NVDA",)
+            stop.set()
+
+    await asyncio.wait_for(ingestor.run(stop, on_tick=on_tick), timeout=5)
+
+    assert ticks == 2
+    [exit_order] = store.orders(open_only=True)
+    assert (exit_order.symbol, exit_order.side, exit_order.qty) == ("US.NVDA", OrderSide.SELL, 1000)
+
+
+async def test_auth_failure_still_propagates(tmp_path: Path, clock: Clock) -> None:
+    class ExpiredBroker(FakeBroker):
+        async def place_limit_order(self, request: OrderRequest) -> str:
+            raise BrokerAuthError("paper login expired")
+
+    _, _, risk, _, lane0 = await _environment(ExpiredBroker(clock=clock), tmp_path, clock)
+    risk.evaluate_plan(_target(), tradable_symbols={"US.NVDA"}, at=clock.now)
+
+    with pytest.raises(BrokerAuthError, match="paper login expired"):
+        await lane0.on_tick(TickUpdate(at=clock.now))
+
+
+async def test_rehalt_replaces_exhausted_emergency(tmp_path: Path, clock: Clock) -> None:
+    broker, store, risk, _, lane0 = await _environment(FakeBroker(clock=clock), tmp_path, clock)
+    entry_id = await broker.place_limit_order(
+        OrderRequest(symbol="US.NVDA", side=OrderSide.BUY, qty=1000, limit_price=100.0, ref="seed")
+    )
+    broker.fill(entry_id, 1000, 100.0)
+    await Ingestor(broker, store, ["US.NVDA"], clock=clock, regime_symbols=()).poll_account()
+    assert risk.config.kill_switch_path is not None
+    risk.config.kill_switch_path.touch()
+    await lane0.on_tick(TickUpdate(at=clock.now))
+    first_emergency = store.plan("US.NVDA")
+    assert first_emergency is not None
+    for _ in range(4):
+        clock.now += timedelta(seconds=21)
+        await lane0.on_tick(TickUpdate(at=clock.now))
+    assert store.orders(open_only=True)[0].ref == f"plan-{first_emergency.plan_id}:5"
+
+    risk.config.kill_switch_path.unlink()
+    risk.reset_risk_mode(at=clock.now)
+    clock.now += timedelta(minutes=2)
+    risk.config.kill_switch_path.touch()
+    risk.update_risk_mode(at=clock.now)  # Crash after risk persistence, before scheduling exits.
+    restarted = Lane0Runner(store, risk, OrderExecutor(broker, store, risk.config))
+
+    await restarted.on_tick(TickUpdate(at=clock.now))
+
+    second_emergency = store.plan("US.NVDA")
+    assert second_emergency is not None and second_emergency.plan_id != first_emergency.plan_id
+    [working] = store.orders(open_only=True)
+    assert (working.side, working.qty, working.ref) == (
+        OrderSide.SELL,
+        1000,
+        f"plan-{second_emergency.plan_id}:1",
+    )
+
+
+@pytest.mark.parametrize("urgency", list(Urgency))
+@pytest.mark.parametrize("halt_persisted", [False, True])
+async def test_halt_revises_existing_exit(
+    tmp_path: Path, clock: Clock, urgency: Urgency, halt_persisted: bool
+) -> None:
+    broker, store, risk, _, lane0 = await _environment(FakeBroker(clock=clock), tmp_path, clock)
+    entry_id = await broker.place_limit_order(
+        OrderRequest(symbol="US.NVDA", side=OrderSide.BUY, qty=1000, limit_price=100.0, ref="seed")
+    )
+    broker.fill(entry_id, 1000, 100.0)
+    ingestor = Ingestor(broker, store, ["US.NVDA"], clock=clock, regime_symbols=())
+    await ingestor.poll_account()
+    old = risk.evaluate_plan(
+        PlanUpdate(
+            symbol="US.NVDA",
+            stance=PlanStance.EXIT,
+            urgency=urgency,
+            confidence=1.0,
+            thesis="Exit.",
+            invalidation="Reversal.",
+            reason="Exit.",
+        ),
+        tradable_symbols={"US.NVDA"},
+        at=clock.now,
+        bypass_min_hold=True,
+    ).plan
+    assert old is not None
+    for attempt in range(1, 6):
+        exit_id = await broker.place_limit_order(
+            OrderRequest(
+                symbol="US.NVDA",
+                side=OrderSide.SELL,
+                qty=1000,
+                limit_price=99.85,
+                ref=f"plan-{old.plan_id}:{attempt}",
+            )
+        )
+        if attempt < 5:
+            await broker.cancel_order(exit_id)
+    await ingestor.poll_account()
+    clock.now += timedelta(minutes=2)  # The previous attempts no longer occupy the minute cap.
+    assert risk.config.kill_switch_path is not None
+    risk.config.kill_switch_path.touch()
+    if halt_persisted:
+        risk.update_risk_mode(at=clock.now)
+
+    outcome = await lane0.on_tick(TickUpdate(at=clock.now))
+
+    emergency = store.plan("US.NVDA")
+    assert emergency is not None and emergency.plan_id != old.plan_id
+    assert emergency.stance is PlanStance.EXIT and emergency.urgency is Urgency.IMMEDIATE
+    assert outcome.risk_mode is PortfolioRiskMode.HALTED
+    [working] = store.orders(open_only=True)
+    assert (working.side, working.qty, working.ref) == (
+        OrderSide.SELL,
+        1000,
+        f"plan-{emergency.plan_id}:1",
+    )
+    clock.now += timedelta(seconds=5)
+    restarted = Lane0Runner(store, risk, OrderExecutor(broker, store, risk.config))
+    await restarted.on_tick(TickUpdate(at=clock.now))
+    assert store.plan("US.NVDA") == emergency
+    assert [order.order_id for order in store.orders(open_only=True)] == [working.order_id]
 
 
 async def test_immediate_convergence_places_once_and_reprices_after_20s(

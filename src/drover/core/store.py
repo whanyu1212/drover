@@ -196,6 +196,10 @@ _MIGRATIONS: list[str] = [
         started_us INTEGER NOT NULL
     );
     """,
+    """
+    ALTER TABLE risk_state ADD COLUMN halted_us INTEGER;
+    UPDATE risk_state SET halted_us = updated_us WHERE mode = 'HALTED';
+    """,
 ]
 
 _ORDER_SYNC_KEY = "orders"
@@ -643,12 +647,13 @@ class StateStore:
     def save_risk_state(self, state: RiskStateSnapshot) -> None:
         with self._transaction() as db:
             db.execute(
-                "INSERT OR REPLACE INTO risk_state VALUES (1,?,?,?,?)",
+                "INSERT OR REPLACE INTO risk_state VALUES (1,?,?,?,?,?)",
                 (
                     state.mode.value,
                     state.day_start_equity,
                     state.session_peak_equity,
                     _us(state.updated_at),
+                    _us(state.halted_at) if state.halted_at is not None else None,
                 ),
             )
 
@@ -661,6 +666,7 @@ class StateStore:
             day_start_equity=row["day_start_equity"],
             session_peak_equity=row["session_peak_equity"],
             updated_at=_dt(row["updated_us"]),
+            halted_at=_dt(row["halted_us"]) if row["halted_us"] is not None else None,
         )
 
     # Triggers and agent run audit log

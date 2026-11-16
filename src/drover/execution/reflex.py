@@ -23,6 +23,7 @@ from drover.execution.executor import OrderAction, OrderExecutor
 from drover.risk.engine import RiskEngine
 
 logger = logging.getLogger(__name__)
+_HALT_EXIT_REASON = "Flatten open position on transition to HALTED mode."
 
 
 @dataclass(frozen=True)
@@ -62,7 +63,7 @@ class Lane0Runner:
                 c_actions, c_fills = await self._executor.cancel_all_open(at=update.at)
                 actions.extend(c_actions)
                 extra_fills.extend(c_fills)
-            await self._schedule_halt_flattens(at=update.at)
+            await self._schedule_halt_flattens(at=update.at, halted_at=risk_state.halted_at)
 
         stop_exits: list[str] = []
         if risk_state.mode is not PortfolioRiskMode.HALTED:
@@ -100,14 +101,23 @@ class Lane0Runner:
                 ),
             )
 
-    async def _schedule_halt_flattens(self, *, at: datetime) -> None:
+    async def _schedule_halt_flattens(self, *, at: datetime, halted_at: datetime | None) -> None:
         positions = await asyncio.to_thread(self._store.positions)
         cfg_hash = self._risk.config.config_hash()
         for pos in positions:
             if pos.qty <= 0:
                 continue
             prior = await asyncio.to_thread(self._store.plan, pos.symbol)
-            if prior is not None and prior.stance is PlanStance.EXIT:
+            # Reuse only an emergency revision from this halt, including after a crash
+            # between persisting the risk transition and scheduling the exits.
+            if (
+                prior is not None
+                and prior.stance is PlanStance.EXIT
+                and prior.urgency is Urgency.IMMEDIATE
+                and prior.reason == _HALT_EXIT_REASON
+                and halted_at is not None
+                and prior.updated_at >= halted_at
+            ):
                 continue
             flatten = PlanUpdate(
                 symbol=pos.symbol,
@@ -116,7 +126,7 @@ class Lane0Runner:
                 confidence=1.0,
                 thesis=prior.thesis if prior else "HALTED emergency flatten.",
                 invalidation="Portfolio entered HALTED mode.",
-                reason="Flatten open position on transition to HALTED mode.",
+                reason=_HALT_EXIT_REASON,
             )
             await asyncio.to_thread(
                 self._store.save_plan,
