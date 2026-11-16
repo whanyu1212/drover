@@ -6,7 +6,6 @@ from pydantic import ValidationError
 
 from drover.core.models import (
     BookLevel,
-    Decision,
     OrderBookSnapshot,
     OrderRequest,
     OrderSide,
@@ -134,30 +133,3 @@ def test_rejects_bad_order_request(overrides: dict[str, Any]) -> None:
     }
     with pytest.raises(ValidationError):
         OrderRequest.model_validate({**request, **overrides})
-
-
-def test_legacy_decision_consistency() -> None:
-    hold = Decision(
-        action="HOLD", symbol="US.AAPL", qty=0, order_type="LIMIT", confidence=0.5, reason="Wait."
-    )
-    assert hold.action == "HOLD"
-    with pytest.raises(ValidationError):
-        Decision(
-            action="BUY",
-            symbol="US.AAPL",
-            qty=0,
-            order_type="LIMIT",
-            limit_price=100.0,
-            confidence=0.5,
-            reason="Bad qty.",
-        )
-    with pytest.raises(ValidationError):
-        Decision(
-            action="BUY",
-            symbol="US.AAPL",
-            qty=1,
-            order_type="LIMIT",
-            limit_price=None,
-            confidence=0.5,
-            reason="Missing limit.",
-        )

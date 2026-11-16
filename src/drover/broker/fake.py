@@ -1,4 +1,4 @@
-"""In-memory BrokerAdapter for tests and offline runs of the core."""
+"""In-memory BrokerAdapter for tests, replay and offline runs of the core."""
 
 import itertools
 from collections.abc import Callable, Sequence
@@ -9,7 +9,11 @@ from drover.core.models import (
     Bar,
     BarInterval,
     CashBalance,
+    FundamentalsDigest,
+    MacroEvent,
+    NewsDigestItem,
     Order,
+    OrderBookSnapshot,
     OrderRequest,
     OrderSide,
     OrderStatus,
@@ -21,8 +25,8 @@ from drover.core.models import (
 class FakeBroker:
     """A paper account that fills only when a test says so.
 
-    Market data is whatever the test sets. Orders rest until `fill` or `cancel_order`.
-    Cash and positions follow fills at the fill price; there are no fees.
+    Market data and context digests are whatever the test sets. Orders rest until `fill` or
+    `cancel_order`. Cash and positions follow fills at the fill price; there are no fees.
     """
 
     def __init__(
@@ -34,6 +38,10 @@ class FakeBroker:
         self._clock = clock
         self._quotes: dict[str, Quote] = {}
         self._bars: dict[tuple[str, BarInterval], list[Bar]] = {}
+        self._books: dict[str, OrderBookSnapshot] = {}
+        self._news: dict[str, list[NewsDigestItem]] = {}
+        self._fundamentals: dict[str, FundamentalsDigest] = {}
+        self._calendar: list[MacroEvent] = []
         self._orders: dict[str, Order] = {}
         self._positions: dict[str, Position] = {}
         self._order_ids = (str(n) for n in itertools.count(1))
@@ -43,6 +51,18 @@ class FakeBroker:
 
     def set_bars(self, symbol: str, interval: BarInterval, bars: Sequence[Bar]) -> None:
         self._bars[(symbol, interval)] = sorted(bars, key=lambda bar: bar.end)
+
+    def set_order_book(self, book: OrderBookSnapshot) -> None:
+        self._books[book.symbol] = book
+
+    def set_news(self, symbol: str, items: Sequence[NewsDigestItem]) -> None:
+        self._news[symbol] = list(items)
+
+    def set_fundamentals(self, digest: FundamentalsDigest) -> None:
+        self._fundamentals[digest.symbol] = digest
+
+    def set_macro_calendar(self, events: Sequence[MacroEvent]) -> None:
+        self._calendar = list(events)
 
     def fill(self, order_id: str, qty: int, price: float) -> None:
         """Fill `qty` more shares of a resting order at `price`."""
@@ -72,6 +92,23 @@ class FakeBroker:
 
     async def get_bars(self, symbol: str, interval: BarInterval, count: int) -> list[Bar]:
         return self._bars.get((symbol, interval), [])[-count:]
+
+    async def get_order_book(self, symbol: str, depth: int = 5) -> OrderBookSnapshot:
+        book = self._books.get(symbol)
+        if book is None:
+            return OrderBookSnapshot(symbol=symbol, ts=self._clock())
+        return book.model_copy(update={"bids": book.bids[:depth], "asks": book.asks[:depth]})
+
+    async def get_news(self, symbol: str, limit: int = 5) -> list[NewsDigestItem]:
+        return self._news.get(symbol, [])[:limit]
+
+    async def get_fundamentals(self, symbol: str) -> FundamentalsDigest:
+        return self._fundamentals.get(symbol, FundamentalsDigest(symbol=symbol))
+
+    async def get_macro_calendar(
+        self, date_yyyymmdd: str | None = None, limit: int = 10
+    ) -> list[MacroEvent]:
+        return self._calendar[:limit]
 
     async def get_cash(self) -> CashBalance:
         market_value = sum(p.market_value for p in self._positions.values())

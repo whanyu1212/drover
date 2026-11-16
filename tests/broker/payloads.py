@@ -133,3 +133,96 @@ BUSINESS_ERROR: dict[str, Any] = {
 }
 
 EMPTY_POSITIONS: dict[str, Any] = {"ret_code": 0, "ret_msg": "success", "data": {"positions": []}}
+
+ORDER_BOOK: dict[str, Any] = {
+    "ret_code": 0,
+    "ret_msg": "success",
+    "data": [
+        {
+            "code": "US.AAPL",
+            "books": [
+                {
+                    "exchange": "NASDAQ",
+                    "exchange_data_time_ms": 1794836680862,
+                    "bid_list": [
+                        {"price": 357.26, "volume": 1},
+                        {"price": 357.20, "volume": 23},
+                    ],
+                    "ask_list": [
+                        {"price": 357.44, "volume": 5},
+                    ],
+                },
+                {
+                    "exchange": "ARCA",
+                    "exchange_data_time_ms": 1794836683191,
+                    "bid_list": [
+                        {"price": 357.20, "volume": 2},
+                    ],
+                    "ask_list": [
+                        {"price": 357.40, "volume": 9},
+                    ],
+                },
+            ],
+        }
+    ],
+}
+
+NEWS_SEARCH: dict[str, Any] = {
+    "ret_code": 0,
+    "ret_msg": "success",
+    "data": {
+        "items": [
+            {
+                "title": "<b>Apple</b> launches HomeView hub",
+                "abstract": "\n",
+                "content": (
+                    '<p><nnstock stockcode="AAPL">$Apple (AAPL.US)$</nnstock></p>'
+                    "<p>Apple unveiled a 7-inch HomeView smart display &amp; speaker at $299.</p>"
+                ),
+                "publish_time": 1794827816000,
+                "source": "MarketWire",
+            }
+        ]
+    },
+}
+
+MARKET_SNAPSHOT: dict[str, Any] = {
+    "ret_code": 0,
+    "ret_msg": "success",
+    "data": {
+        "snapshot_list": [
+            {
+                "code": "US.AAPL",
+                "pe_ttm_ratio": 39.673,
+                "total_market_val": 5_177_380_481_140,
+            }
+        ]
+    },
+}
+
+ANALYST_CONSENSUS: dict[str, Any] = {
+    "ret_code": 0,
+    "ret_msg": "success",
+    "data": {
+        "average": 357.77,
+        "rating": 4,
+        "total": 25,
+    },
+}
+
+ECONOMIC_CALENDAR: dict[str, Any] = {
+    "ret_code": 0,
+    "ret_msg": "success",
+    "data": [
+        {
+            "event_text": "Initial Jobless Claims",
+            "event_time": 1794490200,
+            "country": "United States",
+            "star": 3,
+            "announce": "200K",
+            "predictive": "194K",
+            "previous": "191K",
+        }
+    ],
+    "pagination": {"has_more": False, "next_key": "-1"},
+}

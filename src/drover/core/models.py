@@ -239,62 +239,12 @@ class WatchlistEntry(_Model):
     thesis: str = Field(min_length=1)
     watch_levels: tuple[float, ...] = ()
     stop_price: float | None = Field(default=None, gt=0)
-    entry_level: float | None = None  # v0.5 compatibility; removed in Slice 2
-    exit_level: float | None = None  # v0.5 compatibility; removed in Slice 2
     screen_score: float
 
     @field_validator("watch_levels")
     @classmethod
     def _positive_levels(cls, levels: tuple[float, ...]) -> tuple[float, ...]:
         return _require_positive_levels(levels)
-
-
-# Legacy v0.5 contracts kept temporarily until Slice 2 updates `drover.agent.decision`.
-
-
-class EventType(StrEnum):
-    BAR_CLOSE = "BAR_CLOSE"
-    PRICE_BREAK = "PRICE_BREAK"
-    VOL_SPIKE = "VOL_SPIKE"
-    FILL = "FILL"
-    RISK_WARN = "RISK_WARN"
-    SCREEN = "SCREEN"
-    PORTFOLIO_REVIEW = "PORTFOLIO_REVIEW"
-    SESSION_OPEN = "SESSION_OPEN"
-    SESSION_CLOSE = "SESSION_CLOSE"
-    HEARTBEAT = "HEARTBEAT"
-    NEWS = "NEWS"
-
-
-class Event(_Model):
-    """Legacy v0.5 event envelope; superseded by `PendingTrigger` in Slice 2."""
-
-    id: str
-    type: EventType
-    symbol: str | None
-    ts: datetime
-    payload: dict[str, Any] = Field(default_factory=dict)
-
-
-class Decision(_Model):
-    """Legacy v0.5 decision contract; superseded by `PlanUpdate` in Slice 2."""
-
-    action: Literal["BUY", "SELL", "HOLD"]
-    symbol: str
-    qty: int = Field(ge=0)
-    order_type: Literal["LIMIT", "MARKET"]
-    limit_price: float | None = Field(default=None, gt=0)
-    stop_price: float | None = Field(default=None, gt=0)
-    confidence: float = Field(ge=0, le=1)
-    reason: str = Field(min_length=1)
-
-    @model_validator(mode="after")
-    def _consistent(self) -> Self:
-        if self.action != "HOLD" and self.qty == 0:
-            raise ValueError(f"{self.action} needs a positive qty")
-        if self.order_type == "LIMIT" and self.action != "HOLD" and self.limit_price is None:
-            raise ValueError("a LIMIT order needs limit_price")
-        return self
 
 
 class Quote(_Model):

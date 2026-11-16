@@ -254,3 +254,92 @@ def test_satisfies_broker_adapter() -> None:
     adapter: BrokerAdapter = MoomooBroker(RecordedCaller({}), PaperAccount(payloads.ACCOUNT_ID))
 
     assert adapter is not None
+
+
+async def test_merges_multi_venue_order_book() -> None:
+    broker, caller = await _verified_broker({"quote_order_book": [payloads.ORDER_BOOK]})
+
+    book = await broker.get_order_book("US.AAPL", depth=2)
+
+    assert caller.calls[-1] == ("quote_order_book", {"code": "US.AAPL", "num": 2})
+    assert [(b.price, b.volume) for b in book.bids] == [(357.26, 1), (357.20, 25)]
+    assert [(a.price, a.volume) for a in book.asks] == [(357.40, 9), (357.44, 5)]
+    assert book.ts == datetime(2026, 11, 16, 13, 44, 43, 191000, tzinfo=UTC)
+
+
+async def test_strips_html_and_prefix_in_news() -> None:
+    broker, caller = await _verified_broker({"news_search": [payloads.NEWS_SEARCH]})
+
+    [item] = await broker.get_news("US.AAPL", limit=3)
+
+    assert caller.calls[-1] == (
+        "news_search",
+        {"keyword": "AAPL", "lang": "en", "page_size": 3},
+    )
+    assert item.title == "Apple launches HomeView hub"
+    assert "<p>" not in item.summary and "<nnstock" not in item.summary
+    assert "7-inch HomeView smart display & speaker" in item.summary
+    assert item.source == "MarketWire"
+
+
+async def test_parses_fundamentals_and_etf_fallback() -> None:
+    broker, _ = await _verified_broker(
+        {
+            "quote_market_snapshot": [payloads.MARKET_SNAPSHOT, payloads.MARKET_SNAPSHOT],
+            "quote_research_analyst_consensus": [
+                payloads.ANALYST_CONSENSUS,
+                BrokerApiError("quote_research_analyst_consensus", -5, "unsupported"),
+            ],
+        }
+    )
+
+    equity = await broker.get_fundamentals("US.AAPL")
+    etf = await broker.get_fundamentals("US.SPY")
+
+    assert equity.consensus_rating == "Buy (n=25)"
+    assert equity.target_price == pytest.approx(357.77)
+    assert equity.pe_ttm == pytest.approx(39.673)
+    assert etf.consensus_rating is None
+    assert etf.pe_ttm == pytest.approx(39.673)
+
+
+async def test_parses_macro_calendar_seconds() -> None:
+    broker, caller = await _verified_broker(
+        {"quote_economic_calendar_hot": [payloads.ECONOMIC_CALENDAR]}
+    )
+
+    [event] = await broker.get_macro_calendar(date_yyyymmdd="20261112", limit=5)
+
+    assert caller.calls[-1] == (
+        "quote_economic_calendar_hot",
+        {"date": "20261112", "limit": 5, "timezone": "America/New_York"},
+    )
+    assert (event.title, event.importance, event.actual, event.forecast) == (
+        "Initial Jobless Claims",
+        "3/3",
+        "200K",
+        "194K",
+    )
+    assert event.scheduled_at == datetime(2026, 11, 12, 13, 30, tzinfo=UTC)
+
+
+async def test_normalises_bare_position_symbol() -> None:
+    reply = {
+        "ret_code": 0,
+        "data": {
+            "positions": [
+                {
+                    "symbol": "AAPL",
+                    "market": 2,
+                    "qty": "5",
+                    "cost_price": "350",
+                    "market_val": "1780",
+                }
+            ]
+        },
+    }
+    broker, _ = await _verified_broker({"sim_trade_position_list": [reply]})
+
+    [pos] = await broker.get_positions()
+
+    assert (pos.symbol, pos.qty, pos.avg_cost) == ("US.AAPL", 5, 350.0)

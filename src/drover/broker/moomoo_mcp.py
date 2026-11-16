@@ -1,8 +1,9 @@
 """Calls to moomoo's hosted MCP server, behind Drover's exact-name allowlist.
 
-Layer 5 of the permission gate (spec section 6): the core and the executor may call only
-the tools in `ALLOWED_TOOLS`, and every account-scoped call must name the configured paper
-account. Real-money `trading_*` and `crypto_*` tools can never be reached from here.
+Only Drover's Python core and `MoomooBroker` hold a moomoo token or call this client (spec
+section 6): agents never reach moomoo directly. Every call must name a tool in `ALLOWED_TOOLS`,
+and every account-scoped call must name the configured paper account. Real-money `trading_*`
+and `crypto_*` tools can never be reached from here.
 """
 
 import asyncio
@@ -16,7 +17,7 @@ from typing import Any, Protocol
 import httpx
 from mcp import ClientSession, McpError
 from mcp.client.streamable_http import streamable_http_client
-from mcp.types import CallToolResult, ListToolsResult
+from mcp.types import CallToolResult
 
 from drover.broker.base import (
     AccountMismatchError,
@@ -36,7 +37,17 @@ US_MARGIN_MARKET = 100
 # (a wrong id returns an empty position list), so the guard checks them itself.
 _ACCOUNT_FIELDS: dict[str, tuple[str, ...]] = {
     "quote_stock_quote": (),
+    "quote_market_snapshot": (),
     "quote_cur_kline": (),
+    "quote_history_kline": (),
+    "quote_order_book": (),
+    "quote_market_state": (),
+    "quote_research_analyst_consensus": (),
+    "quote_economic_calendar_hot": (),
+    "quote_stock_screen": (),
+    "quote_plate_list": (),
+    "quote_plate_stock": (),
+    "news_search": (),
     "sim_trade_account_list": (),
     "sim_trade_cash_info": ("acc_id",),
     "sim_trade_position_list": ("acc_id", "market"),
@@ -81,15 +92,6 @@ class HostedMcpCaller:
             return await session.call_tool(tool, dict(args))
 
         return decode_tool_result(tool, await self._in_session(tool, call_tool))
-
-    async def list_tool_names(self) -> list[str]:
-        """Names of every tool the server offers this login, read fresh."""
-
-        async def list_tools(session: ClientSession) -> ListToolsResult:
-            return await session.list_tools()
-
-        listed = await self._in_session("tools/list", list_tools)
-        return [listed_tool.name for listed_tool in listed.tools]
 
     async def _in_session[T](
         self, label: str, operation: Callable[[ClientSession], Awaitable[T]]
