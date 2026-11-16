@@ -1,0 +1,94 @@
+---
+import Base from '../layouts/Base.astro';
+
+const decisions = [
+  {
+    time: '14:32', gate: 'approved', action: 'BUY D05 · 200 @ 42.10', dir: 'up',
+    gateLabel: 'APPROVED',
+    trigger: 'Trigger: PRICE_BREAK — D05 +1.8% in 5 min on 2.4× volume',
+    why: 'Momentum breakout confirmed by volume; position stays under the 10% cap and financials sector has headroom.',
+    reject: null,
+  },
+  {
+    time: '13:05', gate: 'approved', action: 'HOLD Z74', dir: '',
+    gateLabel: 'APPROVED · no order',
+    trigger: 'Trigger: VOL_SPIKE — Z74 3.1× average volume',
+    why: 'Volume spike without price confirmation; thin book, likely a single block trade. No action.',
+    reject: null,
+  },
+  {
+    time: '11:47', gate: 'rejected', action: 'SELL U11 · 400', dir: 'down',
+    gateLabel: 'REJECTED',
+    trigger: 'Trigger: PRICE_BREAK — U11 −2.1% in 10 min',
+    why: 'Sharp drop with no news; cutting exposure to limit drawdown.',
+    reject: 'Gate: minimum holding period — position opened this session (1-session rule).',
+  },
+  {
+    time: '10:12', gate: 'rejected', action: 'BUY C6L · 500', dir: 'up',
+    gateLabel: 'REJECTED',
+    trigger: 'Trigger: PRICE_BREAK — C6L +1.5% at open',
+    why: 'Opening strength on travel sector recovery; adding to existing position.',
+    reject: 'Gate: sector exposure cap — industrials would reach 22.1% (limit 20%).',
+  },
+  {
+    time: '09:40', gate: 'approved', action: 'SELL D05 · 100', dir: 'down',
+    gateLabel: 'APPROVED',
+    trigger: 'Trigger: PRICE_BREAK — D05 +3% vs entry target',
+    why: 'Trimming one third at the pre-set target; remainder rides with a trailing stop.',
+    reject: null,
+  },
+];
+
+const approved = decisions.filter((d) => d.gate === 'approved').length;
+const rejected = decisions.length - approved;
+---
+
+<Base title="Decisions" active="decisions">
+  <div class="filters" id="dv-filters" role="group" aria-label="Filter decisions">
+    <button class="filter" data-filter="all" aria-pressed="true">All · {decisions.length}</button>
+    <button class="filter" data-filter="approved" aria-pressed="false">Approved · {approved}</button>
+    <button class="filter" data-filter="rejected" aria-pressed="false">Rejected · {rejected}</button>
+  </div>
+
+  <div id="dv-decision-list">
+    {decisions.map((d) => (
+      <article class="decision" data-gate={d.gate}>
+        <div class="dec-head">
+          <time class="mono">{d.time}</time>
+          <span class={`action ${d.dir}`}>{d.action}</span>
+          <span class={`badge ${d.gate === 'approved' ? 'ok' : 'no'} gate`}>{d.gateLabel}</span>
+        </div>
+        <div class="dec-trigger">{d.trigger}</div>
+        <p class="dec-why">“{d.why}”</p>
+        {d.reject && <p class="dec-reject">{d.reject}</p>}
+      </article>
+    ))}
+  </div>
+  <p class="empty-note" id="dv-empty" hidden>No decisions match this filter.</p>
+</Base>
+
+<script>
+  const filterBtns = Array.from(document.querySelectorAll<HTMLButtonElement>('#dv-filters .filter'));
+  const decisionEls = Array.from(document.querySelectorAll<HTMLElement>('#dv-decision-list .decision'));
+  const emptyNote = document.getElementById('dv-empty');
+
+  function applyFilter(f: string) {
+    filterBtns.forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.filter === f)));
+    let shown = 0;
+    decisionEls.forEach((d) => {
+      const show = f === 'all' || d.dataset.gate === f;
+      d.hidden = !show;
+      if (show) shown++;
+    });
+    if (emptyNote) emptyNote.hidden = shown > 0;
+    const url = new URL(window.location.href);
+    if (f === 'all') url.searchParams.delete('gate');
+    else url.searchParams.set('gate', f);
+    history.replaceState(null, '', url);
+  }
+
+  filterBtns.forEach((b) => b.addEventListener('click', () => applyFilter(b.dataset.filter ?? 'all')));
+
+  const initial = new URLSearchParams(window.location.search).get('gate');
+  applyFilter(initial === 'approved' || initial === 'rejected' ? initial : 'all');
+</script>

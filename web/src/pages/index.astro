@@ -1,0 +1,95 @@
+---
+import Base from '../layouts/Base.astro';
+
+const positions = [
+  { sym: 'D05', name: 'DBS Group', qty: '300', cost: '41.20', last: '42.10', pl: '+270.00', up: true, weight: '12.3%' },
+  { sym: 'U11', name: 'UOB', qty: '600', cost: '33.85', last: '33.40', pl: '−270.00', up: false, weight: '19.6%' },
+  { sym: 'Z74', name: 'Singtel', qty: '1,200', cost: '3.62', last: '3.71', pl: '+108.00', up: true, weight: '4.3%' },
+  { sym: 'C6L', name: 'Singapore Airlines', qty: '900', cost: '6.95', last: '7.18', pl: '+207.00', up: true, weight: '6.3%' },
+];
+
+const events = [
+  { time: '14:32', kind: 'evt', label: 'PRICE_BREAK', msg: 'D05 +1.8% / 5 min → agent woken, BUY approved' },
+  { time: '13:05', kind: 'evt', label: 'VOL_SPIKE', msg: 'Z74 3.1× avg volume → HOLD' },
+  { time: '11:47', kind: 'evt', label: 'PRICE_BREAK', msg: 'U11 −2.1% → SELL rejected by risk gate' },
+  { time: '09:15', kind: 'idle', label: 'SCREEN', msg: 'Daily shortlist refreshed · 12 symbols' },
+  { time: '08:30', kind: 'idle', label: 'SESSION_OPEN', msg: 'State rebuilt from broker · 0 fills lost' },
+];
+---
+
+<Base title="Dashboard" active="dashboard">
+  <div class="stats">
+    <div class="stat"><div class="lbl">Equity</div><div class="val mono">S$102,431</div><div class="sub up">+2.4% since Mon</div></div>
+    <div class="stat"><div class="lbl">Cash</div><div class="val mono">S$41,208</div><div class="sub muted">40.2% of equity</div></div>
+    <div class="stat"><div class="lbl">Day P&amp;L</div><div class="val mono up">+S$612</div><div class="sub up">+0.60%</div></div>
+    <div class="stat"><div class="lbl">Positions</div><div class="val mono">4 / 8</div><div class="sub muted">max concurrent</div></div>
+    <div class="stat"><div class="lbl">Risk budget used</div><div class="val mono">38%</div><div class="sub muted">daily loss stop at 2%</div></div>
+  </div>
+
+  <div class="dash-grid block">
+    <div class="panel chart">
+      <div class="panel-title">Equity curve <span class="hint">SGD · 5 sessions · mock</span></div>
+      <svg viewBox="0 0 560 190" role="img" aria-label="Equity curve rising from 100,000 to 102,431 SGD over five sessions, with a small dip on Wednesday">
+        <line class="gridline" x1="46" y1="20" x2="550" y2="20"></line>
+        <line class="gridline" x1="46" y1="75" x2="550" y2="75"></line>
+        <line class="gridline" x1="46" y1="130" x2="550" y2="130"></line>
+        <text class="axis" x="4" y="24">103k</text>
+        <text class="axis" x="4" y="79">102k</text>
+        <text class="axis" x="4" y="134">101k</text>
+        <text class="axis" x="4" y="176">100k</text>
+        <line class="gridline" x1="46" y1="172" x2="550" y2="172"></line>
+        <path class="eq-area" d="M46 172 L110 158 L170 140 L230 150 L290 118 L350 96 L410 104 L470 72 L550 48 L550 172 Z"></path>
+        <path class="eq-line" d="M46 172 L110 158 L170 140 L230 150 L290 118 L350 96 L410 104 L470 72 L550 48"></path>
+        <circle cx="550" cy="48" r="3.5" fill="var(--dv-accent)"></circle>
+        <text class="axis" x="46" y="188">Mon 10</text>
+        <text class="axis" x="160" y="188">Tue 11</text>
+        <text class="axis" x="280" y="188">Wed 12</text>
+        <text class="axis" x="400" y="188">Thu 13</text>
+        <text class="axis" x="512" y="188">Fri 14</text>
+      </svg>
+    </div>
+
+    <div class="panel">
+      <div class="panel-title">Decision agent</div>
+      <div class="agent-state"><span class="badge idle">IDLE</span><span class="aside">woken only on events</span></div>
+      <dl class="kv">
+        <dt>Last wake-up</dt><dd class="mono">14:32:07</dd>
+        <dt>Trigger</dt><dd>PRICE_BREAK · D05</dd>
+        <dt>Decision</dt><dd><span class="badge ok">BUY 200 · approved</span></dd>
+        <dt>Latency</dt><dd class="mono">3.2 s</dd>
+        <dt>Wake-ups today</dt><dd class="mono">5</dd>
+        <dt>Next daily screen</dt><dd class="mono">08:30 SGT</dd>
+      </dl>
+    </div>
+  </div>
+
+  <div class="dash-grid">
+    <div class="panel">
+      <div class="panel-title">Positions <span class="hint">quotes 14:35:02 · mock</span></div>
+      <table>
+        <thead><tr><th>Symbol</th><th>Qty</th><th class="col-hide">Avg cost</th><th>Last</th><th>P&amp;L</th><th class="col-hide">Weight</th></tr></thead>
+        <tbody>
+          {positions.map((p) => (
+            <tr>
+              <td><b>{p.sym}</b><span class="sym-name">{p.name}</span></td>
+              <td class="mono">{p.qty}</td>
+              <td class="mono col-hide">{p.cost}</td>
+              <td class="mono">{p.last}</td>
+              <td class={`mono ${p.up ? 'up' : 'down'}`}>{p.pl}</td>
+              <td class="mono col-hide">{p.weight}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+
+    <div class="panel">
+      <div class="panel-title">Event feed</div>
+      <ul class="feed">
+        {events.map((e) => (
+          <li><time class="mono">{e.time}</time><span class={`badge ${e.kind}`}>{e.label}</span><span class="msg">{e.msg}</span></li>
+        ))}
+      </ul>
+    </div>
+  </div>
+</Base>
