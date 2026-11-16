@@ -268,13 +268,20 @@ async def test_merges_multi_venue_order_book() -> None:
 
 
 async def test_strips_html_and_prefix_in_news() -> None:
-    broker, caller = await _verified_broker({"news_search": [payloads.NEWS_SEARCH]})
+    broker, caller = await _verified_broker(
+        {"news_search": [payloads.NEWS_SEARCH, payloads.NEWS_SEARCH]}
+    )
 
     [item] = await broker.get_news("US.AAPL", limit=3)
+    await broker.get_news("US.BRK.B", limit=2)
 
-    assert caller.calls[-1] == (
+    assert caller.calls[-2] == (
         "news_search",
         {"keyword": "AAPL", "lang": "en", "page_size": 3},
+    )
+    assert caller.calls[-1] == (
+        "news_search",
+        {"keyword": "BRK.B", "lang": "en", "page_size": 2},
     )
     assert item.title == "Apple launches HomeView hub"
     assert "<p>" not in item.summary and "<nnstock" not in item.summary
@@ -323,23 +330,54 @@ async def test_parses_macro_calendar_seconds() -> None:
     assert event.scheduled_at == datetime(2026, 11, 12, 13, 30, tzinfo=UTC)
 
 
-async def test_normalises_bare_position_symbol() -> None:
+@pytest.mark.parametrize(
+    ("raw_symbol", "market", "expected"),
+    [
+        ("AAPL", 2, "US.AAPL"),
+        ("AAPL", 100, "US.AAPL"),
+        ("BRK.B", 2, "US.BRK.B"),
+        ("BRK.B", None, "US.BRK.B"),
+        ("US.BRK.B", 2, "US.BRK.B"),
+        ("US.AAPL", None, "US.AAPL"),
+    ],
+)
+async def test_normalises_position_and_share_class_symbols(
+    raw_symbol: str, market: int | None, expected: str
+) -> None:
+    pos_item: dict[str, Any] = {
+        "symbol": raw_symbol,
+        "qty": "5",
+        "cost_price": "350",
+        "market_val": "1780",
+    }
+    if market is not None:
+        pos_item["market"] = market
+    pos_reply = {"ret_code": 0, "data": {"positions": [pos_item]}}
+    order_page = payloads.order_page([payloads.order_item(symbol="BRK.B", market=2)])
+    broker, _ = await _verified_broker(
+        {
+            "sim_trade_position_list": [pos_reply],
+            "sim_trade_history_order_list": [order_page],
+        }
+    )
+
+    [pos] = await broker.get_positions()
+    [order] = await broker.list_orders(since=START_OF_DAY)
+
+    assert (pos.symbol, pos.qty, pos.avg_cost) == (expected, 5, 350.0)
+    assert order.symbol == "US.BRK.B"
+
+
+async def test_rejects_foreign_prefixed_position_symbol() -> None:
     reply = {
         "ret_code": 0,
         "data": {
             "positions": [
-                {
-                    "symbol": "AAPL",
-                    "market": 2,
-                    "qty": "5",
-                    "cost_price": "350",
-                    "market_val": "1780",
-                }
+                {"symbol": "HK.00700", "qty": "100", "cost_price": "400", "market_val": "40000"}
             ]
         },
     }
     broker, _ = await _verified_broker({"sim_trade_position_list": [reply]})
 
-    [pos] = await broker.get_positions()
-
-    assert (pos.symbol, pos.qty, pos.avg_cost) == ("US.AAPL", 5, 350.0)
+    with pytest.raises(BrokerResponseError, match=r"HK\.00700"):
+        await broker.get_positions()

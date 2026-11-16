@@ -58,6 +58,7 @@ _KTYPE = {
     BarInterval.DAY: 2,
 }
 _ORDER_MARKET_PREFIX = {2: "US", 100: "US"}
+_MARKET_PREFIXES = frozenset({"US", "HK", "SH", "SZ", "SG", "JP", "AU", "CA"})
 _SIDES = {1: OrderSide.BUY, 2: OrderSide.SELL}
 _SIDE_CODES = {side: code for code, side in _SIDES.items()}
 _RATING_LABELS = {
@@ -169,7 +170,7 @@ class MoomooBroker:
     async def get_news(self, symbol: str, limit: int = 5) -> list[NewsDigestItem]:
         if not 1 <= limit <= _MAX_NEWS_LIMIT:
             raise ValueError(f"limit must be 1 to {_MAX_NEWS_LIMIT}, got {limit}")
-        keyword = symbol.split(".", 1)[-1]
+        keyword = _strip_market_prefix(symbol)
         payload = await self._tools.call(
             "news_search", {"keyword": keyword, "lang": "en", "page_size": limit}
         )
@@ -348,12 +349,22 @@ def _whole(value: Any, key: str) -> int:
     return int(number)
 
 
+def _strip_market_prefix(symbol: str) -> str:
+    head, dot, tail = symbol.partition(".")
+    return tail if dot and head in _MARKET_PREFIXES else symbol
+
+
 def _normalise_symbol(raw_symbol: str, market: Any) -> str:
-    if "." in raw_symbol:
-        return raw_symbol
     prefix = _ORDER_MARKET_PREFIX.get(market, "US" if market is None else None)
     if prefix is None:
         raise BrokerResponseError(f"symbol {raw_symbol!r} has unknown market {market!r}")
+    head, dot, _ = raw_symbol.partition(".")
+    if dot and head in _MARKET_PREFIXES:
+        if head != prefix:
+            raise BrokerResponseError(
+                f"symbol {raw_symbol!r} prefix disagrees with market {market!r}"
+            )
+        return raw_symbol
     return f"{prefix}.{raw_symbol}"
 
 
