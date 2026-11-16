@@ -1,0 +1,58 @@
+---
+import '../styles/global.css';
+
+interface Props {
+  title: string;
+  active: 'dashboard' | 'design' | 'decisions';
+}
+
+const { title, active } = Astro.props;
+
+const tabs = [
+  { id: 'dashboard', href: '/', label: 'Dashboard' },
+  { id: 'design', href: '/design', label: 'Design' },
+  { id: 'decisions', href: '/decisions', label: 'Decisions' },
+] as const;
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <meta name="generator" content={Astro.generator} />
+    <title>{title} · drover</title>
+  </head>
+  <body>
+    <div class="shell">
+      <header>
+        <div class="brand">
+          <a href="/">
+            <svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true">
+              <rect x="1" y="1" width="18" height="18" rx="5" fill="var(--dv-accent-soft)" stroke="var(--dv-accent)"></rect>
+              <path d="M5 13 L8 8 L11 11 L15 6" fill="none" stroke="var(--dv-accent)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"></path>
+            </svg>
+            drover
+          </a>
+          <span class="paper-badge">PAPER</span>
+        </div>
+        <nav aria-label="Sections">
+          {tabs.map((t) => (
+            <a class="tab" href={t.href} aria-current={active === t.id ? 'page' : undefined}>{t.label}</a>
+          ))}
+        </nav>
+        <div class="conn"><span class="dot" aria-hidden="true"></span> moomoo sim · mock data</div>
+      </header>
+
+      <main>
+        <slot />
+      </main>
+
+      <footer>
+        <span>drover · Moomoo SG × Qoder AI Trading Agent Challenge</span>
+        <span>Astro shell · FastAPI SSE backend pending</span>
+      </footer>
+    </div>
+  </body>
+</html>
