@@ -434,22 +434,17 @@ class StateStore:
                         fills.append(fill)
                 db.execute(
                     "INSERT OR REPLACE INTO orders VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (
-                        order.order_id,
-                        order.symbol,
-                        order.side.value,
-                        order.qty,
-                        order.limit_price,
-                        order.status.value,
-                        order.status_code,
-                        order.filled_qty,
-                        order.avg_fill_price,
-                        order.ref,
-                        _us(order.created_at),
-                        _us(order.updated_at),
-                    ),
+                    _order_tuple(order),
                 )
         return fills
+
+    def record_submitted_order(self, order: Order) -> None:
+        """Record a newly placed order immediately so convergence sees it before the next sync."""
+        with self._transaction() as db:
+            db.execute(
+                "INSERT OR IGNORE INTO orders VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                _order_tuple(order),
+            )
 
     def orders(self, *, open_only: bool = False) -> list[Order]:
         query = "SELECT * FROM orders"
@@ -827,6 +822,23 @@ def _decode_strings(payload: str) -> tuple[str, ...]:
     if not isinstance(raw, list):
         return ()
     return tuple(str(item) for item in cast(list[Any], raw))
+
+
+def _order_tuple(order: Order) -> tuple[Any, ...]:
+    return (
+        order.order_id,
+        order.symbol,
+        order.side.value,
+        order.qty,
+        order.limit_price,
+        order.status.value,
+        order.status_code,
+        order.filled_qty,
+        order.avg_fill_price,
+        order.ref,
+        _us(order.created_at),
+        _us(order.updated_at),
+    )
 
 
 def _new_fill(order: Order, old_qty: int, old_avg: float) -> Fill | None:

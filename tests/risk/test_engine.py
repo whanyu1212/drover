@@ -1,0 +1,289 @@
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+from pydantic import ValidationError
+
+from drover.core.models import (
+    CashBalance,
+    Order,
+    OrderSide,
+    OrderStatus,
+    PlanStance,
+    PlanUpdate,
+    PortfolioRiskMode,
+    Position,
+    Quote,
+    TriggerType,
+    Urgency,
+)
+from drover.core.store import StateStore
+from drover.risk import PlanVerdict, RiskConfig, RiskEngine
+
+T0 = datetime(2026, 11, 16, 15, 0, tzinfo=UTC)  # Mon 10:00 ET
+
+
+def _quote(symbol: str, last: float, at: datetime = T0) -> Quote:
+    return Quote(
+        symbol=symbol,
+        last_price=last,
+        prev_close=last,
+        open=last,
+        high=last,
+        low=last,
+        volume=100_000,
+        ts=at,
+    )
+
+
+def _target(symbol: str = "US.NVDA", weight: float = 0.10, **overrides: Any) -> PlanUpdate:
+    fields: dict[str, Any] = {
+        "symbol": symbol,
+        "stance": PlanStance.TARGET,
+        "target_weight": weight,
+        "urgency": Urgency.IMMEDIATE,
+        "stop_price": 97.0,
+        "confidence": 0.8,
+        "thesis": "Breakout on volume.",
+        "invalidation": "Below 97.",
+        "reason": "Open position.",
+    }
+    fields.update(overrides)
+    return PlanUpdate(**fields)
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> StateStore:
+    s = StateStore(tmp_path / "drover.db")
+    s.save_cash(
+        CashBalance(cash=1_000_000, buying_power=2_000_000, total_assets=1_000_000, market_value=0),
+        T0,
+        snapshot=True,
+    )
+    s.upsert_quotes([_quote("US.NVDA", 100.0), _quote("US.AAPL", 200.0)])
+    return s
+
+
+@pytest.mark.parametrize(
+    "bad_kwargs",
+    [
+        {"defensive_day_loss_pct": 0.03, "halted_day_loss_pct": 0.03},
+        {"max_symbol_weight": 0.6, "max_gross_exposure": 0.5},
+        {"marketable_offset_pct": 0.02, "sanity_collar_pct": 0.01},
+    ],
+)
+def test_rejects_inconsistent_risk_config(bad_kwargs: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError):
+        RiskConfig(**bad_kwargs)
+
+
+def test_accepts_equal_boundary_caps() -> None:
+    cfg = RiskConfig(
+        max_symbol_weight=0.5,
+        max_gross_exposure=0.5,
+        marketable_offset_pct=0.01,
+        sanity_collar_pct=0.01,
+    )
+    assert cfg.max_symbol_weight == 0.5
+
+
+def test_config_round_trip_and_hash(tmp_path: Path) -> None:
+    cfg = RiskConfig(max_symbol_weight=0.18, kill_switch_path=tmp_path / "KILL")
+    cfg_file = tmp_path / "strategy_config.json"
+    cfg_file.write_text(cfg.model_dump_json())
+
+    loaded = RiskConfig.from_json_file(cfg_file)
+
+    assert loaded.max_symbol_weight == 0.18
+    assert loaded.config_hash() == RiskConfig(max_symbol_weight=0.18).config_hash()
+
+
+def test_risk_mode_transitions_and_next_session_reset(store: StateStore, tmp_path: Path) -> None:
+    kill = tmp_path / "KILL"
+    engine = RiskEngine(store, RiskConfig(kill_switch_path=kill))
+
+    s0, trig0 = engine.update_risk_mode(at=T0)
+    assert (s0.mode, trig0) == (PortfolioRiskMode.NORMAL, None)
+
+    # Rally to 1.02M, then pull back -2.6% from peak to 993.48k (day P&L only -0.65%).
+    store.save_cash(
+        CashBalance(cash=1_020_000, buying_power=2_000_000, total_assets=1_020_000, market_value=0),
+        T0 + timedelta(minutes=10),
+        snapshot=False,
+    )
+    engine.update_risk_mode(at=T0 + timedelta(minutes=10))
+    store.save_cash(
+        CashBalance(cash=993_000, buying_power=2_000_000, total_assets=993_000, market_value=0),
+        T0 + timedelta(minutes=20),
+        snapshot=False,
+    )
+    s_def, trig_def = engine.update_risk_mode(at=T0 + timedelta(minutes=20))
+
+    assert s_def.mode is PortfolioRiskMode.DEFENSIVE
+    assert trig_def is not None and trig_def.type is TriggerType.RISK_REVIEW
+
+    # Intraday bounce does not oscillate back to NORMAL or emit duplicate RISK_REVIEW.
+    store.save_cash(
+        CashBalance(cash=1_005_000, buying_power=2_000_000, total_assets=1_005_000, market_value=0),
+        T0 + timedelta(minutes=25),
+        snapshot=False,
+    )
+    s_bounce, trig_dup = engine.update_risk_mode(at=T0 + timedelta(minutes=25))
+    assert (s_bounce.mode, trig_dup) == (PortfolioRiskMode.DEFENSIVE, None)
+
+    # Kill switch escalates to HALTED.
+    kill.touch()
+    s_halt, _ = engine.update_risk_mode(at=T0 + timedelta(minutes=30))
+    assert s_halt.mode is PortfolioRiskMode.HALTED
+
+    # Owner manual reset returns HALTED -> NORMAL immediately.
+    reset = engine.reset_risk_mode(at=T0 + timedelta(minutes=35))
+    assert reset.mode is PortfolioRiskMode.NORMAL
+
+    # Re-halt via kill switch, then verify next US trading session also resets to NORMAL.
+    engine.update_risk_mode(at=T0 + timedelta(minutes=40))
+    kill.unlink()
+    next_day = T0 + timedelta(days=1)
+    s_next, _ = engine.update_risk_mode(at=next_day)
+    assert s_next.mode is PortfolioRiskMode.NORMAL
+    assert s_next.day_start_equity == 1_005_000
+
+
+def test_clamps_symbol_and_gross_weights_across_pending_plans(store: StateStore) -> None:
+    cfg = RiskConfig(max_symbol_weight=0.15, max_gross_exposure=0.25)
+    engine = RiskEngine(store, cfg)
+    tradable = {"US.NVDA", "US.AAPL"}
+
+    first = engine.evaluate_plan(_target("US.NVDA", 0.22), tradable_symbols=tradable, at=T0)
+    second = engine.evaluate_plan(
+        _target("US.AAPL", 0.15, stop_price=194.0), tradable_symbols=tradable, at=T0
+    )
+
+    assert first.verdict is PlanVerdict.APPROVED and first.plan is not None
+    assert (first.plan.requested_weight, first.plan.approved_weight) == (0.22, 0.15)
+    assert second.verdict is PlanVerdict.APPROVED and second.plan is not None
+    assert second.plan.approved_weight == pytest.approx(0.10)
+
+
+def test_tightens_wide_stop_and_respects_pullback_band(store: StateStore) -> None:
+    engine = RiskEngine(store, RiskConfig(max_stop_distance_pct=0.05))
+    tradable = {"US.NVDA"}
+
+    wide = engine.evaluate_plan(
+        _target("US.NVDA", 0.10, stop_price=85.0), tradable_symbols=tradable, at=T0
+    )
+    pullback = engine.evaluate_plan(
+        _target(
+            "US.NVDA",
+            0.10,
+            urgency=Urgency.PASSIVE,
+            limit_band=(92.0, 93.0),
+            stop_price=88.0,
+        ),
+        tradable_symbols=tradable,
+        at=T0,
+    )
+    above_mkt = engine.evaluate_plan(
+        _target("US.NVDA", 0.10, stop_price=101.0), tradable_symbols=tradable, at=T0
+    )
+
+    assert wide.plan is not None and wide.plan.stop_price == pytest.approx(95.0)
+    assert pullback.plan is not None and pullback.plan.stop_price == pytest.approx(88.0)
+    assert above_mkt.verdict is PlanVerdict.REJECTED
+
+
+def test_asymmetric_no_trade_band_and_min_hold(store: StateStore) -> None:
+    engine = RiskEngine(store, RiskConfig(no_trade_band_weight=0.015, min_hold_minutes=20))
+    tradable = {"US.NVDA"}
+    # Hold 1,000 shares @ $100 = 10% weight, bought at T0.
+    store.replace_positions([Position(symbol="US.NVDA", qty=1000, avg_cost=100, market_value=1e5)])
+    store.save_cash(
+        CashBalance(cash=900_000, buying_power=1_800_000, total_assets=1_000_000, market_value=1e5),
+        T0,
+        snapshot=False,
+    )
+    store.apply_orders(
+        [
+            Order(
+                order_id="1",
+                symbol="US.NVDA",
+                side=OrderSide.BUY,
+                qty=1000,
+                limit_price=100.0,
+                status=OrderStatus.FILLED,
+                status_code=2,
+                filled_qty=1000,
+                avg_fill_price=100.0,
+                ref="plan-1:1",
+                created_at=T0,
+                updated_at=T0,
+            )
+        ],
+        synced_at=T0,
+    )
+
+    # +1.0% add is blocked by the 1.5% no-trade band.
+    tiny_add = engine.evaluate_plan(
+        _target("US.NVDA", 0.11), tradable_symbols=tradable, at=T0 + timedelta(minutes=25)
+    )
+    assert tiny_add.verdict is PlanVerdict.REJECTED
+
+    # Discretionary trim at +5m in NORMAL mode is blocked by 20m min hold...
+    early_trim = engine.evaluate_plan(
+        _target("US.NVDA", 0.09), tradable_symbols=tradable, at=T0 + timedelta(minutes=5)
+    )
+    assert early_trim.verdict is PlanVerdict.REJECTED
+
+    # ...but after 20m (or in DEFENSIVE / bypass_min_hold), even a -1.0% trim passes!
+    bypassed = engine.evaluate_plan(
+        _target("US.NVDA", 0.09),
+        tradable_symbols=tradable,
+        at=T0 + timedelta(minutes=5),
+        bypass_min_hold=True,
+    )
+    assert bypassed.verdict is PlanVerdict.APPROVED and bypassed.plan is not None
+    assert bypassed.plan.approved_weight == pytest.approx(0.09)
+
+
+def test_defensive_blocks_adds_but_allows_trims_and_keep_carries_stop(store: StateStore) -> None:
+    engine = RiskEngine(store)
+    tradable = {"US.NVDA", "US.AAPL"}
+    # Anchor day_start_equity at $1M before taking a -2.5% hit to $975k.
+    engine.update_risk_mode(at=T0 - timedelta(minutes=5))
+    store.replace_positions([Position(symbol="US.NVDA", qty=1000, avg_cost=100, market_value=1e5)])
+    store.save_cash(
+        CashBalance(cash=875_000, buying_power=1_750_000, total_assets=975_000, market_value=1e5),
+        T0,
+        snapshot=False,
+    )
+    engine.evaluate_plan(
+        _target("US.NVDA", 0.10, stop_price=96.0), tradable_symbols=tradable, at=T0
+    )
+    state, _ = engine.update_risk_mode(at=T0)
+    assert state.mode is PortfolioRiskMode.DEFENSIVE
+
+    new_buy = engine.evaluate_plan(
+        _target("US.AAPL", 0.08, stop_price=194.0), tradable_symbols=tradable, at=T0
+    )
+    trim = engine.evaluate_plan(
+        _target("US.NVDA", 0.05, stop_price=96.0), tradable_symbols=tradable, at=T0
+    )
+    keep = engine.evaluate_plan(
+        PlanUpdate(
+            symbol="US.NVDA",
+            stance=PlanStance.KEEP,
+            watch_levels=(105.0,),
+            confidence=0.7,
+            thesis="Hold trimmed core.",
+            invalidation="Below 96.",
+            reason="Keep stop intact.",
+        ),
+        tradable_symbols=tradable,
+        at=T0,
+    )
+
+    assert new_buy.verdict is PlanVerdict.REJECTED
+    assert trim.verdict is PlanVerdict.APPROVED
+    assert keep.verdict is PlanVerdict.APPROVED and keep.plan is not None
+    assert keep.plan.stop_price == pytest.approx(96.0)

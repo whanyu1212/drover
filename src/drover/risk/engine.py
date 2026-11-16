@@ -1,0 +1,413 @@
+"""Pure-code graduated portfolio risk engine and `PlanUpdate` gate (spec section 8)."""
+
+import logging
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from enum import StrEnum
+from zoneinfo import ZoneInfo
+
+from drover.core.models import (
+    CashBalance,
+    OrderSide,
+    PendingTrigger,
+    PlanStance,
+    PlanUpdate,
+    PortfolioRiskMode,
+    Position,
+    Quote,
+    RiskStateSnapshot,
+    SymbolPlan,
+    TriggerType,
+)
+from drover.core.store import StateStore
+from drover.risk.config import DEFAULT_RISK_CONFIG, RiskConfig
+
+logger = logging.getLogger(__name__)
+
+NEW_YORK = ZoneInfo("America/New_York")
+_MODE_RANK = {
+    PortfolioRiskMode.NORMAL: 0,
+    PortfolioRiskMode.DEFENSIVE: 1,
+    PortfolioRiskMode.HALTED: 2,
+}
+
+
+class PlanVerdict(StrEnum):
+    APPROVED = "APPROVED"
+    REJECTED = "REJECTED"
+
+
+@dataclass(frozen=True)
+class PlanEvaluation:
+    verdict: PlanVerdict
+    plan: SymbolPlan | None
+    adjustments: tuple[str, ...] = ()
+    rejection_reason: str | None = None
+
+
+def mark_equity(
+    cash: CashBalance,
+    positions: Sequence[Position],
+    quotes: Mapping[str, Quote],
+) -> float:
+    """Mark positions to live quotes while preserving broker cash/margin balances."""
+    live_mv = sum(
+        p.qty * quotes[p.symbol].last_price if p.symbol in quotes else p.market_value
+        for p in positions
+    )
+    return cash.total_assets - cash.market_value + live_mv
+
+
+class RiskEngine:
+    """Evaluates portfolio drawdown state and clamps/approves agent `PlanUpdate`s."""
+
+    def __init__(self, store: StateStore, config: RiskConfig = DEFAULT_RISK_CONFIG) -> None:
+        self._store = store
+        self._config = config
+
+    @property
+    def config(self) -> RiskConfig:
+        return self._config
+
+    def kill_switch_tripped(self) -> bool:
+        path = self._config.kill_switch_path
+        return path is not None and path.exists()
+
+    def update_risk_mode(
+        self, *, at: datetime, force_halt: bool = False
+    ) -> tuple[RiskStateSnapshot, PendingTrigger | None]:
+        """Step the `NORMAL -> DEFENSIVE -> HALTED` state machine and persist it."""
+        cash = self._store.cash()
+        if cash is None:
+            raise RuntimeError("cannot evaluate risk mode before cash is loaded into StateStore")
+        quotes = {q.symbol: q for q in self._store.quotes()}
+        equity = mark_equity(cash, self._store.positions(), quotes)
+        prior = self._store.risk_state()
+
+        if prior is None or _new_ny_session(prior.updated_at, at):
+            day_start = equity
+            peak = equity
+            base_mode = PortfolioRiskMode.NORMAL
+        else:
+            day_start = prior.day_start_equity
+            peak = max(prior.session_peak_equity, equity)
+            base_mode = prior.mode
+
+        computed = self._target_mode(equity, day_start=day_start, peak=peak, force_halt=force_halt)
+        next_mode = computed if _MODE_RANK[computed] > _MODE_RANK[base_mode] else base_mode
+        snapshot = RiskStateSnapshot(
+            mode=next_mode,
+            day_start_equity=day_start,
+            session_peak_equity=peak,
+            updated_at=at,
+        )
+        self._store.save_risk_state(snapshot)
+
+        trigger: PendingTrigger | None = None
+        if base_mode is PortfolioRiskMode.NORMAL and next_mode is PortfolioRiskMode.DEFENSIVE:
+            day_ret = (equity - day_start) / day_start
+            dd = (equity - peak) / peak
+            trigger = self._store.add_trigger(
+                PendingTrigger(
+                    type=TriggerType.RISK_REVIEW,
+                    ts=at,
+                    details={"day_return": round(day_ret, 4), "drawdown": round(dd, 4)},
+                )
+            )
+            logger.warning(
+                "entered DEFENSIVE risk mode (day %.2f%%, dd %.2f%%)", day_ret * 100, dd * 100
+            )
+        elif base_mode is not PortfolioRiskMode.HALTED and next_mode is PortfolioRiskMode.HALTED:
+            logger.error("entered HALTED risk mode at equity %.2f", equity)
+        return snapshot, trigger
+
+    def reset_risk_mode(self, *, at: datetime) -> RiskStateSnapshot:
+        """Owner reset back to `NORMAL`, anchored to current live equity."""
+        cash = self._store.cash()
+        if cash is None:
+            raise RuntimeError("cannot reset risk mode before cash is loaded into StateStore")
+        quotes = {q.symbol: q for q in self._store.quotes()}
+        equity = mark_equity(cash, self._store.positions(), quotes)
+        snapshot = RiskStateSnapshot(
+            mode=PortfolioRiskMode.NORMAL,
+            day_start_equity=equity,
+            session_peak_equity=equity,
+            updated_at=at,
+        )
+        self._store.save_risk_state(snapshot)
+        return snapshot
+
+    def evaluate_plan(
+        self,
+        update: PlanUpdate,
+        *,
+        tradable_symbols: Collection[str],
+        at: datetime,
+        bypass_min_hold: bool = False,
+    ) -> PlanEvaluation:
+        """Check `update` against portfolio risk rules; clamp weights/stops or reject."""
+        if update.symbol not in tradable_symbols:
+            return _reject(f"{update.symbol} is not on the active watchlist or holdings")
+        cash = self._store.cash()
+        if cash is None:
+            return _reject("account cash is not loaded")
+
+        quotes = {q.symbol: q for q in self._store.quotes()}
+        positions = self._store.positions()
+        equity = mark_equity(cash, positions, quotes)
+        if equity <= 0:
+            return _reject(f"non-positive portfolio equity {equity:.2f}")
+
+        risk_state = self._store.risk_state()
+        mode = risk_state.mode if risk_state is not None else PortfolioRiskMode.NORMAL
+        if mode is PortfolioRiskMode.HALTED:
+            return _reject("portfolio is HALTED; new agent plans are rejected")
+
+        held = next((p for p in positions if p.symbol == update.symbol), None)
+        quote = quotes.get(update.symbol)
+        current_weight = _position_weight(held, quote, equity)
+        prior_plan = self._store.plan(update.symbol)
+
+        if update.stance is PlanStance.KEEP:
+            return self._approve_keep(update, held=held, quote=quote, prior=prior_plan, at=at)
+        if update.stance is PlanStance.EXIT:
+            hold_err = self._check_min_hold(
+                update.symbol, held=held, mode=mode, at=at, bypass=bypass_min_hold
+            )
+            if hold_err is not None:
+                return _reject(hold_err)
+            saved = self._store.save_plan(
+                update,
+                approved_weight=0.0,
+                updated_at=at,
+                config_hash=self._config.config_hash(),
+            )
+            return PlanEvaluation(verdict=PlanVerdict.APPROVED, plan=saved)
+
+        return self._evaluate_target(
+            update,
+            mode=mode,
+            equity=equity,
+            positions=positions,
+            quotes=quotes,
+            held=held,
+            quote=quote,
+            current_weight=current_weight,
+            at=at,
+            bypass_min_hold=bypass_min_hold,
+        )
+
+    def _approve_keep(
+        self,
+        update: PlanUpdate,
+        *,
+        held: Position | None,
+        quote: Quote | None,
+        prior: SymbolPlan | None,
+        at: datetime,
+    ) -> PlanEvaluation:
+        adjustments: list[str] = []
+        stop = update.stop_price
+        if stop is not None and quote is not None and stop >= quote.last_price:
+            return _reject(f"KEEP stop_price {stop} must be below last_price {quote.last_price}")
+        if stop is None and held is not None and held.qty > 0 and prior and prior.stop_price:
+            stop = prior.stop_price
+            adjustments.append(f"carried forward stop_price {stop}")
+        effective = update.model_copy(update={"stop_price": stop})
+        saved = self._store.save_plan(
+            effective,
+            approved_weight=None,
+            updated_at=at,
+            config_hash=self._config.config_hash(),
+        )
+        return PlanEvaluation(
+            verdict=PlanVerdict.APPROVED, plan=saved, adjustments=tuple(adjustments)
+        )
+
+    def _evaluate_target(
+        self,
+        update: PlanUpdate,
+        *,
+        mode: PortfolioRiskMode,
+        equity: float,
+        positions: Sequence[Position],
+        quotes: Mapping[str, Quote],
+        held: Position | None,
+        quote: Quote | None,
+        current_weight: float,
+        at: datetime,
+        bypass_min_hold: bool,
+    ) -> PlanEvaluation:
+        assert update.target_weight is not None and update.stop_price is not None
+        if quote is None or quote.last_price <= 0:
+            return _reject(f"missing live quote for {update.symbol}")
+        if update.stop_price >= quote.last_price:
+            return _reject(
+                f"stop_price {update.stop_price} must be below last_price {quote.last_price}"
+            )
+        if mode is PortfolioRiskMode.DEFENSIVE and update.target_weight > current_weight:
+            return _reject(
+                f"DEFENSIVE blocks increasing {update.symbol} above {current_weight:.3f}"
+            )
+
+        adjustments: list[str] = []
+        approved_weight = self._clamp_weight(
+            update.symbol,
+            requested=update.target_weight,
+            positions=positions,
+            quotes=quotes,
+            equity=equity,
+            adjustments=adjustments,
+        )
+        if approved_weight <= 0.0 and current_weight <= 0.0:
+            return _reject("no remaining gross exposure budget")
+
+        delta_weight = approved_weight - current_weight
+        if 0.0 < delta_weight < self._config.no_trade_band_weight:
+            return _reject(
+                f"weight increase +{delta_weight * 100:.2f}% is inside the "
+                f"{self._config.no_trade_band_weight * 100:.2f}% no-trade band"
+            )
+        if delta_weight < 0.0:
+            hold_err = self._check_min_hold(
+                update.symbol, held=held, mode=mode, at=at, bypass=bypass_min_hold
+            )
+            if hold_err is not None:
+                return _reject(hold_err)
+
+        stop_price = _clamp_stop_price(
+            update.stop_price,
+            last_price=quote.last_price,
+            limit_band=update.limit_band,
+            max_distance_pct=self._config.max_stop_distance_pct,
+            adjustments=adjustments,
+        )
+        effective = update.model_copy(update={"stop_price": stop_price})
+        saved = self._store.save_plan(
+            effective,
+            approved_weight=approved_weight,
+            updated_at=at,
+            config_hash=self._config.config_hash(),
+        )
+        return PlanEvaluation(
+            verdict=PlanVerdict.APPROVED, plan=saved, adjustments=tuple(adjustments)
+        )
+
+    def _clamp_weight(
+        self,
+        symbol: str,
+        *,
+        requested: float,
+        positions: Sequence[Position],
+        quotes: Mapping[str, Quote],
+        equity: float,
+        adjustments: list[str],
+    ) -> float:
+        weight = requested
+        if weight > self._config.max_symbol_weight:
+            adjustments.append(
+                f"clamped weight {weight:.3f} -> {self._config.max_symbol_weight:.3f} (symbol cap)"
+            )
+            weight = self._config.max_symbol_weight
+        other_committed = self._committed_other_exposure(symbol, positions, quotes, equity)
+        remaining_gross = max(0.0, round(self._config.max_gross_exposure - other_committed, 6))
+        if weight > remaining_gross:
+            adjustments.append(
+                f"clamped weight {weight:.3f} -> {remaining_gross:.3f} (gross exposure cap)"
+            )
+            weight = remaining_gross
+        return weight
+
+    def _committed_other_exposure(
+        self,
+        symbol: str,
+        positions: Sequence[Position],
+        quotes: Mapping[str, Quote],
+        equity: float,
+    ) -> float:
+        pos_by_sym = {p.symbol: p for p in positions}
+        plan_by_sym = {p.symbol: p for p in self._store.plans()}
+        other_symbols = (set(pos_by_sym) | set(plan_by_sym)) - {symbol}
+        total = 0.0
+        for other in other_symbols:
+            actual = _position_weight(pos_by_sym.get(other), quotes.get(other), equity)
+            plan = plan_by_sym.get(other)
+            planned = plan.approved_weight if plan and plan.approved_weight is not None else 0.0
+            total += max(actual, planned)
+        return total
+
+    def _check_min_hold(
+        self,
+        symbol: str,
+        *,
+        held: Position | None,
+        mode: PortfolioRiskMode,
+        at: datetime,
+        bypass: bool,
+    ) -> str | None:
+        if bypass or mode is not PortfolioRiskMode.NORMAL or held is None or held.qty <= 0:
+            return None
+        if self._config.min_hold_minutes <= 0:
+            return None
+        last_buy = max(
+            (f.ts for f in self._store.fills() if f.symbol == symbol and f.side is OrderSide.BUY),
+            default=None,
+        )
+        if last_buy is None:
+            return None
+        elapsed = at - last_buy
+        required = timedelta(minutes=self._config.min_hold_minutes)
+        if elapsed < required:
+            mins = elapsed.total_seconds() / 60
+            return (
+                f"{symbol} held {mins:.1f}m < {self._config.min_hold_minutes}m minimum hold period"
+            )
+        return None
+
+    def _target_mode(
+        self, equity: float, *, day_start: float, peak: float, force_halt: bool
+    ) -> PortfolioRiskMode:
+        if force_halt or self.kill_switch_tripped():
+            return PortfolioRiskMode.HALTED
+        day_loss = (day_start - equity) / day_start if day_start > 0 else 0.0
+        drawdown = (peak - equity) / peak if peak > 0 else 0.0
+        if day_loss >= self._config.halted_day_loss_pct:
+            return PortfolioRiskMode.HALTED
+        if (
+            day_loss >= self._config.defensive_day_loss_pct
+            or drawdown >= self._config.defensive_drawdown_pct
+        ):
+            return PortfolioRiskMode.DEFENSIVE
+        return PortfolioRiskMode.NORMAL
+
+
+def _new_ny_session(previous: datetime, current: datetime) -> bool:
+    return current.astimezone(NEW_YORK).date() > previous.astimezone(NEW_YORK).date()
+
+
+def _position_weight(held: Position | None, quote: Quote | None, equity: float) -> float:
+    if held is None or held.qty <= 0 or equity <= 0:
+        return 0.0
+    mv = held.qty * quote.last_price if quote is not None else held.market_value
+    return max(0.0, mv / equity)
+
+
+def _clamp_stop_price(
+    stop_price: float,
+    *,
+    last_price: float,
+    limit_band: tuple[float, float] | None,
+    max_distance_pct: float,
+    adjustments: list[str],
+) -> float:
+    stop_ref = min(last_price, limit_band[0]) if limit_band is not None else last_price
+    min_stop = round(stop_ref * (1.0 - max_distance_pct), 2)
+    if stop_price < min_stop:
+        adjustments.append(f"tightened stop_price {stop_price} -> {min_stop}")
+        return min_stop
+    return stop_price
+
+
+def _reject(reason: str) -> PlanEvaluation:
+    return PlanEvaluation(verdict=PlanVerdict.REJECTED, plan=None, rejection_reason=reason)

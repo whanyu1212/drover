@@ -76,7 +76,7 @@ class TickUpdate:
         return bool(self.quotes or self.closed_bars or self.fills)
 
 
-type OnTickHook = Callable[[TickUpdate], Awaitable[None]]
+type OnTickHook = Callable[[TickUpdate], Awaitable[object]]
 
 
 class Ingestor:

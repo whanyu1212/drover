@@ -1,0 +1,56 @@
+"""Bounded risk and execution parameters loaded from `strategy_config.json` (spec section 8)."""
+
+import hashlib
+import json
+from pathlib import Path
+from typing import Self
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+
+class RiskConfig(BaseModel):
+    """Deterministic risk, hysteresis and order-execution limits."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    max_symbol_weight: float = Field(default=0.15, gt=0.0, le=1.0)
+    max_gross_exposure: float = Field(default=1.00, gt=0.0, le=1.0)
+    defensive_day_loss_pct: float = Field(default=0.02, gt=0.0, lt=1.0)
+    defensive_drawdown_pct: float = Field(default=0.025, gt=0.0, lt=1.0)
+    halted_day_loss_pct: float = Field(default=0.035, gt=0.0, lt=1.0)
+    max_stop_distance_pct: float = Field(default=0.05, gt=0.0, lt=0.5)
+    no_trade_band_weight: float = Field(default=0.015, ge=0.0, lt=0.2)
+    min_hold_minutes: int = Field(default=20, ge=0)
+    max_orders_per_min: int = Field(default=5, gt=0)
+    max_orders_per_day: int = Field(default=60, gt=0)
+    sanity_collar_pct: float = Field(default=0.01, gt=0.0, le=0.10)
+    marketable_offset_pct: float = Field(default=0.0015, ge=0.0, le=0.05)
+    passive_offset_pct: float = Field(default=0.001, ge=0.0, le=0.05)
+    immediate_reprice_after_s: float = Field(default=20.0, gt=0.0)
+    normal_repeg_after_s: float = Field(default=45.0, gt=0.0)
+    passive_expire_after_s: float = Field(default=900.0, gt=0.0)
+    kill_switch_path: Path | None = None
+
+    @model_validator(mode="after")
+    def _ordered_thresholds(self) -> Self:
+        if self.defensive_day_loss_pct >= self.halted_day_loss_pct:
+            raise ValueError("defensive_day_loss_pct must be smaller than halted_day_loss_pct")
+        if self.max_symbol_weight > self.max_gross_exposure:
+            raise ValueError("max_symbol_weight cannot exceed max_gross_exposure")
+        if self.marketable_offset_pct > self.sanity_collar_pct:
+            raise ValueError("marketable_offset_pct cannot exceed sanity_collar_pct")
+        return self
+
+    def config_hash(self) -> str:
+        """Short deterministic hash stamped onto every approved `SymbolPlan`."""
+        canonical = json.dumps(
+            self.model_dump(mode="json", exclude={"kill_switch_path"}), sort_keys=True
+        )
+        return hashlib.sha256(canonical.encode()).hexdigest()[:12]
+
+    @classmethod
+    def from_json_file(cls, path: Path) -> Self:
+        return cls.model_validate_json(path.read_text())
+
+
+DEFAULT_RISK_CONFIG = RiskConfig()
