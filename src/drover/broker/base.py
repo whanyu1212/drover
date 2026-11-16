@@ -8,7 +8,11 @@ from drover.core.models import (
     Bar,
     BarInterval,
     CashBalance,
+    FundamentalsDigest,
+    MacroEvent,
+    NewsDigestItem,
     Order,
+    OrderBookSnapshot,
     OrderRequest,
     Position,
     Quote,
@@ -60,13 +64,23 @@ class OrderOutcomeUnknownError(BrokerError):
 
 
 class BrokerAdapter(Protocol):
-    """Market data and paper trading, as the core and the executor need them."""
+    """Market data, sanitised context digests and paper trading for the core and agents."""
 
     async def get_quotes(self, symbols: Sequence[str]) -> list[Quote]: ...
 
     async def get_bars(self, symbol: str, interval: BarInterval, count: int) -> list[Bar]:
         """Return the latest `count` bars, oldest first."""
         ...
+
+    async def get_order_book(self, symbol: str, depth: int = 5) -> OrderBookSnapshot: ...
+
+    async def get_news(self, symbol: str, limit: int = 5) -> list[NewsDigestItem]: ...
+
+    async def get_fundamentals(self, symbol: str) -> FundamentalsDigest: ...
+
+    async def get_macro_calendar(
+        self, date_yyyymmdd: str | None = None, limit: int = 10
+    ) -> list[MacroEvent]: ...
 
     async def get_cash(self) -> CashBalance: ...
 

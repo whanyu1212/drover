@@ -1,17 +1,17 @@
-"""Runs one agent role on the Qoder Agent SDK with Drover's permission gate applied.
+"""Runs one agent role on the Qoder Agent SDK behind Drover's mediated MCP boundary.
 
-Spec section 6, layers 1 to 3: the agent reaches moomoo's MCP directly with read tools on
-its role's allowlist; every other moomoo tool is hidden with `disallowed_tools`, rebuilt
-from a fresh tool list on every run; a `PreToolUse` hook denies anything off the allowlist
-or with arguments the role forbids; built-in tools are switched off, nothing is loaded
-from the host, and the run is cut off at the role's timeout.
+Spec section 6: the agent subprocess holds zero broker tokens and mounts only Drover's own
+in-process MCP server (`drover`). Built-in file, shell, web and sub-agent tools are switched
+off; nothing is loaded from the host; a `PreToolUse` hook enforces the role's exact tool
+allowlist and argument checks; and the run is cut off cleanly at the role's timeout.
 """
 
+import json
 import logging
 import tempfile
 import time
 from asyncio import timeout
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -36,12 +36,10 @@ from qoder_agent_sdk import (
 
 logger = logging.getLogger(__name__)
 
-MOOMOO_SERVER = "moomoo"
 DROVER_SERVER = "drover"
-MOOMOO_MCP_URL = "https://mcp.moomoo.com/mcp"
 
 type ArgCheck = Callable[[str, Mapping[str, Any]], str | None]
-"""Given a moomoo tool's short name and its arguments, return a reason to deny, or None."""
+"""Given a `drover` tool's short name and its arguments, return a reason to deny, or None."""
 
 
 def _no_arg_check(tool: str, args: Mapping[str, Any]) -> str | None:
@@ -52,7 +50,7 @@ def _no_arg_check(tool: str, args: Mapping[str, Any]) -> str | None:
 class AgentRole:
     name: str
     system_prompt: str
-    moomoo_tools: frozenset[str]  # short names, e.g. "quote_stock_quote"
+    allowed_tools: frozenset[str]  # short names on `drover`, e.g. "get_market_context"
     check_args: ArgCheck = _no_arg_check
     max_turns: int = 6
     timeout_s: float = 30.0
@@ -84,43 +82,36 @@ class AgentRun:
             self.num_turns = message.num_turns
             self.credits = message.total_credits
 
-
-def moomoo_tool(short_name: str) -> str:
-    return f"mcp__{MOOMOO_SERVER}__{short_name}"
+    def tool_calls_json(self) -> str:
+        """Serialise recorded tool calls for `StateStore.record_agent_run`."""
+        return json.dumps(
+            [
+                {"name": c.name, "args": c.args, "denied_because": c.denied_because}
+                for c in self.tool_calls
+            ]
+        )
 
 
 def drover_tool(short_name: str) -> str:
     return f"mcp__{DROVER_SERVER}__{short_name}"
 
 
-def hidden_moomoo_tools(offered: Iterable[str], allowed: frozenset[str]) -> list[str]:
-    """Full names of every offered moomoo tool not on the allowlist."""
-    offered_set = set(offered)
-    missing = allowed - offered_set
-    if missing:
-        logger.warning("allowlist names tools moomoo no longer offers: %s", sorted(missing))
-    return sorted(moomoo_tool(name) for name in offered_set - allowed)
-
-
 class PermissionGate:
     """Decides every tool call for one run, and records each decision."""
 
-    def __init__(self, role: AgentRole, output_tools: Iterable[str], run: AgentRun) -> None:
+    def __init__(self, role: AgentRole, run: AgentRun) -> None:
         self._role = role
         self._run = run
-        self._allowed = {moomoo_tool(name) for name in role.moomoo_tools} | {
-            drover_tool(name) for name in output_tools
-        }
+        self._allowed = {drover_tool(name) for name in role.allowed_tools}
 
     def decide(self, tool_name: str, args: Mapping[str, Any]) -> str | None:
         """Return why the call is denied, or None to allow it."""
+        prefix = f"mcp__{DROVER_SERVER}__"
         if tool_name not in self._allowed:
-            reason = f"{tool_name} is not on the {self._role.name} allowlist"
-        elif tool_name.startswith(f"mcp__{MOOMOO_SERVER}__"):
-            short_name = tool_name.removeprefix(f"mcp__{MOOMOO_SERVER}__")
-            reason = self._role.check_args(short_name, args)
+            reason: str | None = f"{tool_name} is not on the {self._role.name} allowlist"
         else:
-            reason = None
+            short_name = tool_name.removeprefix(prefix)
+            reason = self._role.check_args(short_name, args)
         self._run.tool_calls.append(ToolCall(tool_name, dict(args), reason))
         if reason:
             logger.info("denied %s: %s", tool_name, reason)
@@ -143,7 +134,7 @@ class PermissionGate:
     async def can_use_tool(
         self, tool_name: str, tool_input: dict[str, Any], context: ToolPermissionContext
     ) -> PermissionResultAllow | PermissionResultDeny:
-        # Only asked if the hook gave no answer; the 15 Nov lockdown test never saw that.
+        # Fallback if the hook gave no answer; the 15 Nov lockdown test never reached it.
         reason = self.decide(tool_name, tool_input)
         if reason:
             return PermissionResultDeny(message=reason)
@@ -151,32 +142,26 @@ class PermissionGate:
 
 
 async def _refuse_interactive_oauth(request: McpOAuthRequest) -> None:
-    logger.error("moomoo MCP asked for an interactive login; refusing")
+    logger.error("unexpected MCP OAuth request; refusing")
 
 
 async def run_agent(
     role: AgentRole,
     prompt: str,
     *,
-    output_tools: list[SdkMcpTool[Any]],
+    drover_tools: Sequence[SdkMcpTool[Any]],
     qoder_token: str,
-    moomoo_token: str,
-    offered_moomoo_tools: Iterable[str],
 ) -> AgentRun:
-    """Run `role` once on `prompt` and return what happened.
+    """Run `role` once on `prompt` using only Drover's mediated MCP server.
 
     Args:
-        role: The agent's prompt, allowlist and limits.
-        prompt: The user message, usually a snapshot built by code.
-        output_tools: In-process tools the agent answers through, e.g. submit_decision.
-        qoder_token: Qoder personal access token. It is passed in-band and kept out of
-            the agent's environment.
-        moomoo_token: Current moomoo MCP access token.
-        offered_moomoo_tools: Tool names moomoo offers right now, so that any tool it has
-            added since the allowlist was written is hidden too.
+        role: The agent's prompt, allowlist and runtime limits.
+        prompt: The user message, normally a snapshot built by code.
+        drover_tools: In-process tools served on `drover` (reads + output tool).
+        qoder_token: Qoder personal access token, passed in-band and scrubbed from `env`.
     """
     run = AgentRun()
-    gate = PermissionGate(role, [t.name for t in output_tools], run)
+    gate = PermissionGate(role, run)
     options = QoderAgentOptions(
         auth=access_token(qoder_token),
         env={"QODER_PERSONAL_ACCESS_TOKEN": None},
@@ -185,14 +170,8 @@ async def run_agent(
         tools=[],
         strict_mcp_config=True,
         setting_sources=[],
-        disallowed_tools=hidden_moomoo_tools(offered_moomoo_tools, role.moomoo_tools),
         mcp_servers={
-            MOOMOO_SERVER: {
-                "type": "http",
-                "url": MOOMOO_MCP_URL,
-                "headers": {"Authorization": f"Bearer {moomoo_token}"},
-            },
-            DROVER_SERVER: create_sdk_mcp_server(DROVER_SERVER, tools=output_tools),
+            DROVER_SERVER: create_sdk_mcp_server(DROVER_SERVER, tools=list(drover_tools)),
         },
         hooks={"PreToolUse": [HookMatcher(matcher=None, hooks=[gate.pre_tool_use_hook])]},
         can_use_tool=gate.can_use_tool,
