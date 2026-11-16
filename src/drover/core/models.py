@@ -1,4 +1,4 @@
-"""Domain types shared by the core, the agents, the risk gate and the broker adapters."""
+"""Domain types shared by the core, the agents, the risk engine and the broker adapters."""
 
 from datetime import datetime
 from enum import StrEnum
@@ -6,12 +6,244 @@ from typing import Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-# moomoo stores up to 100 bytes of order note; Drover uses it to tie orders to decisions.
+# moomoo stores up to 100 bytes of order note; Drover uses it to tie orders to plans.
 MAX_ORDER_REF_BYTES = 100
 
 
 class _Model(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
+
+
+class Urgency(StrEnum):
+    PASSIVE = "PASSIVE"
+    NORMAL = "NORMAL"
+    IMMEDIATE = "IMMEDIATE"
+
+
+class PlanStance(StrEnum):
+    TARGET = "TARGET"  # converge position to target_weight (open, add, or trim)
+    KEEP = "KEEP"  # hold current share count; update stops, watch_levels, or thesis only
+    EXIT = "EXIT"  # flatten entire position (target_weight = 0.0)
+
+
+class PortfolioRiskMode(StrEnum):
+    NORMAL = "NORMAL"
+    DEFENSIVE = "DEFENSIVE"
+    HALTED = "HALTED"
+
+
+class TriggerType(StrEnum):
+    STOP_EXIT = "STOP_EXIT"
+    FILL = "FILL"
+    PRICE_BREAK = "PRICE_BREAK"
+    NEWS = "NEWS"
+    VOL_SPIKE = "VOL_SPIKE"
+    BAR_CLOSE = "BAR_CLOSE"
+    SCREEN = "SCREEN"
+    PORTFOLIO_REVIEW = "PORTFOLIO_REVIEW"
+    RISK_REVIEW = "RISK_REVIEW"
+
+
+class PendingTrigger(_Model):
+    """One market or portfolio trigger waiting in a mailbox or recorded in the audit log."""
+
+    trigger_id: int | None = None
+    type: TriggerType
+    symbol: str | None = None
+    ts: datetime
+    details: dict[str, Any] = Field(default_factory=dict)
+
+
+def _require_positive_levels(levels: tuple[float, ...]) -> tuple[float, ...]:
+    if any(level <= 0 for level in levels):
+        raise ValueError("all watch_levels must be positive")
+    return levels
+
+
+class PlanUpdate(_Model):
+    """Intent submitted by an agent for one symbol; the risk engine clamps and approves it."""
+
+    symbol: str = Field(min_length=1)
+    stance: PlanStance
+    target_weight: float | None = Field(default=None, ge=0.0, le=1.0)
+    urgency: Urgency = Urgency.NORMAL
+    limit_band: tuple[float, float] | None = None
+    stop_price: float | None = Field(default=None, gt=0)
+    take_profit_price: float | None = Field(default=None, gt=0)
+    watch_levels: tuple[float, ...] = ()
+    hold_overnight: bool = False
+    confidence: float = Field(ge=0.0, le=1.0)
+    thesis: str = Field(min_length=1)
+    invalidation: str = Field(min_length=1)
+    reason: str = Field(min_length=1)
+
+    @field_validator("watch_levels")
+    @classmethod
+    def _positive_levels(cls, levels: tuple[float, ...]) -> tuple[float, ...]:
+        return _require_positive_levels(levels)
+
+    @model_validator(mode="after")
+    def _consistent(self) -> Self:
+        self._check_stance()
+        self._check_price_levels()
+        return self
+
+    def _check_stance(self) -> None:
+        if self.stance is PlanStance.TARGET:
+            if self.target_weight is None or self.target_weight <= 0:
+                raise ValueError("TARGET stance requires a positive target_weight")
+            if self.stop_price is None:
+                raise ValueError("TARGET stance requires stop_price")
+        elif self.stance is PlanStance.KEEP:
+            if self.target_weight is not None:
+                raise ValueError("KEEP stance must omit target_weight")
+        elif self.stance is PlanStance.EXIT:
+            if self.target_weight not in (None, 0.0):
+                raise ValueError("EXIT stance cannot carry a positive target_weight")
+            if self.hold_overnight:
+                raise ValueError("EXIT stance cannot set hold_overnight=True")
+
+    def _check_price_levels(self) -> None:
+        if self.limit_band is not None:
+            low, high = self.limit_band
+            if low <= 0 or low > high:
+                raise ValueError(f"limit_band {self.limit_band} must have 0 < low <= high")
+            if (
+                self.stance is PlanStance.TARGET
+                and self.stop_price is not None
+                and self.stop_price >= low
+            ):
+                raise ValueError(f"stop_price {self.stop_price} must be below limit_band low {low}")
+        if (
+            self.stop_price is not None
+            and self.take_profit_price is not None
+            and self.stop_price >= self.take_profit_price
+        ):
+            raise ValueError(
+                f"stop_price {self.stop_price} must be below take_profit_price "
+                f"{self.take_profit_price}"
+            )
+
+
+class SymbolPlan(_Model):
+    """Persisted symbol plan on the StateStore whiteboard after risk evaluation."""
+
+    plan_id: int = Field(gt=0)
+    symbol: str = Field(min_length=1)
+    stance: PlanStance
+    requested_weight: float | None = Field(default=None, ge=0.0, le=1.0)
+    approved_weight: float | None = Field(default=None, ge=0.0, le=1.0)
+    urgency: Urgency = Urgency.NORMAL
+    limit_band: tuple[float, float] | None = None
+    stop_price: float | None = Field(default=None, gt=0)
+    take_profit_price: float | None = Field(default=None, gt=0)
+    watch_levels: tuple[float, ...] = ()
+    hold_overnight: bool = False
+    confidence: float = Field(ge=0.0, le=1.0)
+    thesis: str = Field(min_length=1)
+    invalidation: str = Field(min_length=1)
+    reason: str = Field(min_length=1)
+    config_hash: str = ""
+    updated_at: datetime
+
+
+class RiskStateSnapshot(_Model):
+    """Current portfolio risk state evaluated by Lane 0."""
+
+    mode: PortfolioRiskMode
+    day_start_equity: float = Field(gt=0)
+    session_peak_equity: float = Field(gt=0)
+    updated_at: datetime
+
+
+class AgentRunRecord(_Model):
+    """Audit record for one Lane 1 or Lane 2 agent execution."""
+
+    run_id: int | None = None
+    lane: Literal[1, 2]
+    role: str = Field(min_length=1)
+    symbols: tuple[str, ...] = ()
+    prompt: str
+    tool_calls_json: str = "[]"
+    accepted_count: int = Field(ge=0)
+    rejected_errors: tuple[str, ...] = ()
+    num_turns: int | None = None
+    credits: float | None = None
+    duration_s: float = Field(ge=0)
+    timed_out: bool = False
+    started_at: datetime
+
+
+class BookLevel(_Model):
+    price: float = Field(gt=0)
+    volume: int = Field(ge=0)
+
+
+class OrderBookSnapshot(_Model):
+    """Top-of-book depth served to agents via Drover's mediated MCP."""
+
+    symbol: str
+    bids: tuple[BookLevel, ...] = ()
+    asks: tuple[BookLevel, ...] = ()
+    ts: datetime
+
+    @property
+    def spread_bps(self) -> float | None:
+        if not self.bids or not self.asks:
+            return None
+        mid = (self.bids[0].price + self.asks[0].price) / 2
+        return ((self.asks[0].price - self.bids[0].price) / mid) * 10_000
+
+
+class NewsDigestItem(_Model):
+    """Sanitised, HTML-stripped news item returned by Drover's mediated tools."""
+
+    title: str
+    summary: str = ""
+    source: str = ""
+    published_at: datetime | None = None
+
+
+class FundamentalsDigest(_Model):
+    """Compact analyst consensus, valuation and catalyst summary for one symbol."""
+
+    symbol: str
+    consensus_rating: str | None = None
+    target_price: float | None = None
+    pe_ttm: float | None = None
+    market_cap: float | None = None
+    short_interest_pct: float | None = None
+    next_earnings_date: str | None = None
+
+
+class MacroEvent(_Model):
+    """High-impact economic release on the session calendar."""
+
+    title: str
+    scheduled_at: datetime | None = None
+    country: str = "US"
+    importance: str = ""
+    actual: str | None = None
+    forecast: str | None = None
+    previous: str | None = None
+
+
+class WatchlistEntry(_Model):
+    symbol: str = Field(min_length=1)
+    thesis: str = Field(min_length=1)
+    watch_levels: tuple[float, ...] = ()
+    stop_price: float | None = Field(default=None, gt=0)
+    entry_level: float | None = None  # v0.5 compatibility; removed in Slice 2
+    exit_level: float | None = None  # v0.5 compatibility; removed in Slice 2
+    screen_score: float
+
+    @field_validator("watch_levels")
+    @classmethod
+    def _positive_levels(cls, levels: tuple[float, ...]) -> tuple[float, ...]:
+        return _require_positive_levels(levels)
+
+
+# Legacy v0.5 contracts kept temporarily until Slice 2 updates `drover.agent.decision`.
 
 
 class EventType(StrEnum):
@@ -29,9 +261,9 @@ class EventType(StrEnum):
 
 
 class Event(_Model):
-    """Something the core noticed that may need a decision."""
+    """Legacy v0.5 event envelope; superseded by `PendingTrigger` in Slice 2."""
 
-    id: str  # deterministic, so a duplicated event cannot double an order
+    id: str
     type: EventType
     symbol: str | None
     ts: datetime
@@ -39,14 +271,14 @@ class Event(_Model):
 
 
 class Decision(_Model):
-    """What the decision agent asks for; the risk gate has the final say."""
+    """Legacy v0.5 decision contract; superseded by `PlanUpdate` in Slice 2."""
 
     action: Literal["BUY", "SELL", "HOLD"]
     symbol: str
     qty: int = Field(ge=0)
     order_type: Literal["LIMIT", "MARKET"]
     limit_price: float | None = Field(default=None, gt=0)
-    stop_price: float | None = Field(default=None, gt=0)  # a level the core enforces
+    stop_price: float | None = Field(default=None, gt=0)
     confidence: float = Field(ge=0, le=1)
     reason: str = Field(min_length=1)
 
@@ -57,14 +289,6 @@ class Decision(_Model):
         if self.order_type == "LIMIT" and self.action != "HOLD" and self.limit_price is None:
             raise ValueError("a LIMIT order needs limit_price")
         return self
-
-
-class WatchlistEntry(_Model):
-    symbol: str
-    thesis: str
-    entry_level: float | None  # becomes a PRICE_BREAK trigger
-    exit_level: float | None  # becomes a PRICE_BREAK trigger
-    screen_score: float
 
 
 class Quote(_Model):

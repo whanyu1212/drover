@@ -7,7 +7,7 @@ import pytest
 
 from drover.broker.base import BrokerAuthError, BrokerTransportError
 from drover.broker.fake import FakeBroker
-from drover.core.ingestion import IngestionConfig, Ingestor
+from drover.core.ingestion import DEFAULT_REGIME_SYMBOLS, IngestionConfig, Ingestor, TickUpdate
 from drover.core.models import (
     Bar,
     BarInterval,
@@ -50,10 +50,10 @@ class CountingBroker(FakeBroker):
         return await super().list_orders(since)
 
 
-def _quote(symbol: str) -> Quote:
+def _quote(symbol: str, price: float = 100.0) -> Quote:
     return Quote(
         symbol=symbol,
-        last_price=100.0,
+        last_price=price,
         prev_close=99.0,
         open=99.5,
         high=101.0,
@@ -102,28 +102,42 @@ def store(tmp_path: Path) -> StateStore:
 
 
 def _ingestor(broker: FakeBroker, store: StateStore, clock: Clock) -> Ingestor:
-    return Ingestor(broker, store, ["US.AAPL"], clock=clock)
+    return Ingestor(broker, store, ["US.AAPL"], clock=clock, regime_symbols=())
 
 
 async def test_rebuild_tracks_held_symbols(
     broker: CountingBroker, store: StateStore, clock: Clock
 ) -> None:
-    """A holding outside the watchlist is still tracked."""
-    order_id = await broker.place_limit_order(_buy("US.SPY", 2, "evt-0"))
+    """A holding outside the watchlist and regime tier is still tracked and tradable."""
+    order_id = await broker.place_limit_order(_buy("US.SPY", 2, "plan-0:1"))
     broker.fill(order_id, 2, 750.0)
     broker.set_bars("US.SPY", BarInterval.M15, _bars("US.SPY", [T0 - timedelta(minutes=7)]))
 
-    await _ingestor(broker, store, clock).rebuild()
+    ingestor = _ingestor(broker, store, clock)
+    await ingestor.rebuild()
 
     assert [p.symbol for p in store.positions()] == ["US.SPY"]
+    assert ingestor.tradable_symbols() == ["US.AAPL", "US.SPY"]
     assert len(store.bars("US.SPY", BarInterval.M15, 10)) == 1
     assert store.quote("US.SPY") is not None
     assert store.cash() is not None
 
 
+async def test_regime_polled_not_tradable(
+    broker: CountingBroker, store: StateStore, clock: Clock
+) -> None:
+    ingestor = Ingestor(broker, store, ["US.AAPL"], clock=clock)
+
+    await ingestor.poll_quotes()
+
+    assert set(DEFAULT_REGIME_SYMBOLS).issubset(ingestor.symbols())
+    assert ingestor.tradable_symbols() == ["US.AAPL"]
+    assert store.quote("US.SPY") is not None
+
+
 async def test_fill_recorded_once(broker: CountingBroker, store: StateStore, clock: Clock) -> None:
     ingestor = _ingestor(broker, store, clock)
-    order_id = await broker.place_limit_order(_buy("US.AAPL", 10, "evt-1"))
+    order_id = await broker.place_limit_order(_buy("US.AAPL", 10, "plan-1:1"))
     broker.fill(order_id, 4, 100.0)
 
     first = await ingestor.poll_account()
@@ -140,7 +154,7 @@ async def test_state_survives_restart(broker: CountingBroker, tmp_path: Path, cl
     """The milestone's done-when: positions and bars persist, and the broker wins after."""
     path = tmp_path / "drover.db"
     broker.set_bars("US.AAPL", BarInterval.M15, _bars("US.AAPL", [T0 - timedelta(minutes=7)]))
-    order_id = await broker.place_limit_order(_buy("US.AAPL", 10, "evt-1"))
+    order_id = await broker.place_limit_order(_buy("US.AAPL", 10, "plan-1:1"))
     broker.fill(order_id, 4, 100.0)
     before = StateStore(path)
     await _ingestor(broker, before, clock).rebuild()
@@ -170,7 +184,7 @@ async def test_equity_point_each_minute_and_fill(
     await ingestor.poll_account()  # first point
     clock.now += timedelta(seconds=15)
     await ingestor.poll_account()  # too soon, no point
-    order_id = await broker.place_limit_order(_buy("US.AAPL", 1, "evt-1"))
+    order_id = await broker.place_limit_order(_buy("US.AAPL", 1, "plan-1:1"))
     broker.fill(order_id, 1, 100.0)
     clock.now += timedelta(seconds=15)
     await ingestor.poll_account()  # a fill, so a point
@@ -186,7 +200,7 @@ async def test_long_outage_order_recovered(
     """An order placed and filled during a long outage is still found on recovery."""
     await _ingestor(broker, store, clock).rebuild()
     clock.now += timedelta(hours=1)  # the core goes down; an order is placed and fills
-    order_id = await broker.place_limit_order(_buy("US.AAPL", 3, "evt-9"))
+    order_id = await broker.place_limit_order(_buy("US.AAPL", 3, "plan-9:1"))
     broker.fill(order_id, 3, 100.0)
     clock.now += timedelta(days=3)  # recovery, well past the one-day lookback
 
@@ -199,7 +213,7 @@ async def test_old_open_order_still_polled(
     broker: CountingBroker, store: StateStore, clock: Clock
 ) -> None:
     ingestor = _ingestor(broker, store, clock)
-    order_id = await broker.place_limit_order(_buy("US.AAPL", 1, "evt-1"))
+    order_id = await broker.place_limit_order(_buy("US.AAPL", 1, "plan-1:1"))
     await ingestor.poll_account()
     clock.now += timedelta(hours=3)  # beyond the one-hour lookback
     broker.fill(order_id, 1, 100.0)
@@ -229,7 +243,9 @@ async def test_closed_bar_reported_once(
 async def test_bars_polled_after_each_boundary(
     broker: CountingBroker, store: StateStore, clock: Clock
 ) -> None:
-    ingestor = Ingestor(broker, store, ["US.AAPL"], IngestionConfig(bar_delay_s=5), clock)
+    ingestor = Ingestor(
+        broker, store, ["US.AAPL"], IngestionConfig(bar_delay_s=5), clock, regime_symbols=()
+    )
 
     await ingestor.tick()  # 15:07:10, first tick polls everything
     clock.now = datetime(2026, 11, 16, 15, 15, 4, tzinfo=UTC)
@@ -240,6 +256,26 @@ async def test_bars_polled_after_each_boundary(
 
     assert calls_before_due == 1
     assert broker.bar_calls == 2
+
+
+async def test_tick_hook_receives_updates(
+    broker: CountingBroker, store: StateStore, clock: Clock
+) -> None:
+    order_id = await broker.place_limit_order(_buy("US.AAPL", 2, "plan-2:1"))
+    broker.fill(order_id, 2, 100.0)
+    stop = asyncio.Event()
+    seen: list[TickUpdate] = []
+
+    async def on_tick(update: TickUpdate) -> None:
+        seen.append(update)
+        stop.set()
+
+    ingestor = _ingestor(broker, store, clock)
+    await asyncio.wait_for(ingestor.run(stop, on_tick=on_tick), timeout=5)
+
+    assert len(seen) == 1
+    assert [q.symbol for q in seen[0].quotes] == ["US.AAPL"]
+    assert [f.qty for f in seen[0].fills] == [2]
 
 
 @pytest.mark.parametrize(
@@ -255,7 +291,7 @@ async def test_quote_and_account_cadence(
     accounts: int,
 ) -> None:
     config = IngestionConfig(quote_every_s=5, account_every_s=15)
-    ingestor = Ingestor(broker, store, ["US.AAPL"], config, clock)
+    ingestor = Ingestor(broker, store, ["US.AAPL"], config, clock, regime_symbols=())
 
     await ingestor.tick()
     clock.now += timedelta(seconds=elapsed_s)
@@ -283,7 +319,9 @@ async def test_loop_survives_transport_errors(store: StateStore) -> None:
     broker = FailingBroker(BrokerTransportError("timed out"), stop)
     config = IngestionConfig(account_every_s=0, quote_every_s=0)
 
-    await asyncio.wait_for(Ingestor(broker, store, [], config).run(stop), timeout=5)
+    await asyncio.wait_for(
+        Ingestor(broker, store, [], config, regime_symbols=()).run(stop), timeout=5
+    )
 
     assert broker.attempts == 2
 
@@ -293,4 +331,4 @@ async def test_loop_stops_on_lost_login(store: StateStore) -> None:
     broker = FailingBroker(BrokerAuthError("refresh token expired"), stop)
 
     with pytest.raises(BrokerAuthError):
-        await asyncio.wait_for(Ingestor(broker, store, []).run(stop), timeout=5)
+        await asyncio.wait_for(Ingestor(broker, store, [], regime_symbols=()).run(stop), timeout=5)

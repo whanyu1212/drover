@@ -1,18 +1,18 @@
-"""Polls the broker and keeps the state store current (spec section 4, milestone 2).
+"""Polls the broker and keeps the state store current (spec sections 4 and 5, milestone 2).
 
 The hosted MCP cannot push, so ingestion polls: quotes often, the account (cash, positions,
-orders) less often, and bars just after each bar boundary. Each poll is one step that tests
-call directly; `run` only schedules them. On start, `rebuild` loads the broker's state
-before anything else runs.
+orders) less often, and bars just after each bar boundary. Two symbol tiers are tracked in
+SQLite: non-tradable market regime benchmarks (`DEFAULT_REGIME_SYMBOLS`) and the active
+tradable watchlist plus any held position.
 
-Not yet: market-hours gating (milestone 3 adds session events), so polls run whenever the
-loop does.
+Each `tick()` returns a `TickUpdate` so Lane 0 reflexes (virtual stops, risk state machine,
+order convergence) can react immediately on every poll.
 """
 
 import asyncio
 import contextlib
 import logging
-from collections.abc import Callable, Collection
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -21,6 +21,19 @@ from drover.core.models import Bar, BarInterval, Fill, Quote
 from drover.core.store import StateStore
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_REGIME_SYMBOLS: frozenset[str] = frozenset(
+    {
+        "US.SPY",
+        "US.QQQ",
+        "US.IWM",
+        "US.TLT",
+        "US.XLK",
+        "US.XLF",
+        "US.XLE",
+        "US.SOXX",
+    }
+)
 
 _INTERVAL_LENGTH = {
     BarInterval.M1: timedelta(minutes=1),
@@ -49,6 +62,23 @@ class IngestionConfig:
     order_lookback: timedelta = timedelta(days=1)
 
 
+@dataclass(frozen=True)
+class TickUpdate:
+    """Market and account changes observed on one ingestion tick."""
+
+    at: datetime
+    quotes: tuple[Quote, ...] = ()
+    closed_bars: tuple[Bar, ...] = ()
+    fills: tuple[Fill, ...] = ()
+
+    @property
+    def any_data(self) -> bool:
+        return bool(self.quotes or self.closed_bars or self.fills)
+
+
+type OnTickHook = Callable[[TickUpdate], Awaitable[None]]
+
+
 class Ingestor:
     """Owns the polling for one broker account and writes to one store."""
 
@@ -59,12 +89,15 @@ class Ingestor:
         watchlist: Collection[str],
         config: IngestionConfig = IngestionConfig(),  # frozen, so sharing the default is safe
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        *,
+        regime_symbols: Collection[str] = DEFAULT_REGIME_SYMBOLS,
     ) -> None:
         if config.bar_interval not in _INTERVAL_LENGTH:
             raise ValueError(f"bar_interval must be intraday, got {config.bar_interval}")
         self._broker = broker
         self._store = store
         self._watchlist = frozenset(watchlist)
+        self._regime_symbols = frozenset(regime_symbols)
         self._config = config
         self._clock = clock
         self._next_quotes = datetime.min.replace(tzinfo=UTC)
@@ -74,10 +107,19 @@ class Ingestor:
     def set_watchlist(self, symbols: Collection[str]) -> None:
         self._watchlist = frozenset(symbols)
 
-    def symbols(self) -> list[str]:
-        """The watchlist plus anything held, which is always tracked (spec section 7)."""
+    def regime_symbols(self) -> list[str]:
+        """Benchmarks and sector ETFs polled for market context."""
+        return sorted(self._regime_symbols)
+
+    def tradable_symbols(self) -> list[str]:
+        """The active session watchlist plus any held position (spec section 4)."""
         held = {position.symbol for position in self._store.positions()}
         return sorted(self._watchlist | held)
+
+    def symbols(self) -> list[str]:
+        """Every symbol polled for quotes and bars: regime benchmarks, watchlist and holdings."""
+        held = {position.symbol for position in self._store.positions()}
+        return sorted(self._regime_symbols | self._watchlist | held)
 
     async def rebuild(self) -> list[Fill]:
         """Load the broker's state before anything else runs.
@@ -96,7 +138,10 @@ class Ingestor:
         return fills
 
     async def poll_quotes(self) -> list[Quote]:
-        quotes = await self._broker.get_quotes(self.symbols())
+        tracked = self.symbols()
+        if not tracked:
+            return []
+        quotes = await self._broker.get_quotes(tracked)
         await asyncio.to_thread(self._store.upsert_quotes, quotes)
         return quotes
 
@@ -128,7 +173,7 @@ class Ingestor:
         fills = await asyncio.to_thread(self._store.apply_orders, orders, synced_at=now)
         await asyncio.to_thread(self._store.replace_positions, positions)
         last_point = await asyncio.to_thread(self._store.last_equity_time)
-        # The equity curve gets a point every minute and on every fill (spec section 13).
+        # The equity curve gets a point every minute and on every fill (spec section 12).
         snapshot = bool(fills) or last_point is None or now - last_point >= _EQUITY_EVERY
         await asyncio.to_thread(self._store.save_cash, cash, now, snapshot=snapshot)
         for fill in fills:
@@ -137,20 +182,29 @@ class Ingestor:
             )
         return fills
 
-    async def tick(self) -> None:
-        """Run every poll that is due now."""
+    async def tick(self) -> TickUpdate:
+        """Run every poll that is due now and return what arrived."""
         now = self._clock()
+        fills: list[Fill] = []
+        quotes: list[Quote] = []
+        closed_bars: list[Bar] = []
         if now >= self._next_account:
-            await self.poll_account()
+            fills = await self.poll_account()
             self._next_account = now + timedelta(seconds=self._config.account_every_s)
         if now >= self._next_quotes:
-            await self.poll_quotes()
+            quotes = await self.poll_quotes()
             self._next_quotes = now + timedelta(seconds=self._config.quote_every_s)
         if now >= self._next_bars:
-            await self.poll_bars()
+            closed_bars = await self.poll_bars()
             self._next_bars = self._next_bar_poll(now)
+        return TickUpdate(
+            at=now,
+            quotes=tuple(quotes),
+            closed_bars=tuple(closed_bars),
+            fills=tuple(fills),
+        )
 
-    async def run(self, stop: asyncio.Event) -> None:
+    async def run(self, stop: asyncio.Event, *, on_tick: OnTickHook | None = None) -> None:
         """Poll until `stop` is set. Broker hiccups are logged and retried next tick.
 
         Raises:
@@ -158,7 +212,9 @@ class Ingestor:
         """
         while not stop.is_set():
             try:
-                await self.tick()
+                update = await self.tick()
+                if on_tick is not None and update.any_data:
+                    await on_tick(update)
             except BrokerAuthError:
                 logger.exception("broker login lost; stopping ingestion")
                 raise

@@ -1,40 +1,123 @@
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
 from pydantic import ValidationError
 
-from drover.core.models import Decision, OrderRequest, OrderSide
+from drover.core.models import (
+    BookLevel,
+    Decision,
+    OrderBookSnapshot,
+    OrderRequest,
+    OrderSide,
+    PlanStance,
+    PlanUpdate,
+    Urgency,
+    WatchlistEntry,
+)
 
-BUY: dict[str, Any] = {
-    "action": "BUY",
-    "symbol": "US.AAPL",
-    "qty": 10,
-    "order_type": "LIMIT",
-    "limit_price": 356.2,
-    "confidence": 0.6,
-    "reason": "Broke the 20-day high on twice normal volume.",
+T0 = datetime(2026, 11, 16, 15, 0, tzinfo=UTC)
+
+TARGET_PLAN: dict[str, Any] = {
+    "symbol": "US.NVDA",
+    "stance": "TARGET",
+    "target_weight": 0.12,
+    "urgency": "IMMEDIATE",
+    "limit_band": (141.8, 143.0),
+    "stop_price": 138.8,
+    "take_profit_price": 152.0,
+    "watch_levels": (146.5, 150.0),
+    "hold_overnight": False,
+    "confidence": 0.8,
+    "thesis": "Cleared opening range high on 4x volume with sector confirmation.",
+    "invalidation": "15m close back below 140.5 or hard stop at 138.8.",
+    "reason": "Open 12% position on confirmed breakout.",
 }
 
 
-def test_hold_needs_no_qty() -> None:
-    decision = Decision.model_validate({**BUY, "action": "HOLD", "qty": 0, "limit_price": None})
+def test_accepts_valid_stances() -> None:
+    target = PlanUpdate.model_validate(
+        {
+            **TARGET_PLAN,
+            "stop_price": 0.2,
+            "limit_band": (0.5, 0.5),
+            "watch_levels": (0.5, 146.5),
+        }
+    )
+    keep = PlanUpdate.model_validate(
+        {
+            **TARGET_PLAN,
+            "stance": "KEEP",
+            "target_weight": None,
+            "limit_band": None,
+            "hold_overnight": True,
+        }
+    )
+    exit_plan = PlanUpdate.model_validate(
+        {
+            **TARGET_PLAN,
+            "stance": "EXIT",
+            "target_weight": None,
+            "limit_band": None,
+            "stop_price": None,
+            "take_profit_price": None,
+        }
+    )
 
-    assert decision.action == "HOLD"
+    assert (target.stance, target.urgency) == (PlanStance.TARGET, Urgency.IMMEDIATE)
+    assert (keep.stance, keep.target_weight, keep.hold_overnight) == (PlanStance.KEEP, None, True)
+    assert exit_plan.stance is PlanStance.EXIT
 
 
 @pytest.mark.parametrize(
     "overrides",
     [
-        {"qty": 0},
-        {"limit_price": None},
+        {"target_weight": None},
+        {"target_weight": 0.0},
+        {"target_weight": 1.2},
+        {"stop_price": None},
+        {"stance": "KEEP", "target_weight": 0.10},
+        {"stance": "EXIT", "target_weight": 0.05},
+        {"stance": "EXIT", "target_weight": 0.0, "hold_overnight": True},
+        {"limit_band": (145.0, 142.0)},
+        {"limit_band": (0.0, 142.0)},
+        {"stop_price": 141.8, "limit_band": (141.8, 143.0)},
+        {"stop_price": 148.0, "take_profit_price": 148.0, "limit_band": None},
+        {"watch_levels": (145.0, -1.0)},
         {"confidence": 1.5},
+        {"thesis": ""},
+        {"invalidation": ""},
         {"reason": ""},
-        {"action": "SHORT"},
     ],
 )
-def test_rejects_bad_decision(overrides: dict[str, Any]) -> None:
+def test_rejects_inconsistent_plan_update(overrides: dict[str, Any]) -> None:
     with pytest.raises(ValidationError):
-        Decision.model_validate({**BUY, **overrides})
+        PlanUpdate.model_validate({**TARGET_PLAN, **overrides})
+
+
+def test_order_book_spread_bps() -> None:
+    book = OrderBookSnapshot(
+        symbol="US.AAPL",
+        bids=(BookLevel(price=199.90, volume=500),),
+        asks=(BookLevel(price=200.10, volume=400),),
+        ts=T0,
+    )
+    one_sided = OrderBookSnapshot(
+        symbol="US.AAPL", bids=(BookLevel(price=199.90, volume=500),), ts=T0
+    )
+
+    assert book.spread_bps == pytest.approx(10.0)
+    assert one_sided.spread_bps is None
+
+
+def test_rejects_negative_watchlist_level() -> None:
+    with pytest.raises(ValidationError):
+        WatchlistEntry(
+            symbol="US.AAPL",
+            thesis="Breakout candidate.",
+            watch_levels=(185.0, 0.0),
+            screen_score=0.8,
+        )
 
 
 @pytest.mark.parametrize(
@@ -47,7 +130,34 @@ def test_rejects_bad_order_request(overrides: dict[str, Any]) -> None:
         "side": OrderSide.BUY,
         "qty": 1,
         "limit_price": 1.0,
-        "ref": "evt-1",
+        "ref": "plan-1:1",
     }
     with pytest.raises(ValidationError):
         OrderRequest.model_validate({**request, **overrides})
+
+
+def test_legacy_decision_consistency() -> None:
+    hold = Decision(
+        action="HOLD", symbol="US.AAPL", qty=0, order_type="LIMIT", confidence=0.5, reason="Wait."
+    )
+    assert hold.action == "HOLD"
+    with pytest.raises(ValidationError):
+        Decision(
+            action="BUY",
+            symbol="US.AAPL",
+            qty=0,
+            order_type="LIMIT",
+            limit_price=100.0,
+            confidence=0.5,
+            reason="Bad qty.",
+        )
+    with pytest.raises(ValidationError):
+        Decision(
+            action="BUY",
+            symbol="US.AAPL",
+            qty=1,
+            order_type="LIMIT",
+            limit_price=None,
+            confidence=0.5,
+            reason="Missing limit.",
+        )
