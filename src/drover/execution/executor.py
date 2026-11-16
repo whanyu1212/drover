@@ -1,0 +1,484 @@
+"""Deterministic urgency-aware limit order convergence (spec section 8)."""
+
+import asyncio
+import logging
+import math
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from enum import StrEnum
+from zoneinfo import ZoneInfo
+
+from drover.broker.base import (
+    BrokerAdapter,
+    BrokerApiError,
+    OrderOutcomeUnknownError,
+)
+from drover.core.models import (
+    Fill,
+    Order,
+    OrderRequest,
+    OrderSide,
+    OrderStatus,
+    PlanStance,
+    PortfolioRiskMode,
+    Position,
+    Quote,
+    SymbolPlan,
+    Urgency,
+)
+from drover.core.store import StateStore
+from drover.risk.config import DEFAULT_RISK_CONFIG, RiskConfig
+from drover.risk.engine import mark_equity
+
+logger = logging.getLogger(__name__)
+
+NEW_YORK = ZoneInfo("America/New_York")
+_PLAN_REF_PREFIX = "plan-"
+_SYNC_MARGIN = timedelta(minutes=5)
+_MAX_EXIT_ATTEMPTS = 5
+_OPEN = (OrderStatus.SUBMITTED, OrderStatus.PARTIALLY_FILLED)
+
+
+class ActionKind(StrEnum):
+    PLACED = "PLACED"
+    CANCELLED = "CANCELLED"
+    SKIPPED_BAND = "SKIPPED_BAND"
+    SKIPPED_COLLAR = "SKIPPED_COLLAR"
+    RATE_LIMITED = "RATE_LIMITED"
+    OUTCOME_UNKNOWN = "OUTCOME_UNKNOWN"
+    REJECTED = "REJECTED"
+
+
+@dataclass(frozen=True)
+class OrderAction:
+    kind: ActionKind
+    symbol: str
+    detail: str
+    order_id: str | None = None
+    ref: str | None = None
+
+
+def make_order_ref(plan_id: int, attempt: int) -> str:
+    return f"{_PLAN_REF_PREFIX}{plan_id}:{attempt}"
+
+
+def parse_order_ref(ref: str) -> tuple[int, int] | None:
+    if not ref.startswith(_PLAN_REF_PREFIX):
+        return None
+    body = ref.removeprefix(_PLAN_REF_PREFIX)
+    head, sep, tail = body.partition(":")
+    if not sep or not head.isdigit() or not tail.isdigit():
+        return None
+    return int(head), int(tail)
+
+
+class OrderExecutor:
+    """Converges broker positions and open orders toward approved `SymbolPlan`s."""
+
+    def __init__(
+        self,
+        broker: BrokerAdapter,
+        store: StateStore,
+        config: RiskConfig = DEFAULT_RISK_CONFIG,
+    ) -> None:
+        self._broker = broker
+        self._store = store
+        self._config = config
+        self._unknown_since: dict[str, datetime] = {}
+        self._attempt_floor: dict[int, int] = {}
+
+    async def cancel_all_open(self, *, at: datetime) -> tuple[list[OrderAction], list[Fill]]:
+        open_orders = await asyncio.to_thread(self._store.orders, open_only=True)
+        return await self._cancel_orders(open_orders, reason="cancelled open order", at=at)
+
+    async def converge(
+        self, *, at: datetime, risk_mode: PortfolioRiskMode = PortfolioRiskMode.NORMAL
+    ) -> tuple[list[OrderAction], list[Fill]]:
+        """Step working orders and submit new limit orders toward active `SymbolPlan`s."""
+        plans = await asyncio.to_thread(self._store.plans)
+        cash = await asyncio.to_thread(self._store.cash)
+        if not plans or cash is None:
+            return [], []
+
+        quotes = {q.symbol: q for q in await asyncio.to_thread(self._store.quotes)}
+        positions = {p.symbol: p for p in await asyncio.to_thread(self._store.positions)}
+        equity = mark_equity(cash, list(positions.values()), quotes)
+        ordered = sorted(
+            plans, key=lambda p: _plan_priority(p, positions.get(p.symbol), quotes, equity)
+        )
+
+        actions: list[OrderAction] = []
+        discovered_fills: list[Fill] = []
+        for plan in ordered:
+            sym_actions, sym_fills = await self._step_symbol(plan, at=at, risk_mode=risk_mode)
+            actions.extend(sym_actions)
+            discovered_fills.extend(sym_fills)
+        return actions, discovered_fills
+
+    async def _step_symbol(
+        self,
+        plan: SymbolPlan,
+        *,
+        at: datetime,
+        risk_mode: PortfolioRiskMode,
+    ) -> tuple[list[OrderAction], list[Fill]]:
+        if await self._awaiting_unknown_sync(plan.symbol):
+            return [], []
+
+        # 1. Cancel and reconcile any open orders from an older plan revision BEFORE reading
+        # held shares, so partial fills on superseded orders are reflected in `delta`.
+        actions, fills = await self._clear_superseded_orders(plan, at=at)
+        if plan.stance is PlanStance.KEEP or plan.approved_weight is None:
+            return actions, fills
+
+        # A cancel acknowledgement can precede terminal broker status. Never cross an
+        # older revision with a replacement while that revision can still fill.
+        sym_open = await self._open_orders_for(plan.symbol)
+        if any(not _matches_plan_id(order, plan.plan_id) for order in sym_open):
+            return actions, fills
+
+        delta, quote = await self._compute_share_delta(plan)
+        if quote is None:
+            return actions, fills
+
+        sym_open = await self._open_orders_for(plan.symbol)
+        if delta > 0 and risk_mode is not PortfolioRiskMode.NORMAL:
+            c_act, c_fills = await self._cancel_orders(
+                [o for o in sym_open if o.side is OrderSide.BUY],
+                reason=f"{risk_mode} blocks open buy orders",
+                at=at,
+            )
+            return [*actions, *c_act], [*fills, *c_fills]
+
+        if delta == 0:
+            c_act, c_fills = await self._cancel_orders(sym_open, reason="position converged", at=at)
+            return [*actions, *c_act], [*fills, *c_fills]
+
+        side = OrderSide.BUY if delta > 0 else OrderSide.SELL
+        all_orders = await asyncio.to_thread(self._store.orders)
+        if sym_open:
+            used = max(
+                _attempts_used(all_orders, plan.plan_id),
+                self._attempt_floor.get(plan.plan_id, 0),
+            )
+            cancel_why = _working_cancel_reason(
+                sym_open[0],
+                desired_side=side,
+                plan=plan,
+                quote=quote,
+                used_attempts=used,
+                config=self._config,
+                at=at,
+            )
+            if cancel_why is None:
+                return actions, fills
+            w_act, w_fills = await self._cancel_orders(sym_open, reason=cancel_why, at=at)
+            actions.extend(w_act)
+            fills.extend(w_fills)
+            if await self._open_orders_for(plan.symbol):
+                return actions, fills
+            delta, _ = await self._compute_share_delta(plan)
+            if delta == 0:
+                return actions, fills
+            side = OrderSide.BUY if delta > 0 else OrderSide.SELL
+            all_orders = await asyncio.to_thread(self._store.orders)
+
+        placed = await self._try_place(
+            plan=plan, side=side, qty=abs(delta), quote=quote, all_orders=all_orders, at=at
+        )
+        if placed is not None:
+            actions.append(placed)
+        return actions, fills
+
+    async def _clear_superseded_orders(
+        self, plan: SymbolPlan, *, at: datetime
+    ) -> tuple[list[OrderAction], list[Fill]]:
+        sym_open = await self._open_orders_for(plan.symbol)
+        if plan.stance is PlanStance.KEEP or plan.approved_weight is None:
+            return await self._cancel_orders(sym_open, reason="plan switched to KEEP", at=at)
+        stale = [o for o in sym_open if not _matches_plan_id(o, plan.plan_id)]
+        return await self._cancel_orders(stale, reason="superseded plan revision", at=at)
+
+    async def _open_orders_for(self, symbol: str) -> list[Order]:
+        open_orders = await asyncio.to_thread(self._store.orders, open_only=True)
+        return [o for o in open_orders if o.symbol == symbol]
+
+    async def _compute_share_delta(self, plan: SymbolPlan) -> tuple[int, Quote | None]:
+        cash = await asyncio.to_thread(self._store.cash)
+        quotes = {q.symbol: q for q in await asyncio.to_thread(self._store.quotes)}
+        quote = quotes.get(plan.symbol)
+        if cash is None or quote is None or quote.last_price <= 0 or plan.approved_weight is None:
+            return 0, None
+        positions = {p.symbol: p for p in await asyncio.to_thread(self._store.positions)}
+        equity = mark_equity(cash, list(positions.values()), quotes)
+        held = positions.get(plan.symbol)
+        held_qty = held.qty if held is not None else 0
+        target_shares = (
+            0
+            if plan.stance is PlanStance.EXIT or plan.approved_weight <= 0
+            else math.floor((plan.approved_weight * equity) / quote.last_price)
+        )
+        return target_shares - held_qty, quote
+
+    async def _try_place(
+        self,
+        *,
+        plan: SymbolPlan,
+        side: OrderSide,
+        qty: int,
+        quote: Quote,
+        all_orders: list[Order],
+        at: datetime,
+    ) -> OrderAction | None:
+        used = max(
+            _attempts_used(all_orders, plan.plan_id), self._attempt_floor.get(plan.plan_id, 0)
+        )
+        if used >= _max_attempts(plan):
+            return None
+        if _chased_past_band(plan, side, quote.last_price):
+            return OrderAction(
+                kind=ActionKind.SKIPPED_BAND,
+                symbol=plan.symbol,
+                detail=f"last {quote.last_price} ran past limit_band {plan.limit_band}",
+            )
+        price = _compute_limit_price(plan, side, quote.last_price, self._config)
+        if price is None:
+            return OrderAction(
+                kind=ActionKind.SKIPPED_COLLAR,
+                symbol=plan.symbol,
+                detail=f"limit_band {plan.limit_band} outside sanity collar at {quote.last_price}",
+            )
+        if not self._within_rate_limits(all_orders, at=at):
+            return OrderAction(
+                kind=ActionKind.RATE_LIMITED,
+                symbol=plan.symbol,
+                detail="order rate cap reached",
+            )
+
+        attempt = used + 1
+        ref = make_order_ref(plan.plan_id, attempt)
+        self._attempt_floor[plan.plan_id] = attempt
+        req = OrderRequest(symbol=plan.symbol, side=side, qty=qty, limit_price=price, ref=ref)
+        try:
+            order_id = await self._broker.place_limit_order(req)
+        except BrokerApiError as err:
+            logger.warning("order rejected for %s (%s): %s", plan.symbol, ref, err)
+            return OrderAction(
+                kind=ActionKind.REJECTED,
+                symbol=plan.symbol,
+                detail=str(err),
+                ref=ref,
+            )
+        except OrderOutcomeUnknownError:
+            self._unknown_since[plan.symbol] = at
+            logger.error(
+                "order outcome unknown for %s (%s); pausing symbol until sync", plan.symbol, ref
+            )
+            return OrderAction(
+                kind=ActionKind.OUTCOME_UNKNOWN,
+                symbol=plan.symbol,
+                detail="outcome unknown; awaiting broker sync",
+                ref=ref,
+            )
+
+        submitted = Order(
+            order_id=order_id,
+            symbol=plan.symbol,
+            side=side,
+            qty=qty,
+            limit_price=price,
+            status=OrderStatus.SUBMITTED,
+            status_code=2,
+            filled_qty=0,
+            avg_fill_price=None,
+            ref=ref,
+            created_at=at,
+            updated_at=at,
+        )
+        await asyncio.to_thread(self._store.record_submitted_order, submitted)
+        return OrderAction(
+            kind=ActionKind.PLACED,
+            symbol=plan.symbol,
+            detail=f"{side} {qty} @ {price:.2f} ({plan.urgency})",
+            order_id=order_id,
+            ref=ref,
+        )
+
+    def _within_rate_limits(self, all_orders: list[Order], *, at: datetime) -> bool:
+        plan_orders = [o for o in all_orders if o.ref.startswith(_PLAN_REF_PREFIX)]
+        per_min = sum(1 for o in plan_orders if at - o.created_at < timedelta(minutes=1))
+        if per_min >= self._config.max_orders_per_min:
+            return False
+        today = at.astimezone(NEW_YORK).date()
+        per_day = sum(1 for o in plan_orders if o.created_at.astimezone(NEW_YORK).date() == today)
+        return per_day < self._config.max_orders_per_day
+
+    async def _cancel_orders(
+        self, orders: list[Order], *, reason: str, at: datetime
+    ) -> tuple[list[OrderAction], list[Fill]]:
+        if not orders:
+            return [], []
+        actions: list[OrderAction] = []
+        oldest = min(o.created_at for o in orders)
+        for order in orders:
+            if await self._cancel_quietly(order.order_id):
+                actions.append(
+                    OrderAction(
+                        kind=ActionKind.CANCELLED,
+                        symbol=order.symbol,
+                        detail=reason,
+                        order_id=order.order_id,
+                        ref=order.ref,
+                    )
+                )
+        fills = await self._reconcile_broker(since=oldest - _SYNC_MARGIN, at=at)
+        return actions, fills
+
+    async def _cancel_quietly(self, order_id: str) -> bool:
+        try:
+            await self._broker.cancel_order(order_id)
+            return True
+        except BrokerApiError as err:
+            logger.info("cancel %s rejected (%s); reconciling with broker", order_id, err)
+            return False
+
+    async def _awaiting_unknown_sync(self, symbol: str) -> bool:
+        unknown_at = self._unknown_since.get(symbol)
+        if unknown_at is None:
+            return False
+        last_sync = await asyncio.to_thread(self._store.last_order_sync)
+        if last_sync is None or last_sync <= unknown_at:
+            return True
+        self._unknown_since.pop(symbol, None)
+        return False
+
+    async def _reconcile_broker(self, *, since: datetime, at: datetime) -> list[Fill]:
+        orders = await self._broker.list_orders(since)
+        positions = await self._broker.get_positions()
+        cash = await self._broker.get_cash()
+        fills = await asyncio.to_thread(self._store.apply_orders, orders, synced_at=at)
+        await asyncio.to_thread(self._store.replace_positions, positions)
+        await asyncio.to_thread(self._store.save_cash, cash, at, snapshot=bool(fills))
+        self._unknown_since.clear()
+        return fills
+
+
+def _working_cancel_reason(
+    order: Order,
+    *,
+    desired_side: OrderSide,
+    plan: SymbolPlan,
+    quote: Quote,
+    used_attempts: int,
+    config: RiskConfig,
+    at: datetime,
+) -> str | None:
+    if order.side is not desired_side:
+        return "opposing side"
+    if _chased_past_band(plan, order.side, quote.last_price):
+        return "price left limit_band"
+    if _compute_limit_price(plan, order.side, quote.last_price, config) is None:
+        return "band left sanity collar"
+    age_s = (at - order.created_at).total_seconds()
+    max_att = _max_attempts(plan)
+    if plan.urgency is Urgency.IMMEDIATE and age_s >= config.immediate_reprice_after_s:
+        return "repricing IMMEDIATE order" if used_attempts < max_att else None
+    if plan.urgency is Urgency.NORMAL and age_s >= config.normal_repeg_after_s:
+        return "re-pegging NORMAL order" if used_attempts < max_att else "NORMAL timed out"
+    if plan.urgency is Urgency.PASSIVE and age_s >= config.passive_expire_after_s:
+        return "PASSIVE order expired"
+    return None
+
+
+def _plan_priority(
+    plan: SymbolPlan,
+    held: Position | None,
+    quotes: dict[str, Quote],
+    equity: float,
+) -> int:
+    if plan.stance is PlanStance.EXIT:
+        return 0
+    if plan.approved_weight is None:
+        return 1
+    q = quotes.get(plan.symbol)
+    cur_mv = (held.qty * q.last_price) if (held and q) else (held.market_value if held else 0.0)
+    cur_w = cur_mv / equity if equity > 0 else 0.0
+    return 1 if plan.approved_weight < cur_w else 2
+
+
+def _matches_plan_id(order: Order, plan_id: int) -> bool:
+    parsed = parse_order_ref(order.ref)
+    return parsed is not None and parsed[0] == plan_id
+
+
+def _attempts_used(orders: list[Order], plan_id: int) -> int:
+    return max(
+        (parsed[1] for o in orders if (parsed := parse_order_ref(o.ref)) and parsed[0] == plan_id),
+        default=0,
+    )
+
+
+def _max_attempts(plan: SymbolPlan) -> int:
+    if plan.stance is PlanStance.EXIT:
+        return _MAX_EXIT_ATTEMPTS
+    if plan.urgency is Urgency.PASSIVE:
+        return 1
+    return 2
+
+
+def _chased_past_band(plan: SymbolPlan, side: OrderSide, last_price: float) -> bool:
+    """`IMMEDIATE`/`NORMAL` plans stop chasing if market ran past `limit_band`; `PASSIVE` rests."""
+    if plan.limit_band is None or plan.stance is PlanStance.EXIT or plan.urgency is Urgency.PASSIVE:
+        return False
+    low, high = plan.limit_band
+    return last_price > high if side is OrderSide.BUY else last_price < low
+
+
+def _compute_limit_price(
+    plan: SymbolPlan,
+    side: OrderSide,
+    last_price: float,
+    config: RiskConfig,
+) -> float | None:
+    collar_low = math.ceil(last_price * (1.0 - config.sanity_collar_pct) * 100 - 1e-9) / 100
+    collar_high = math.floor(last_price * (1.0 + config.sanity_collar_pct) * 100 + 1e-9) / 100
+    bounds = _intersect_band(plan, collar_low, collar_high)
+    if bounds is None:
+        return None
+    low_bound, high_bound = bounds
+    raw = _raw_urgency_price(plan.urgency, side, last_price, config)
+    return round(min(max(round(raw, 2), low_bound), high_bound), 2)
+
+
+def _intersect_band(
+    plan: SymbolPlan, collar_low: float, collar_high: float
+) -> tuple[float, float] | None:
+    if collar_low <= 0 or collar_low > collar_high:
+        return None
+    if plan.limit_band is None or plan.stance is PlanStance.EXIT:
+        return collar_low, collar_high
+    band_low = math.ceil(plan.limit_band[0] * 100 - 1e-9) / 100
+    band_high = math.floor(plan.limit_band[1] * 100 + 1e-9) / 100
+    low = max(collar_low, band_low)
+    high = min(collar_high, band_high)
+    return (low, high) if low <= high else None
+
+
+def _raw_urgency_price(
+    urgency: Urgency, side: OrderSide, last_price: float, config: RiskConfig
+) -> float:
+    if urgency is Urgency.IMMEDIATE:
+        mult = (
+            1.0 + config.marketable_offset_pct
+            if side is OrderSide.BUY
+            else 1.0 - config.marketable_offset_pct
+        )
+        return last_price * mult
+    if urgency is Urgency.NORMAL:
+        return last_price
+    mult = (
+        1.0 - config.passive_offset_pct
+        if side is OrderSide.BUY
+        else 1.0 + config.passive_offset_pct
+    )
+    return last_price * mult

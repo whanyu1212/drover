@@ -99,7 +99,7 @@ def test_schema_created_once(db_path: Path) -> None:
 
     second = StateStore(db_path)
 
-    assert second.schema_version == 3
+    assert second.schema_version == 4
     assert [p.symbol for p in second.positions()] == ["US.AAPL"]
 
 
@@ -215,7 +215,7 @@ def test_quote_round_trip_and_filter(store: StateStore) -> None:
 
 
 def test_upgrades_older_schema(db_path: Path) -> None:
-    """A version 1 file gains v2 and v3 tables and keeps its data."""
+    """A version 1 file gains later tables and keeps its data."""
     store = StateStore(db_path)
     store.replace_positions([Position(symbol="US.AAPL", qty=5, avg_cost=100, market_value=500)])
     store.close()
@@ -236,7 +236,7 @@ def test_upgrades_older_schema(db_path: Path) -> None:
 
     upgraded = StateStore(db_path)
 
-    assert upgraded.schema_version == 3
+    assert upgraded.schema_version == 4
     assert upgraded.last_order_sync() is None
     assert upgraded.plans() == []
     assert [p.symbol for p in upgraded.positions()] == ["US.AAPL"]
@@ -248,6 +248,32 @@ def test_sync_time_saved_with_orders(store: StateStore) -> None:
     store.apply_orders([], synced_at=T0)
 
     assert store.last_order_sync() == T0
+
+
+@pytest.mark.parametrize("mode", list(PortfolioRiskMode))
+def test_upgrades_halt_timestamp(db_path: Path, mode: PortfolioRiskMode) -> None:
+    store = StateStore(db_path)
+    store.save_risk_state(
+        RiskStateSnapshot(
+            mode=mode, day_start_equity=1_000_000, session_peak_equity=1_010_000, updated_at=T0
+        )
+    )
+    store.close()
+    with sqlite3.connect(db_path) as raw:
+        raw.executescript("ALTER TABLE risk_state DROP COLUMN halted_us; PRAGMA user_version = 3;")
+
+    upgraded = StateStore(db_path)
+    snapshot = upgraded.risk_state()
+    assert upgraded.schema_version == 4
+    assert snapshot is not None and snapshot.mode is mode
+    assert snapshot.day_start_equity == 1_000_000
+    assert snapshot.session_peak_equity == 1_010_000
+    assert snapshot.updated_at == T0
+    assert snapshot.halted_at == (T0 if mode is PortfolioRiskMode.HALTED else None)
+    upgraded.close()
+    reopened = StateStore(db_path)
+    assert reopened.schema_version == 4
+    assert reopened.risk_state() == snapshot
 
 
 def test_read_only_connection_cannot_write(db_path: Path) -> None:
