@@ -556,6 +556,27 @@ class StateStore:
         limit_high = update.limit_band[1] if update.limit_band is not None else None
         levels_json = json.dumps(list(update.watch_levels))
         stamp = _us(updated_at)
+        # Validate the persisted SymbolPlan before touching SQLite so rejected inputs
+        # cannot commit an unreadable row or overwrite the active plan.
+        provisional = SymbolPlan(
+            plan_id=1,
+            symbol=update.symbol,
+            stance=update.stance,
+            requested_weight=requested_weight,
+            approved_weight=approved_weight,
+            urgency=update.urgency,
+            limit_band=update.limit_band,
+            stop_price=update.stop_price,
+            take_profit_price=update.take_profit_price,
+            watch_levels=update.watch_levels,
+            hold_overnight=update.hold_overnight,
+            confidence=update.confidence,
+            thesis=update.thesis,
+            invalidation=update.invalidation,
+            reason=update.reason,
+            config_hash=config_hash,
+            updated_at=_dt(stamp),
+        )
         values = (
             update.symbol,
             update.stance.value,
@@ -594,25 +615,7 @@ class StateStore:
                 )""",
                 (update.symbol, plan_id, *values[1:]),
             )
-        return SymbolPlan(
-            plan_id=plan_id,
-            symbol=update.symbol,
-            stance=update.stance,
-            requested_weight=requested_weight,
-            approved_weight=approved_weight,
-            urgency=update.urgency,
-            limit_band=update.limit_band,
-            stop_price=update.stop_price,
-            take_profit_price=update.take_profit_price,
-            watch_levels=update.watch_levels,
-            hold_overnight=update.hold_overnight,
-            confidence=update.confidence,
-            thesis=update.thesis,
-            invalidation=update.invalidation,
-            reason=update.reason,
-            config_hash=config_hash,
-            updated_at=_dt(stamp),
-        )
+        return provisional.model_copy(update={"plan_id": plan_id})
 
     def plan(self, symbol: str) -> SymbolPlan | None:
         row = self._db.execute("SELECT * FROM symbol_plans WHERE symbol=?", (symbol,)).fetchone()

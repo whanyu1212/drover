@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 
 from drover.core.models import (
     AgentRunRecord,
@@ -309,6 +310,34 @@ def test_plan_revisions_and_history(store: StateStore) -> None:
     store.remove_plan("US.NVDA")
     assert store.plan("US.NVDA") is None
     assert len(store.plan_history("US.NVDA")) == 3
+
+
+@pytest.mark.parametrize("bad_weight", [-0.1, 1.2])
+def test_invalid_approved_weight_keeps_prior_plan(store: StateStore, bad_weight: float) -> None:
+    prior = store.save_plan(_plan_update(), approved_weight=0.10, updated_at=T0)
+
+    with pytest.raises(ValidationError):
+        store.save_plan(_plan_update(), approved_weight=bad_weight, updated_at=T0)
+
+    assert store.plan("US.NVDA") == prior
+    assert store.plans() == [prior]
+    assert store.plan_history("US.NVDA") == [prior]
+
+
+def test_exit_rejects_positive_approved_weight(store: StateStore) -> None:
+    exit_update = _plan_update(
+        stance=PlanStance.EXIT,
+        target_weight=None,
+        limit_band=None,
+        stop_price=None,
+        take_profit_price=None,
+    )
+
+    with pytest.raises(ValidationError):
+        store.save_plan(exit_update, approved_weight=0.2, updated_at=T0)
+
+    assert store.plan("US.NVDA") is None
+    assert store.plan_history("US.NVDA") == []
 
 
 def test_watchlist_sorted_by_score(store: StateStore) -> None:

@@ -278,6 +278,83 @@ async def test_tick_hook_receives_updates(
     assert [f.qty for f in seen[0].fills] == [2]
 
 
+class MidTickFailingBroker(FakeBroker):
+    """Fails once on quotes and once on the second symbol's bars after earlier steps wrote data."""
+
+    def __init__(self, clock: Clock) -> None:
+        super().__init__(clock=clock)
+        self.fail_quotes_once = True
+        self.fail_msft_bars_once = True
+
+    async def get_quotes(self, symbols: Sequence[str]) -> list[Quote]:
+        if self.fail_quotes_once:
+            self.fail_quotes_once = False
+            raise BrokerTransportError("quote poll timed out")
+        return await super().get_quotes(symbols)
+
+    async def get_bars(self, symbol: str, interval: BarInterval, count: int) -> list[Bar]:
+        if symbol == "US.MSFT" and self.fail_msft_bars_once:
+            self.fail_msft_bars_once = False
+            raise BrokerTransportError("MSFT bar poll timed out")
+        return await super().get_bars(symbol, interval, count)
+
+
+async def test_preserves_updates_across_mid_tick_failure(store: StateStore, clock: Clock) -> None:
+    boundary = datetime(2026, 11, 16, 15, 15, tzinfo=UTC)
+    clock.now = boundary + timedelta(seconds=5)
+    broker = MidTickFailingBroker(clock)
+    for symbol in ("US.AAPL", "US.MSFT"):
+        broker.set_quote(_quote(symbol))
+        broker.set_bars(symbol, BarInterval.M15, _bars(symbol, [boundary]))
+    order_id = await broker.place_limit_order(_buy("US.AAPL", 5, "plan-3:1"))
+    broker.fill(order_id, 5, 100.0)
+
+    ingestor = Ingestor(
+        broker,
+        store,
+        ["US.AAPL", "US.MSFT"],
+        IngestionConfig(quote_every_s=60, account_every_s=60, bar_delay_s=5),
+        clock,
+        regime_symbols=(),
+    )
+    stop = asyncio.Event()
+    seen: list[TickUpdate] = []
+
+    async def on_tick(update: TickUpdate) -> None:
+        seen.append(update)
+        all_bars = [b.symbol for u in seen for b in u.closed_bars]
+        all_fills = [f.qty for u in seen for f in u.fills]
+        if sorted(all_bars) == ["US.AAPL", "US.MSFT"] and all_fills == [5]:
+            stop.set()
+
+    await asyncio.wait_for(ingestor.run(stop, on_tick=on_tick), timeout=5)
+
+    assert [f.qty for u in seen for f in u.fills] == [5]
+    assert sorted(b.symbol for u in seen for b in u.closed_bars) == ["US.AAPL", "US.MSFT"]
+
+
+async def test_direct_tick_retains_updates_after_error(store: StateStore, clock: Clock) -> None:
+    boundary = datetime(2026, 11, 16, 15, 15, tzinfo=UTC)
+    clock.now = boundary + timedelta(seconds=5)
+    broker = MidTickFailingBroker(clock)
+    for symbol in ("US.AAPL", "US.MSFT"):
+        broker.set_quote(_quote(symbol))
+        broker.set_bars(symbol, BarInterval.M15, _bars(symbol, [boundary]))
+    order_id = await broker.place_limit_order(_buy("US.AAPL", 3, "plan-4:1"))
+    broker.fill(order_id, 3, 100.0)
+
+    ingestor = Ingestor(broker, store, ["US.AAPL", "US.MSFT"], clock=clock, regime_symbols=())
+    with pytest.raises(BrokerTransportError):
+        await ingestor.tick()  # fills persisted, then quotes fail
+    with pytest.raises(BrokerTransportError):
+        await ingestor.tick()  # quotes + AAPL closed bar persisted, then MSFT bars fail
+    recovered = await ingestor.tick()
+
+    assert [f.qty for f in recovered.fills] == [3]
+    assert [q.symbol for q in recovered.quotes] == ["US.AAPL", "US.MSFT"]
+    assert [b.symbol for b in recovered.closed_bars] == ["US.AAPL", "US.MSFT"]
+
+
 @pytest.mark.parametrize(
     ("elapsed_s", "quotes", "accounts"),
     [(4, 1, 1), (5, 2, 1), (15, 2, 2)],

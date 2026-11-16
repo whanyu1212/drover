@@ -103,6 +103,9 @@ class Ingestor:
         self._next_quotes = datetime.min.replace(tzinfo=UTC)
         self._next_account = datetime.min.replace(tzinfo=UTC)
         self._next_bars = datetime.min.replace(tzinfo=UTC)
+        self._pending_fills: list[Fill] = []
+        self._pending_quotes: dict[str, Quote] = {}
+        self._pending_bars: list[Bar] = []
 
     def set_watchlist(self, symbols: Collection[str]) -> None:
         self._watchlist = frozenset(symbols)
@@ -147,13 +150,15 @@ class Ingestor:
 
     async def poll_bars(self) -> list[Bar]:
         """Fetch the latest few bars per symbol; return the bars that have just closed."""
-        newly_closed: list[Bar] = []
         for symbol in self.symbols():
             bars = await self._broker.get_bars(
                 symbol, self._config.bar_interval, self._config.bar_poll_count
             )
-            newly_closed += await asyncio.to_thread(self._store.upsert_bars, bars, self._clock())
-        return newly_closed
+            closed = await asyncio.to_thread(self._store.upsert_bars, bars, self._clock())
+            self._pending_bars.extend(closed)
+        closed_bars = list(self._pending_bars)
+        self._pending_bars.clear()
+        return closed_bars
 
     async def poll_account(self, lookback: timedelta = timedelta(hours=1)) -> list[Fill]:
         """Refresh cash, positions and orders; return fills not recorded before."""
@@ -183,26 +188,24 @@ class Ingestor:
         return fills
 
     async def tick(self) -> TickUpdate:
-        """Run every poll that is due now and return what arrived."""
+        """Run every poll that is due now and return what arrived.
+
+        Updates persisted before a later poll fails stay buffered until a `tick()` finishes
+        or `run()` flushes them to `on_tick`, so once-only events (fills, closed bars) are
+        never dropped by transient broker errors.
+        """
         now = self._clock()
-        fills: list[Fill] = []
-        quotes: list[Quote] = []
-        closed_bars: list[Bar] = []
         if now >= self._next_account:
-            fills = await self.poll_account()
+            self._pending_fills.extend(await self.poll_account())
             self._next_account = now + timedelta(seconds=self._config.account_every_s)
         if now >= self._next_quotes:
-            quotes = await self.poll_quotes()
+            for quote in await self.poll_quotes():
+                self._pending_quotes[quote.symbol] = quote
             self._next_quotes = now + timedelta(seconds=self._config.quote_every_s)
         if now >= self._next_bars:
-            closed_bars = await self.poll_bars()
+            self._pending_bars.extend(await self.poll_bars())
             self._next_bars = self._next_bar_poll(now)
-        return TickUpdate(
-            at=now,
-            quotes=tuple(quotes),
-            closed_bars=tuple(closed_bars),
-            fills=tuple(fills),
-        )
+        return self._drain_pending(now)
 
     async def run(self, stop: asyncio.Event, *, on_tick: OnTickHook | None = None) -> None:
         """Poll until `stop` is set. Broker hiccups are logged and retried next tick.
@@ -213,17 +216,34 @@ class Ingestor:
         while not stop.is_set():
             try:
                 update = await self.tick()
-                if on_tick is not None and update.any_data:
-                    await on_tick(update)
             except BrokerAuthError:
+                await self._flush_pending(on_tick)
                 logger.exception("broker login lost; stopping ingestion")
                 raise
             except BrokerError:
                 logger.exception("poll failed; retrying on the next tick")
+                await self._flush_pending(on_tick)
+            else:
+                if on_tick is not None and update.any_data:
+                    await on_tick(update)
             due = min(self._next_quotes, self._next_account, self._next_bars)
             wait_s = max((due - self._clock()).total_seconds(), 0.5)
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(stop.wait(), timeout=wait_s)
+
+    def _drain_pending(self, at: datetime) -> TickUpdate:
+        quotes = tuple(self._pending_quotes[s] for s in sorted(self._pending_quotes))
+        closed_bars = tuple(self._pending_bars)
+        fills = tuple(self._pending_fills)
+        self._pending_quotes.clear()
+        self._pending_bars.clear()
+        self._pending_fills.clear()
+        return TickUpdate(at=at, quotes=quotes, closed_bars=closed_bars, fills=fills)
+
+    async def _flush_pending(self, on_tick: OnTickHook | None) -> None:
+        update = self._drain_pending(self._clock())
+        if on_tick is not None and update.any_data:
+            await on_tick(update)
 
     def _next_bar_poll(self, now: datetime) -> datetime:
         length = _INTERVAL_LENGTH[self._config.bar_interval]

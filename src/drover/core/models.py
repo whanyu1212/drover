@@ -146,6 +146,12 @@ class SymbolPlan(_Model):
     config_hash: str = ""
     updated_at: datetime
 
+    @model_validator(mode="after")
+    def _consistent_approval(self) -> Self:
+        if self.stance is PlanStance.EXIT and self.approved_weight not in (None, 0.0):
+            raise ValueError("EXIT stance cannot carry a positive approved_weight")
+        return self
+
 
 class RiskStateSnapshot(_Model):
     """Current portfolio risk state evaluated by Lane 0."""
