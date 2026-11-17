@@ -7,7 +7,7 @@ from drover.execution.executor import (
     make_order_ref,
     parse_order_ref,
 )
-from drover.execution.reflex import Lane0Runner, ReflexOutcome
+from drover.execution.reflex import Lane0Runner, ReflexOutcome, record_fill_triggers
 
 __all__ = [
     "ActionKind",
@@ -17,4 +17,5 @@ __all__ = [
     "ReflexOutcome",
     "make_order_ref",
     "parse_order_ref",
+    "record_fill_triggers",
 ]

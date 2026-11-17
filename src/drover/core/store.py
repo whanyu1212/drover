@@ -9,6 +9,7 @@ Times are stored as UTC epoch microseconds and returned as UTC-aware datetimes.
 
 import json
 import sqlite3
+import threading
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -203,6 +204,8 @@ _MIGRATIONS: list[str] = [
 ]
 
 _ORDER_SYNC_KEY = "orders"
+_HEARTBEAT_KEY = "heartbeat"
+_SESSION_KEY_PREFIX = "session:"
 _OPEN_STATUSES = (OrderStatus.SUBMITTED.value, OrderStatus.PARTIALLY_FILLED.value)
 
 
@@ -219,14 +222,15 @@ class StateStore:
 
     def __init__(self, path: Path, *, read_only: bool = False) -> None:
         self._read_only = read_only
+        self._lock = threading.RLock()
         if read_only:
             self._db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, check_same_thread=False)
             self._db.row_factory = sqlite3.Row
             return
 
         path.parent.mkdir(parents=True, exist_ok=True)
-        # The core process is the only writer but may call in from worker threads
-        # (asyncio.to_thread), one call at a time.
+        # The core process is the only writer and shares this connection across worker
+        # threads (Lane 0 ingestion + Lane 1/2 agent reads), serialized via `self._lock`.
         self._db = sqlite3.connect(path, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA journal_mode=WAL")
@@ -234,7 +238,8 @@ class StateStore:
         self._migrate()
 
     def close(self) -> None:
-        self._db.close()
+        with self._lock:
+            self._db.close()
 
     @property
     def read_only(self) -> bool:
@@ -242,17 +247,21 @@ class StateStore:
 
     @property
     def schema_version(self) -> int:
-        return int(self._db.execute("PRAGMA user_version").fetchone()[0])
+        with self._lock:
+            return int(self._db.execute("PRAGMA user_version").fetchone()[0])
 
     def _migrate(self) -> None:
-        version = self.schema_version
-        for number, script in enumerate(_MIGRATIONS[version:], start=version + 1):
-            # executescript commits first; the version bump is part of the same script.
-            self._db.executescript(f"BEGIN;\n{script}\nPRAGMA user_version = {number};\nCOMMIT;")
+        with self._lock:
+            version = self.schema_version
+            for number, script in enumerate(_MIGRATIONS[version:], start=version + 1):
+                # executescript commits first; the version bump is part of the same script.
+                self._db.executescript(
+                    f"BEGIN;\n{script}\nPRAGMA user_version = {number};\nCOMMIT;"
+                )
 
     @contextmanager
     def _transaction(self) -> Generator[sqlite3.Connection]:
-        with self._db:
+        with self._lock, self._db:
             yield self._db
 
     # Bars and quotes
@@ -284,11 +293,12 @@ class StateStore:
 
     def bars(self, symbol: str, interval: BarInterval, limit: int) -> list[Bar]:
         """The latest `limit` bars for a symbol, oldest first."""
-        rows = self._db.execute(
-            """SELECT * FROM bars WHERE symbol=? AND interval=?
-            ORDER BY end_us DESC LIMIT ?""",
-            (symbol, interval.value, limit),
-        ).fetchall()
+        with self._lock:
+            rows = self._db.execute(
+                """SELECT * FROM bars WHERE symbol=? AND interval=?
+                ORDER BY end_us DESC LIMIT ?""",
+                (symbol, interval.value, limit),
+            ).fetchall()
         return [
             Bar(
                 symbol=row["symbol"],
@@ -323,20 +333,22 @@ class StateStore:
             )
 
     def quote(self, symbol: str) -> Quote | None:
-        row = self._db.execute("SELECT * FROM quotes WHERE symbol=?", (symbol,)).fetchone()
+        with self._lock:
+            row = self._db.execute("SELECT * FROM quotes WHERE symbol=?", (symbol,)).fetchone()
         return _row_to_quote(row) if row is not None else None
 
     def quotes(self, symbols: Sequence[str] | None = None) -> list[Quote]:
-        if symbols is None:
-            rows = self._db.execute("SELECT * FROM quotes ORDER BY symbol").fetchall()
-        elif not symbols:
-            return []
-        else:
-            placeholders = ",".join("?" for _ in symbols)
-            rows = self._db.execute(
-                f"SELECT * FROM quotes WHERE symbol IN ({placeholders}) ORDER BY symbol",
-                tuple(symbols),
-            ).fetchall()
+        with self._lock:
+            if symbols is None:
+                rows = self._db.execute("SELECT * FROM quotes ORDER BY symbol").fetchall()
+            elif not symbols:
+                return []
+            else:
+                placeholders = ",".join("?" for _ in symbols)
+                rows = self._db.execute(
+                    f"SELECT * FROM quotes WHERE symbol IN ({placeholders}) ORDER BY symbol",
+                    tuple(symbols),
+                ).fetchall()
         return [_row_to_quote(row) for row in rows]
 
     # Account
@@ -351,7 +363,8 @@ class StateStore:
             )
 
     def positions(self) -> list[Position]:
-        rows = self._db.execute("SELECT * FROM positions ORDER BY symbol").fetchall()
+        with self._lock:
+            rows = self._db.execute("SELECT * FROM positions ORDER BY symbol").fetchall()
         return [
             Position(
                 symbol=row["symbol"],
@@ -376,11 +389,13 @@ class StateStore:
                 )
 
     def last_equity_time(self) -> datetime | None:
-        row = self._db.execute("SELECT MAX(ts_us) FROM equity_snapshots").fetchone()
+        with self._lock:
+            row = self._db.execute("SELECT MAX(ts_us) FROM equity_snapshots").fetchone()
         return _dt(row[0]) if row[0] is not None else None
 
     def cash(self) -> CashBalance | None:
-        row = self._db.execute("SELECT * FROM cash WHERE id=1").fetchone()
+        with self._lock:
+            row = self._db.execute("SELECT * FROM cash WHERE id=1").fetchone()
         if row is None:
             return None
         return CashBalance(
@@ -391,9 +406,10 @@ class StateStore:
         )
 
     def equity_points(self) -> list[tuple[datetime, float]]:
-        rows = self._db.execute(
-            "SELECT ts_us, total_assets FROM equity_snapshots ORDER BY ts_us"
-        ).fetchall()
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT ts_us, total_assets FROM equity_snapshots ORDER BY ts_us"
+            ).fetchall()
         return [(_dt(row["ts_us"]), row["total_assets"]) for row in rows]
 
     # Orders and fills
@@ -456,7 +472,8 @@ class StateStore:
         if open_only:
             query += " WHERE status IN (?, ?)"
             params = _OPEN_STATUSES
-        rows = self._db.execute(query + " ORDER BY created_us DESC", params).fetchall()
+        with self._lock:
+            rows = self._db.execute(query + " ORDER BY created_us DESC", params).fetchall()
         return [
             Order(
                 order_id=row["order_id"],
@@ -475,21 +492,41 @@ class StateStore:
             for row in rows
         ]
 
-    def last_order_sync(self) -> datetime | None:
-        """When the broker's orders were last stored, or None before the first sync."""
-        row = self._db.execute(
-            "SELECT ts_us FROM sync_state WHERE key=?", (_ORDER_SYNC_KEY,)
-        ).fetchone()
+    def _save_sync_time(self, key: str, at: datetime) -> None:
+        with self._transaction() as db:
+            db.execute("INSERT OR REPLACE INTO sync_state VALUES (?, ?)", (key, _us(at)))
+
+    def _read_sync_time(self, key: str) -> datetime | None:
+        with self._lock:
+            row = self._db.execute("SELECT ts_us FROM sync_state WHERE key=?", (key,)).fetchone()
         return _dt(row["ts_us"]) if row else None
 
+    def last_order_sync(self) -> datetime | None:
+        """When the broker's orders were last stored, or None before the first sync."""
+        return self._read_sync_time(_ORDER_SYNC_KEY)
+
+    def record_heartbeat(self, at: datetime) -> None:
+        self._save_sync_time(_HEARTBEAT_KEY, at)
+
+    def last_heartbeat(self) -> datetime | None:
+        return self._read_sync_time(_HEARTBEAT_KEY)
+
+    def record_session_event(self, event_key: str, at: datetime) -> None:
+        self._save_sync_time(f"{_SESSION_KEY_PREFIX}{event_key}", at)
+
+    def last_session_event(self, event_key: str) -> datetime | None:
+        return self._read_sync_time(f"{_SESSION_KEY_PREFIX}{event_key}")
+
     def oldest_open_order_time(self) -> datetime | None:
-        row = self._db.execute(
-            "SELECT MIN(created_us) FROM orders WHERE status IN (?, ?)", _OPEN_STATUSES
-        ).fetchone()
+        with self._lock:
+            row = self._db.execute(
+                "SELECT MIN(created_us) FROM orders WHERE status IN (?, ?)", _OPEN_STATUSES
+            ).fetchone()
         return _dt(row[0]) if row[0] is not None else None
 
     def fills(self) -> list[Fill]:
-        rows = self._db.execute("SELECT * FROM fills ORDER BY ts_us, cum_qty").fetchall()
+        with self._lock:
+            rows = self._db.execute("SELECT * FROM fills ORDER BY ts_us, cum_qty").fetchall()
         return [
             Fill(
                 order_id=row["order_id"],
@@ -525,9 +562,10 @@ class StateStore:
             )
 
     def watchlist(self) -> list[WatchlistEntry]:
-        rows = self._db.execute(
-            "SELECT * FROM watchlist ORDER BY screen_score DESC, symbol ASC"
-        ).fetchall()
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM watchlist ORDER BY screen_score DESC, symbol ASC"
+            ).fetchall()
         return [
             WatchlistEntry(
                 symbol=row["symbol"],
@@ -617,24 +655,29 @@ class StateStore:
         return provisional.model_copy(update={"plan_id": plan_id})
 
     def plan(self, symbol: str) -> SymbolPlan | None:
-        row = self._db.execute("SELECT * FROM symbol_plans WHERE symbol=?", (symbol,)).fetchone()
+        with self._lock:
+            row = self._db.execute(
+                "SELECT * FROM symbol_plans WHERE symbol=?", (symbol,)
+            ).fetchone()
         return _row_to_plan(row) if row is not None else None
 
     def plans(self) -> list[SymbolPlan]:
-        rows = self._db.execute("SELECT * FROM symbol_plans ORDER BY symbol").fetchall()
+        with self._lock:
+            rows = self._db.execute("SELECT * FROM symbol_plans ORDER BY symbol").fetchall()
         return [_row_to_plan(row) for row in rows]
 
     def plan_history(self, symbol: str | None = None, *, limit: int = 50) -> list[SymbolPlan]:
         """Past plan revisions, newest (`plan_id DESC`) first."""
-        if symbol is None:
-            rows = self._db.execute(
-                "SELECT * FROM plan_history ORDER BY plan_id DESC LIMIT ?", (limit,)
-            ).fetchall()
-        else:
-            rows = self._db.execute(
-                "SELECT * FROM plan_history WHERE symbol=? ORDER BY plan_id DESC LIMIT ?",
-                (symbol, limit),
-            ).fetchall()
+        with self._lock:
+            if symbol is None:
+                rows = self._db.execute(
+                    "SELECT * FROM plan_history ORDER BY plan_id DESC LIMIT ?", (limit,)
+                ).fetchall()
+            else:
+                rows = self._db.execute(
+                    "SELECT * FROM plan_history WHERE symbol=? ORDER BY plan_id DESC LIMIT ?",
+                    (symbol, limit),
+                ).fetchall()
         return [_row_to_plan(row) for row in rows]
 
     def remove_plan(self, symbol: str) -> None:
@@ -658,7 +701,8 @@ class StateStore:
             )
 
     def risk_state(self) -> RiskStateSnapshot | None:
-        row = self._db.execute("SELECT * FROM risk_state WHERE id=1").fetchone()
+        with self._lock:
+            row = self._db.execute("SELECT * FROM risk_state WHERE id=1").fetchone()
         if row is None:
             return None
         return RiskStateSnapshot(
@@ -673,36 +717,49 @@ class StateStore:
 
     def add_trigger(self, trigger: PendingTrigger) -> PendingTrigger:
         with self._transaction() as db:
-            cursor = db.execute(
-                """INSERT INTO triggers (type, symbol, ts_us, details_json, consumed_by_run_id)
-                VALUES (?,?,?,?,NULL)""",
-                (
-                    trigger.type.value,
-                    trigger.symbol,
-                    _us(trigger.ts),
-                    json.dumps(trigger.details),
-                ),
+            return _insert_trigger(db, trigger)
+
+    def enqueue_session_trigger(
+        self,
+        event_key: str,
+        trigger: PendingTrigger,
+        *,
+        since_utc: datetime,
+    ) -> PendingTrigger | None:
+        """Atomically record a once-per-session event and enqueue its trigger."""
+        sync_key = f"{_SESSION_KEY_PREFIX}{event_key}"
+        with self._transaction() as db:
+            row = db.execute("SELECT ts_us FROM sync_state WHERE key=?", (sync_key,)).fetchone()
+            if row is not None and row["ts_us"] >= _us(since_utc):
+                return None
+            db.execute(
+                "INSERT OR REPLACE INTO sync_state VALUES (?, ?)", (sync_key, _us(trigger.ts))
             )
-            trigger_id = cursor.lastrowid
-            if trigger_id is None:
-                raise RuntimeError("sqlite INSERT INTO triggers returned no lastrowid")
-        return trigger.model_copy(update={"trigger_id": trigger_id, "ts": _dt(_us(trigger.ts))})
+            return _insert_trigger(db, trigger)
 
     def pending_triggers(self, symbol: str | None = None) -> list[PendingTrigger]:
         """Unconsumed triggers ordered oldest first."""
-        if symbol is None:
-            rows = self._db.execute(
-                """SELECT * FROM triggers WHERE consumed_by_run_id IS NULL
-                ORDER BY ts_us ASC, trigger_id ASC"""
-            ).fetchall()
-        else:
-            rows = self._db.execute(
-                """SELECT * FROM triggers
-                WHERE consumed_by_run_id IS NULL AND symbol=?
-                ORDER BY ts_us ASC, trigger_id ASC""",
-                (symbol,),
-            ).fetchall()
+        with self._lock:
+            if symbol is None:
+                rows = self._db.execute(
+                    """SELECT * FROM triggers WHERE consumed_by_run_id IS NULL
+                    ORDER BY ts_us ASC, trigger_id ASC"""
+                ).fetchall()
+            else:
+                rows = self._db.execute(
+                    """SELECT * FROM triggers
+                    WHERE consumed_by_run_id IS NULL AND symbol=?
+                    ORDER BY ts_us ASC, trigger_id ASC""",
+                    (symbol,),
+                ).fetchall()
         return [_row_to_trigger(row) for row in rows]
+
+    def consume_triggers(self, trigger_ids: Sequence[int]) -> None:
+        """Mark triggers handled by deterministic core without creating an `agent_runs` row."""
+        if not trigger_ids:
+            return
+        with self._transaction() as db:
+            _mark_triggers_consumed(db, 0, trigger_ids)
 
     def record_agent_run(
         self, record: AgentRunRecord, *, consumed_trigger_ids: Sequence[int] = ()
@@ -734,18 +791,14 @@ class StateStore:
             if run_id is None:
                 raise RuntimeError("sqlite INSERT INTO agent_runs returned no lastrowid")
             if consumed_trigger_ids:
-                placeholders = ",".join("?" for _ in consumed_trigger_ids)
-                db.execute(
-                    f"""UPDATE triggers SET consumed_by_run_id=?
-                    WHERE trigger_id IN ({placeholders})""",
-                    (run_id, *consumed_trigger_ids),
-                )
+                _mark_triggers_consumed(db, run_id, consumed_trigger_ids)
         return run_id
 
     def agent_runs(self, *, limit: int = 50) -> list[AgentRunRecord]:
-        rows = self._db.execute(
-            "SELECT * FROM agent_runs ORDER BY run_id DESC LIMIT ?", (limit,)
-        ).fetchall()
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM agent_runs ORDER BY run_id DESC LIMIT ?", (limit,)
+            ).fetchall()
         return [
             AgentRunRecord(
                 run_id=row["run_id"],
@@ -764,6 +817,33 @@ class StateStore:
             )
             for row in rows
         ]
+
+
+def _insert_trigger(db: sqlite3.Connection, trigger: PendingTrigger) -> PendingTrigger:
+    cursor = db.execute(
+        """INSERT INTO triggers (type, symbol, ts_us, details_json, consumed_by_run_id)
+        VALUES (?,?,?,?,NULL)""",
+        (
+            trigger.type.value,
+            trigger.symbol,
+            _us(trigger.ts),
+            json.dumps(trigger.details),
+        ),
+    )
+    trigger_id = cursor.lastrowid
+    if trigger_id is None:
+        raise RuntimeError("sqlite INSERT INTO triggers returned no lastrowid")
+    return trigger.model_copy(update={"trigger_id": trigger_id, "ts": _dt(_us(trigger.ts))})
+
+
+def _mark_triggers_consumed(
+    db: sqlite3.Connection, run_id: int, trigger_ids: Sequence[int]
+) -> None:
+    placeholders = ",".join("?" for _ in trigger_ids)
+    db.execute(
+        f"UPDATE triggers SET consumed_by_run_id=? WHERE trigger_id IN ({placeholders})",
+        (run_id, *trigger_ids),
+    )
 
 
 def _row_to_quote(row: sqlite3.Row) -> Quote:

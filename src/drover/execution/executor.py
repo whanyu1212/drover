@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
@@ -90,6 +91,12 @@ class OrderExecutor:
     async def cancel_all_open(self, *, at: datetime) -> tuple[list[OrderAction], list[Fill]]:
         open_orders = await asyncio.to_thread(self._store.orders, open_only=True)
         return await self._cancel_orders(open_orders, reason="cancelled open order", at=at)
+
+    async def cancel_orders(
+        self, orders: Sequence[Order], *, reason: str, at: datetime
+    ) -> tuple[list[OrderAction], list[Fill]]:
+        """Cancel the specified open orders and reconcile broker fills."""
+        return await self._cancel_orders(list(orders), reason=reason, at=at)
 
     async def converge(
         self, *, at: datetime, risk_mode: PortfolioRiskMode = PortfolioRiskMode.NORMAL

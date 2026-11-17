@@ -596,3 +596,118 @@ async def test_lane0_fires_take_profit_and_passive_order_expires(
 
     assert out.stop_exits == ("US.NVDA",)
     assert store.pending_triggers("US.NVDA")[-1].details["kind"] == "take_profit"
+
+
+async def test_lane0_gates_orders_and_stops_when_market_closed(
+    env: tuple[FakeBroker, StateStore, RiskEngine, OrderExecutor, Lane0Runner],
+    clock: Clock,
+) -> None:
+    broker, store, risk, executor, lane0 = env
+    ingestor = Ingestor(broker, store, ["US.NVDA"], clock=clock, regime_symbols=())
+
+    risk.evaluate_plan(
+        _target("US.NVDA", 0.10, stop_price=96.0), tradable_symbols={"US.NVDA"}, at=clock.now
+    )
+    placed, _ = await executor.converge(at=clock.now)
+    assert placed[0].order_id is not None
+    broker.fill(placed[0].order_id, 1000, 100.0)
+    await ingestor.poll_account()
+
+    # Pre-open / after-hours quote drops below stop_price: must NOT place a regular-hours order.
+    clock.now += timedelta(seconds=5)
+    after_hours = _quote("US.NVDA", 94.0, clock.now)
+    broker.set_quote(after_hours)
+    store.upsert_quotes([after_hours])
+    pre_open_out = await lane0.on_tick(
+        TickUpdate(at=clock.now, quotes=(after_hours,)), market_open=False
+    )
+
+    assert pre_open_out.stop_exits == ()
+    assert pre_open_out.order_actions == ()
+    assert store.orders(open_only=True) == []
+    active = store.plan("US.NVDA")
+    assert active is not None and active.stance is PlanStance.TARGET
+
+    # Even if HALTED triggers when market_open=False, emergency EXIT plan is persisted without
+    # sending broker orders until the market opens.
+    assert risk.config.kill_switch_path is not None
+    risk.config.kill_switch_path.touch()
+    clock.now += timedelta(seconds=5)
+    halted_closed = await lane0.on_tick(TickUpdate(at=clock.now), market_open=False)
+    assert halted_closed.risk_mode is PortfolioRiskMode.HALTED
+    assert halted_closed.order_actions == ()
+    halted_plan = store.plan("US.NVDA")
+    assert halted_plan is not None and halted_plan.stance is PlanStance.EXIT
+    assert store.orders(open_only=True) == []
+
+    # Once regular hours open, Lane 0 converges the persisted emergency EXIT immediately.
+    clock.now += timedelta(seconds=5)
+    opened = await lane0.on_tick(TickUpdate(at=clock.now), market_open=True)
+    assert [a.kind for a in opened.order_actions] == [ActionKind.PLACED]
+    assert store.orders(open_only=True)[0].side is OrderSide.SELL
+
+
+async def test_off_hours_halt_cancels_preexisting_orders_on_open_only(
+    env: tuple[FakeBroker, StateStore, RiskEngine, OrderExecutor, Lane0Runner],
+    clock: Clock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Off-hours HALTED cancels orphan orders on open without cancelling the halt sell."""
+    broker, store, risk, _, lane0 = env
+    ingestor = Ingestor(broker, store, ["US.NVDA", "US.AAPL"], clock=clock, regime_symbols=())
+    cancelled_ids: list[str] = []
+    orig_cancel = broker.cancel_order
+
+    async def tracked_cancel(order_id: str) -> None:
+        cancelled_ids.append(order_id)
+        await orig_cancel(order_id)
+
+    monkeypatch.setattr(broker, "cancel_order", tracked_cancel)
+
+    nvda_buy = await broker.place_limit_order(
+        OrderRequest(symbol="US.NVDA", side=OrderSide.BUY, qty=1000, limit_price=100.0, ref="seed")
+    )
+    broker.fill(nvda_buy, 1000, 100.0)
+    orphan_buy = await broker.place_limit_order(
+        OrderRequest(
+            symbol="US.AAPL", side=OrderSide.BUY, qty=50, limit_price=190.0, ref="orphan:1"
+        )
+    )
+    orphan_sell = await broker.place_limit_order(
+        OrderRequest(
+            symbol="US.NVDA", side=OrderSide.SELL, qty=100, limit_price=120.0, ref="manual:1"
+        )
+    )
+    await ingestor.poll_account()
+
+    assert risk.config.kill_switch_path is not None
+    risk.config.kill_switch_path.touch()
+    clock.now += timedelta(seconds=5)
+    closed_out = await lane0.on_tick(TickUpdate(at=clock.now), market_open=False)
+    assert closed_out.risk_mode is PortfolioRiskMode.HALTED
+    assert closed_out.order_actions == ()
+    assert len(store.orders(open_only=True)) == 2
+    assert cancelled_ids == []
+
+    # When regular hours open, prior_mode is already HALTED, yet orphan orders cancel (without
+    # spamming cancel on the filled seed buy) and NVDA emergency SELL is placed.
+    clock.now += timedelta(seconds=5)
+    opened_out = await lane0.on_tick(TickUpdate(at=clock.now), market_open=True)
+    assert [(a.symbol, a.kind) for a in opened_out.order_actions] == [
+        ("US.AAPL", ActionKind.CANCELLED),
+        ("US.NVDA", ActionKind.CANCELLED),
+        ("US.NVDA", ActionKind.PLACED),
+    ]
+    assert cancelled_ids == [orphan_buy, orphan_sell]
+    assert [(o.symbol, o.side, o.qty) for o in store.orders(open_only=True)] == [
+        ("US.NVDA", OrderSide.SELL, 1000)
+    ]
+
+    # Subsequent HALTED ticks keep the active halt flatten SELL resting rather than cancelling it.
+    clock.now += timedelta(seconds=5)
+    next_out = await lane0.on_tick(TickUpdate(at=clock.now), market_open=True)
+    assert next_out.order_actions == ()
+    assert cancelled_ids == [orphan_buy, orphan_sell]
+    assert [(o.symbol, o.side, o.qty) for o in store.orders(open_only=True)] == [
+        ("US.NVDA", OrderSide.SELL, 1000)
+    ]
