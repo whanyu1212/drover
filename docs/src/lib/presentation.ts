@@ -7,6 +7,7 @@ const legacySlides: ReadonlyMap<string, string> = new Map([
   ['tiers-contract', 'boundary'],
   ['scheduler', 'system'],
   ['cadence', 'day'],
+  ['problem', 'boundary'],
 ]);
 
 /** Progressive slide navigation: a deck on desktop, a reading flow on phones. */
