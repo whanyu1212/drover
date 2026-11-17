@@ -1,0 +1,143 @@
+---
+import EditorialLayout from '../layouts/EditorialLayout.astro';
+import { EMPIRICAL_PROBES, MODULE_MAP } from '../data/specData';
+
+const toc = [
+  { id: 'sim-to-live', label: 'Sim-to-Live Isomorphism' },
+  { id: 'probes', label: 'Verified MCP & SDK Probes' },
+  { id: 'production', label: 'GCP + Vercel + Pages Ops' },
+  { id: 'audit-schema', label: 'Append-Only Audit Schema' },
+  { id: 'modules', label: 'Repository Module Map' },
+];
+---
+
+<EditorialLayout
+  title="Operations & Replay"
+  active="operations"
+  toc={toc}
+  prev={{ label: 'Chapter 02', title: 'Risk Engine, Mediated MCP & Execution', path: 'risk-and-execution/' }}
+>
+  <header id="sim-to-live" class="ed-hero">
+    <div class="ed-kicker">Chapter 03 · Replay, Probes &amp; Operations</div>
+    <h1 class="ed-h1">Sim-to-Live Isomorphism &amp; Production Deployment</h1>
+    <p class="ed-lead">
+      Because the agent talks exclusively to Drover’s clock-injected <span class="ed-mono">drover</span> MCP server, swapping one <span class="ed-mono">BrokerAdapter</span> runs identical scheduler, risk, and agent logic across live paper trading, deterministic judge replay, and historical 15-minute bar simulation.
+    </p>
+  </header>
+
+  <section class="ed-section">
+    <h2 class="ed-h2">Three Isomorphic Execution Modes</h2>
+    <div class="ed-card" style="overflow-x: auto;">
+      <svg viewBox="0 0 760 225" style="width: 100%; min-width: 600px; height: auto; display: block;" role="img" aria-label="Unchanged core stack switching cleanly across MoomooBroker, ReplayBroker, and HistoricalSim">
+        <defs>
+          <marker id="ed-sim-arr" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M0 0 L8 4 L0 8 Z" fill="var(--ed-accent)"></path>
+          </marker>
+        </defs>
+
+        <rect x="80" y="14" width="600" height="52" rx="8" fill="var(--ed-inset)" stroke="var(--ed-ink-rule)" stroke-width="1.6"></rect>
+        <text x="380" y="38" text-anchor="middle" fill="var(--ed-fg)" font-size="14" font-weight="600" class="ed-serif">Unchanged Core: Scheduler + Qoder Agents + Graduated Risk + Executor</text>
+        <text x="380" y="56" text-anchor="middle" fill="var(--ed-accent)" font-size="12" class="ed-mono">BrokerAdapter protocol + injected clock()</text>
+
+        <path d="M 380 66 L 380 112" fill="none" stroke="var(--ed-accent)" stroke-width="1.8" marker-end="url(#ed-sim-arr)"></path>
+        <path d="M 380 86 L 130 86 L 130 112" fill="none" stroke="var(--ed-accent)" stroke-width="1.8" marker-end="url(#ed-sim-arr)"></path>
+        <path d="M 380 86 L 630 86 L 630 112" fill="none" stroke="var(--ed-accent)" stroke-width="1.8" marker-end="url(#ed-sim-arr)"></path>
+
+        <rect x="20" y="116" width="220" height="92" rx="8" fill="var(--ed-surface)" stroke="var(--ed-up)" stroke-width="1.4"></rect>
+        <text x="130" y="140" text-anchor="middle" fill="var(--ed-fg)" font-size="13" font-weight="600" class="ed-mono">MoomooBroker</text>
+        <text x="130" y="159" text-anchor="middle" fill="var(--ed-up)" font-size="12" class="ed-mono">Live US Paper (Mkt 100)</text>
+        <text x="130" y="180" text-anchor="middle" fill="var(--ed-muted)" font-size="12">Hosted MCP + PKCE OAuth</text>
+        <text x="130" y="197" text-anchor="middle" fill="var(--ed-muted)" font-size="12">5s quote / 15s account poll</text>
+
+        <rect x="270" y="116" width="220" height="92" rx="8" fill="var(--ed-accent-soft)" stroke="var(--ed-accent)" stroke-width="1.4"></rect>
+        <text x="380" y="140" text-anchor="middle" fill="var(--ed-fg)" font-size="13" font-weight="600" class="ed-mono">ReplayBroker</text>
+        <text x="380" y="159" text-anchor="middle" fill="var(--ed-accent)" font-size="12" class="ed-mono">Judge Session Replay</text>
+        <text x="380" y="180" text-anchor="middle" fill="var(--ed-muted)" font-size="12">Recorded SQLite snapshots</text>
+        <text x="380" y="197" text-anchor="middle" fill="var(--ed-muted)" font-size="12">Zero future-data leakage</text>
+
+        <rect x="520" y="116" width="220" height="92" rx="8" fill="var(--ed-surface)" stroke="var(--ed-border)" stroke-width="1.4"></rect>
+        <text x="630" y="140" text-anchor="middle" fill="var(--ed-fg)" font-size="13" font-weight="600" class="ed-mono">HistoricalSim</text>
+        <text x="630" y="159" text-anchor="middle" fill="var(--ed-muted)" font-size="12" class="ed-mono">Offline Parameter Tune</text>
+        <text x="630" y="180" text-anchor="middle" fill="var(--ed-muted)" font-size="12">2020–2026 15m/1d bars</text>
+        <text x="630" y="197" text-anchor="middle" fill="var(--ed-muted)" font-size="12">5 bps/leg slippage model</text>
+      </svg>
+    </div>
+  </section>
+
+  <section id="probes" class="ed-section">
+    <h2 class="ed-h2">Empirical Findings (15 Nov 2026 Live Probes)</h2>
+    <div class="ed-ledger">
+      <div class="ed-table-wrap">
+        <table class="ed-table">
+          <thead>
+            <tr><th>Area</th><th>Probed Interfaces</th><th>Empirical Behaviour &amp; Handling</th></tr>
+          </thead>
+          <tbody>
+            {EMPIRICAL_PROBES.map((p) => (
+              <tr>
+                <td style="font-weight: 600; white-space: nowrap;">{p.area}</td>
+                <td class="ed-mono" style="font-size: 12px; color: var(--ed-accent);">{p.tools}</td>
+                <td style="color: var(--ed-muted);">{p.finding}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section id="production" class="ed-section">
+    <h2 class="ed-h2">Split Deployment: GCP VM + Vercel + GitHub Pages</h2>
+    <div class="ed-invariants">
+      <div class="ed-inv-card">
+        <div class="ed-mono" style="font-size: 12px; color: var(--ed-accent);">COMPUTE &amp; STATE</div>
+        <h3 class="ed-serif" style="font-size: 17px;">Single GCP VM (<span class="ed-mono">e2-small</span>)</h3>
+        <p style="font-size: 14px; color: var(--ed-muted);">
+          Runs <span class="ed-mono">drover-core</span> and read-only <span class="ed-mono">drover-web</span> (SQLite <span class="ed-mono">?mode=ro</span>) under <span class="ed-mono">systemd</span>, replicated continuously to GCS via Litestream (~1s RPO).
+        </p>
+      </div>
+      <div class="ed-inv-card">
+        <div class="ed-mono" style="font-size: 12px; color: var(--ed-accent);">PRESENTATION SPLIT</div>
+        <h3 class="ed-serif" style="font-size: 17px;">Vercel Terminal + GitHub Pages Docs</h3>
+        <p style="font-size: 14px; color: var(--ed-muted);">
+          The Quant Terminal (<span class="ed-mono">web/</span>) deploys to Vercel and connects over TLS directly to FastAPI SSE via Cloudflare Tunnel/Caddy—falling back cleanly to Replay mode if the VM stops. This spec site (<span class="ed-mono">docs/</span>) builds statically to GitHub Pages.
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <section id="audit-schema" class="ed-section">
+    <h2 class="ed-h2">Append-Only SQLite Audit Schema</h2>
+    <div class="ed-card">
+      <ul style="list-style: none; display: flex; flex-direction: column; gap: 10px; font-size: 14px;">
+        <li><strong class="ed-mono">triggers</strong> — Timestamp, symbol, <span class="ed-mono">TriggerType</span>, raw metric payload, and consuming <span class="ed-mono">run_id</span>.</li>
+        <li><strong class="ed-mono">agent_runs</strong> — Lane, role, prompt snapshot, mediated tool latencies, accepted/rejected <span class="ed-mono">PlanUpdate</span>s, turn count, and Qoder credit cost.</li>
+        <li><strong class="ed-mono">plans</strong> — Monotonic <span class="ed-mono">SymbolPlan</span> versions recording <span class="ed-mono">requested_weight</span> vs. clamped <span class="ed-mono">approved_weight</span>, thesis, invalidation, and <span class="ed-mono">config_hash</span>.</li>
+        <li><strong class="ed-mono">orders &amp; fills</strong> — Broker orders linked back via <span class="ed-mono">ref</span> plus incremental reconstructed fills and realised slippage.</li>
+        <li><strong class="ed-mono">equity_snapshots</strong> — Minute-by-minute mark-to-market equity, cash, exposure, <span class="ed-mono">SPY</span> benchmark level, and <span class="ed-mono">PortfolioRiskMode</span>.</li>
+      </ul>
+    </div>
+  </section>
+
+  <section id="modules" class="ed-section">
+    <h2 class="ed-h2">Repository Module Map</h2>
+    <div class="ed-ledger">
+      <div class="ed-table-wrap">
+        <table class="ed-table">
+          <thead>
+            <tr><th>Package</th><th>Spec Component</th><th style="text-align: right;">Status</th></tr>
+          </thead>
+          <tbody>
+            {MODULE_MAP.map((m) => (
+              <tr>
+                <td class="ed-mono" style="font-weight: 600;">{m.pkg}</td>
+                <td style="color: var(--ed-muted);">{m.role}</td>
+                <td style="text-align: right;"><span class={`ed-pill ${m.tone}`}>{m.status}</span></td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+</EditorialLayout>

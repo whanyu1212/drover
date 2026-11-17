@@ -1,163 +1,21 @@
 ---
-import Base from '../layouts/Base.astro';
+import TerminalLayout from '../layouts/TerminalLayout.astro';
 
-const modules = [
-  { pkg: 'drover.core', role: 'Ingestion, state store, event detector, event queue', status: 'store + ingestion built' },
-  { pkg: 'drover.broker', role: 'Broker adapter over moomoo hosted MCP', status: 'built' },
-  { pkg: 'drover.agent', role: 'Decision agent on the Qoder Agent SDK', status: 'dry-run harness built' },
-  { pkg: 'drover.risk', role: 'Risk gate', status: 'planned' },
-  { pkg: 'drover.execution', role: 'Executor and fill reconciliation', status: 'planned' },
-  { pkg: 'drover.screener', role: 'Daily universe and quant screen', status: 'planned' },
-  { pkg: 'drover.research', role: 'Offline backtest harness and promotion check', status: 'planned' },
-  { pkg: 'drover.dashboard', role: 'Read-only FastAPI API with Server-Sent Events', status: 'this site' },
-];
+const docsUrl = import.meta.env.PUBLIC_DOCS_URL || 'https://whanyu1212.github.io/drover/';
 ---
 
-<Base title="Design" active="design">
-  <div class="block">
-    <h2>Architecture</h2>
-    <div class="panel arch">
-      <svg viewBox="0 0 660 210" role="img" aria-label="Flow diagram: moomoo feeds the ingestor, which writes to the SQLite state store; the event detector reads the store and wakes the decision agent; decisions pass a risk gate before the executor places paper orders back at moomoo">
-        <defs>
-          <marker id="dv-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-            <path d="M0 0 L8 4 L0 8 Z" fill="var(--dv-muted)"></path>
-          </marker>
-        </defs>
-        <rect class="arch-box" x="10" y="20" width="120" height="52" rx="8"></rect>
-        <text class="arch-label" x="70" y="42" text-anchor="middle">Ingestor</text>
-        <text class="arch-sub" x="70" y="58" text-anchor="middle">quotes · bars · account</text>
-
-        <rect class="arch-box" x="180" y="20" width="120" height="52" rx="8"></rect>
-        <text class="arch-label" x="240" y="42" text-anchor="middle">State store</text>
-        <text class="arch-sub" x="240" y="58" text-anchor="middle">SQLite · versioned</text>
-
-        <rect class="arch-box-planned" x="350" y="20" width="120" height="52" rx="8"></rect>
-        <text class="arch-label" x="410" y="42" text-anchor="middle">Event detector</text>
-        <text class="arch-sub" x="410" y="58" text-anchor="middle">deterministic rules</text>
-
-        <rect class="arch-box-hot" x="520" y="20" width="130" height="52" rx="8"></rect>
-        <text class="arch-label" x="585" y="42" text-anchor="middle">Decision agent</text>
-        <text class="arch-sub" x="585" y="58" text-anchor="middle">Qoder Agent SDK</text>
-
-        <rect class="arch-box-planned" x="520" y="130" width="130" height="52" rx="8"></rect>
-        <text class="arch-label" x="585" y="152" text-anchor="middle">Risk gate</text>
-        <text class="arch-sub" x="585" y="168" text-anchor="middle">pure code · veto power</text>
-
-        <rect class="arch-box-planned" x="350" y="130" width="120" height="52" rx="8"></rect>
-        <text class="arch-label" x="410" y="152" text-anchor="middle">Executor</text>
-        <text class="arch-sub" x="410" y="168" text-anchor="middle">fill reconciliation</text>
-
-        <rect class="arch-box" x="10" y="130" width="120" height="52" rx="8"></rect>
-        <text class="arch-label" x="70" y="152" text-anchor="middle">moomoo</text>
-        <text class="arch-sub" x="70" y="168" text-anchor="middle">paper account · MCP</text>
-
-        <path class="arch-arrow" d="M130 46 L180 46"></path>
-        <path class="arch-arrow" d="M300 46 L350 46"></path>
-        <path class="arch-arrow" d="M470 46 L520 46"></path>
-        <path class="arch-arrow" d="M585 72 L585 130"></path>
-        <path class="arch-arrow" d="M520 156 L470 156"></path>
-        <path class="arch-arrow" d="M350 156 L130 156"></path>
-        <path class="arch-arrow" d="M70 130 L70 72"></path>
-        <text class="arch-sub" x="592" y="105">one structured decision</text>
-        <text class="arch-sub" x="240" y="148">paper orders only</text>
-        <text class="arch-sub" x="78" y="105">polling</text>
-      </svg>
-      <div class="arch-legend">
-        <span><span class="legend-swatch"></span> built</span>
-        <span><span class="legend-swatch planned"></span> planned</span>
-        <span><span class="legend-swatch hot"></span> LLM boundary</span>
-      </div>
+<TerminalLayout title="Architecture Docs" active="cockpit" redirectUrl={docsUrl}>
+  <section class="qt-panel" style="padding: 24px; max-width: 640px; margin: 24px auto; display: flex; flex-direction: column; gap: 12px;">
+    <span class="qt-mono text-amber" style="font-size: 12px; font-weight: 700;">REDIRECTING TO ARCHITECTURE &amp; SPEC SITE</span>
+    <h1 class="text-fg" style="font-size: 20px; font-weight: 700;">Drover Documentation Moved</h1>
+    <p class="text-muted" style="font-size: 13px;">
+      The architecture specification and design reference now live on the standalone Editorial Docs site.
+    </p>
+    <div>
+      <a href={docsUrl} class="qt-portal-link" style="border-color: var(--qt-amber); color: var(--qt-amber);">
+        <span>Open Drover Architecture Docs</span>
+        <span aria-hidden="true">↗</span>
+      </a>
     </div>
-  </div>
-
-  <div class="block">
-    <h2>Design principles</h2>
-    <div class="principles">
-      <div class="principle"><b>Deterministic core</b><p>Ingestion, state and event detection are plain code — always on, restart-safe, no LLM in the hot path.</p></div>
-      <div class="principle"><b>LLM only on events</b><p>The agent sleeps until an event fires, then returns exactly one structured decision. No free-form trading.</p></div>
-      <div class="principle"><b>Code-enforced risk</b><p>Every decision passes a pure-code gate with veto power before any order. The agent cannot bypass it.</p></div>
-      <div class="principle"><b>Paper only, by construction</b><p>The broker adapter checks the account is a paper account; the tool allowlist has no live-trading path.</p></div>
-    </div>
-  </div>
-
-  <div class="dash-grid block">
-    <div class="panel">
-      <div class="panel-title">How a decision happens</div>
-      <ol class="steps">
-        <li><div><b>An event fires.</b><p>The detector watches the store: PRICE_BREAK, VOL_SPIKE, BAR_CLOSE, FILL, RISK_WARN, SCREEN and session events. Each event has a deterministic id so a duplicate cannot double an order.</p></div></li>
-        <li><div><b>The agent wakes.</b><p>One event, one run, one timeout. It answers through <span class="mono">submit_decision</span> — a frozen pydantic model: action, symbol, qty, order type, prices, confidence, reason. Anything malformed is rejected before risk.</p></div></li>
-        <li><div><b>The gate decides.</b><p>Pure code checks the decision against size, exposure and loss limits. Size breaches are resized down; anything else is rejected with the rule that fired logged.</p></div></li>
-        <li><div><b>The executor places.</b><p>Limit orders carry a unique ref in moomoo's order note, tying every fill back to the decision that caused it.</p></div></li>
-      </ol>
-    </div>
-    <div class="panel">
-      <div class="panel-title">Risk gate rules <span class="hint">starting defaults</span></div>
-      <ul class="rules">
-        <li>Max single position <span class="lim mono">10% of equity</span></li>
-        <li>Max gross exposure <span class="lim mono">100% · no leverage</span></li>
-        <li>Daily loss stop <span class="lim mono">−3% → flatten &amp; halt</span></li>
-        <li>Order rate <span class="lim mono">5 / min · 50 / day</span></li>
-        <li>No-trade band <span class="lim mono">skip &lt; 1.5% of equity</span></li>
-        <li>Minimum holding period <span class="lim mono">30 min · stops exempt</span></li>
-        <li>Order sanity <span class="lim mono">limit within 1% of last</span></li>
-        <li>Allowed symbols <span class="lim mono">watchlist + holdings</span></li>
-        <li>Shorting &amp; options <span class="lim mono">off</span></li>
-      </ul>
-      <p class="note" style="margin:10px 0">Size breaches are resized down, not rejected; anything else is rejected with the rule logged. The gate rejected 2 of 5 decisions in the sample log.</p>
-      <a class="link-btn" href="/decisions?gate=rejected">View rejected decisions in the log →</a>
-    </div>
-  </div>
-
-  <div class="dash-grid block">
-    <div class="panel">
-      <div class="panel-title">Agent lockdown <span class="hint">per role, per run</span></div>
-      <ul class="rules">
-        <li>Tool allowlist <span class="lim">exact names, fresh each run</span></li>
-        <li>PreToolUse hook <span class="lim">denies off-list calls &amp; args</span></li>
-        <li>Built-in tools <span class="lim">off</span></li>
-        <li>Qoder token <span class="lim">kept out of agent env</span></li>
-        <li>Timeout <span class="lim">covers connect → query → response</span></li>
-      </ul>
-    </div>
-    <div class="panel">
-      <div class="panel-title">Restart &amp; outage safety</div>
-      <ul class="rules">
-        <li>Fills <span class="lim">filled-qty deltas, keyed — no repeats, no losses</span></li>
-        <li>Order recovery <span class="lim">poll from last sync − 5 min skew</span></li>
-        <li>Transport errors <span class="lim">logged and retried</span></li>
-        <li>Lost login (4xx) <span class="lim">stops the loop</span></li>
-        <li>Schema <span class="lim">versioned via PRAGMA user_version</span></li>
-      </ul>
-    </div>
-  </div>
-
-  <div class="block">
-    <h2>Module map</h2>
-    <div class="panel">
-      <table class="module-map">
-        <thead><tr><th>Package</th><th>Spec component</th><th>Status</th></tr></thead>
-        <tbody>
-          {modules.map((m) => (
-            <tr>
-              <td class="mono">{m.pkg}</td>
-              <td>{m.role}</td>
-              <td><span class={`badge ${m.status === 'planned' ? 'idle' : 'ok'}`}>{m.status}</span></td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
-  </div>
-
-  <div class="block">
-    <h2>Stack</h2>
-    <div class="stack-row">
-      <span class="stack-chip">Astro <span>· static shell + docs</span></span>
-      <span class="stack-chip">FastAPI <span>· read-only API + SSE</span></span>
-      <span class="stack-chip">SQLite <span>· single state file</span></span>
-      <span class="stack-chip">Qoder Agent SDK <span>· decision role</span></span>
-      <span class="stack-chip">moomoo MCP <span>· paper broker</span></span>
-      <span class="stack-chip">uv · ruff · pyright <span>· tooling</span></span>
-    </div>
-  </div>
-</Base>
+  </section>
+</TerminalLayout>

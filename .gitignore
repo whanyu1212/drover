@@ -16,5 +16,9 @@ wheels/
 *.db
 *.db-journal
 *.db-wal
-data/
+/data/
 reports/
+
+# Parallel git worktrees
+.worktrees/
+

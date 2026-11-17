@@ -1,0 +1,266 @@
+---
+import '../styles/terminal.css';
+import { REGIME_QUOTES } from '../data/terminalData';
+import { polylinePoints } from '../lib/svgGeometry';
+
+interface Props {
+  title: string;
+  active: 'cockpit' | 'execution';
+  showSimButton?: boolean;
+  redirectUrl?: string;
+}
+
+const { title, active, showSimButton = false, redirectUrl } = Astro.props;
+const docsUrl = import.meta.env.PUBLIC_DOCS_URL || 'https://whanyu1212.github.io/drover/';
+const apiUrl = import.meta.env.PUBLIC_API_URL || '';
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <meta name="generator" content={Astro.generator} />
+    {redirectUrl && <meta http-equiv="refresh" content={`0;url=${redirectUrl}`} />}
+    <title>{title} · DROVER // QUANT TERMINAL</title>
+  </head>
+  <body>
+    <div id="quant-app" data-surface="obsidian" data-risk="NORMAL" data-api-url={apiUrl}>
+      <script is:inline>
+        (function () {
+          var app = document.getElementById('quant-app');
+          if (!app) return;
+          try {
+            var s = localStorage.getItem('drover-terminal-surface');
+            if (s === 'polar' || s === 'obsidian') app.setAttribute('data-surface', s);
+            var r = sessionStorage.getItem('drover-terminal-risk');
+            if (r === 'NORMAL' || r === 'DEFENSIVE' || r === 'HALTED') app.setAttribute('data-risk', r);
+          } catch (_) {}
+        })();
+      </script>
+
+      <header class="qt-hud-bar">
+        <div class="qt-container">
+          <div class="qt-cmd-row">
+            <div class="qt-cmd-left">
+              <a href="/" class="qt-brand-badge">[▸ DROVER // CORE v1.0]</a>
+              <span class="qt-well qt-tag-cyan">SIM:US.100</span>
+
+              <div style="display: inline-flex; align-items: center; gap: 6px;">
+                <span class="qt-mono text-muted" style="font-size: 12px;">CIRCUIT</span>
+                <div class="qt-well qt-seg-group" role="group" aria-label="Hardware Risk Mode Switch">
+                  <button type="button" data-risk-btn="NORMAL" class="qt-seg-btn">● NORMAL</button>
+                  <button type="button" data-risk-btn="DEFENSIVE" class="qt-seg-btn">▲ DEFENSIVE</button>
+                  <button type="button" data-risk-btn="HALTED" class="qt-seg-btn">■ HALTED</button>
+                </div>
+              </div>
+            </div>
+
+            <nav class="qt-well qt-seg-group" aria-label="HUD Sections">
+              <a href="/" class="qt-nav-link" aria-current={active === 'cockpit' ? 'page' : undefined}>[1] Cockpit</a>
+              <a href="/decisions" class="qt-nav-link" aria-current={active === 'execution' ? 'page' : undefined}>[2] Execution &amp; MCP</a>
+            </nav>
+
+            <div class="qt-cmd-right">
+              {showSimButton && (
+                <button id="sim-btn" type="button" class="qt-sim-btn">⚡ Trigger 10:12 Breakout</button>
+              )}
+
+              <div class="qt-well qt-seg-group" role="group" aria-label="Terminal Surface">
+                <button type="button" data-surface-btn="obsidian" class="qt-seg-btn">Obsidian</button>
+                <button type="button" data-surface-btn="polar" class="qt-seg-btn">Polar</button>
+              </div>
+
+              <a href={docsUrl} class="qt-portal-link" target="_blank" rel="noopener noreferrer">
+                <span>Spec &amp; Docs</span>
+                <span aria-hidden="true">↗</span>
+              </a>
+            </div>
+          </div>
+        </div>
+
+        <div class="qt-ribbon">
+          <div class="qt-container qt-ribbon-inner">
+            <div class="qt-regime-list" aria-label="Market regime benchmarks">
+              {REGIME_QUOTES.map((q) => {
+                const clr = q.up ? 'var(--qt-emerald)' : 'var(--qt-crimson)';
+                const pts = polylinePoints(q.pts, 36, 14, 1.5);
+                return (
+                  <div class="qt-panel qt-regime-chip">
+                    <span class="text-fg" style="font-weight: 700;">{q.sym}</span>
+                    <svg width="36" height="14" viewBox="0 0 36 14" aria-hidden="true">
+                      <polyline
+                        fill="none"
+                        stroke={clr}
+                        stroke-width="1.5"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                        points={pts}
+                      />
+                    </svg>
+                    <span class="text-muted">{q.price}</span>
+                    <span style={`color: ${clr};`}>{q.pct}{q.vwap ? ` ${q.vwap}` : ''}</span>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div class="qt-session-track">
+              <span class="text-emerald">08:45 SCRN</span>
+              <span class="text-muted">━</span>
+              <span class="text-emerald">09:30 OPEN</span>
+              <span class="text-muted">━</span>
+              <span class="text-emerald">10:05 ROT</span>
+              <span class="text-muted">━</span>
+              <span id="hud-clock-node" class="qt-clock-node">◉ 14:35 LIVE</span>
+              <span class="text-muted">╌</span>
+              <span class="text-muted">15:45 GATE</span>
+              <span class="text-muted">╌</span>
+              <span class="text-muted">16:00 CLS</span>
+              <span class="qt-sse-pill" id="sse-status-pill">
+                <span class="qt-led" id="sse-status-dot" style="display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--qt-emerald);"></span>
+                <span id="sse-status-text">MOCK · REPLAY READY</span>
+              </span>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <div id="hud-alert-bar" class="qt-alert-bar" hidden>
+        <div class="qt-container qt-alert-inner">
+          <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+            <span id="hud-alert-tag" class="qt-pill"></span>
+            <span id="hud-alert-msg"></span>
+          </div>
+          <span id="hud-alert-meta" class="text-muted"></span>
+        </div>
+      </div>
+
+      <main class="qt-container qt-main">
+        <slot />
+      </main>
+
+      <footer class="qt-container qt-footer">
+        <span>DROVER // MOOMOO SG × QODER AI TRADING AGENT CHALLENGE</span>
+        <span>VERCEL QUANT TERMINAL · KEYS [1] [2] SWITCH VIEWS</span>
+      </footer>
+    </div>
+
+    <script>
+      import { connectOptionalSse } from '../lib/sseStatus';
+
+      const app = document.getElementById('quant-app') as HTMLElement | null;
+      if (app) {
+        const applySurface = (surface: 'obsidian' | 'polar') => {
+          app.setAttribute('data-surface', surface);
+          try {
+            localStorage.setItem('drover-terminal-surface', surface);
+          } catch {}
+          document.querySelectorAll<HTMLButtonElement>('[data-surface-btn]').forEach((btn) => {
+            const active = btn.dataset.surfaceBtn === surface;
+            btn.style.background = active ? 'var(--qt-panel)' : 'transparent';
+            btn.style.color = active ? 'var(--qt-fg)' : 'var(--qt-muted)';
+            btn.style.borderColor = active ? 'var(--qt-border-bright)' : 'transparent';
+            btn.setAttribute('aria-pressed', String(active));
+          });
+        };
+
+        const applyRisk = (mode: 'NORMAL' | 'DEFENSIVE' | 'HALTED') => {
+          app.setAttribute('data-risk', mode);
+          try {
+            sessionStorage.setItem('drover-terminal-risk', mode);
+          } catch {}
+          document.querySelectorAll<HTMLButtonElement>('[data-risk-btn]').forEach((btn) => {
+            const m = btn.dataset.riskBtn;
+            const active = m === mode;
+            btn.setAttribute('aria-pressed', String(active));
+            if (active && m === 'NORMAL') {
+              btn.style.background = 'var(--qt-emerald-soft)';
+              btn.style.color = 'var(--qt-emerald)';
+            } else if (active && m === 'DEFENSIVE') {
+              btn.style.background = 'var(--qt-amber-soft)';
+              btn.style.color = 'var(--qt-amber)';
+            } else if (active && m === 'HALTED') {
+              btn.style.background = 'var(--qt-crimson-soft)';
+              btn.style.color = 'var(--qt-crimson)';
+            } else {
+              btn.style.background = 'transparent';
+              btn.style.color = 'var(--qt-muted)';
+            }
+          });
+
+          const bar = document.getElementById('hud-alert-bar');
+          const tag = document.getElementById('hud-alert-tag');
+          const msg = document.getElementById('hud-alert-msg');
+          const meta = document.getElementById('hud-alert-meta');
+          const isSimActive = app.dataset.simActive === 'true';
+
+          if (bar && tag && msg && meta) {
+            if (mode === 'NORMAL') {
+              if (!isSimActive) bar.hidden = true;
+            } else if (mode === 'DEFENSIVE') {
+              bar.hidden = false;
+              bar.style.background = 'var(--qt-amber-soft)';
+              tag.textContent = 'CIRCUIT: DEFENSIVE';
+              tag.style.background = 'var(--qt-panel)';
+              tag.style.color = 'var(--qt-amber)';
+              msg.textContent = 'All risk-increasing plans blocked · Lane 1 RISK_REVIEW triggered · trims and stop tightening remain active.';
+              meta.textContent = 'Day P&L ≤ −2.0% or DD ≤ −2.5%';
+            } else {
+              bar.hidden = false;
+              bar.style.background = 'var(--qt-crimson-soft)';
+              tag.textContent = 'CIRCUIT: HALTED';
+              tag.style.background = 'var(--qt-panel)';
+              tag.style.color = 'var(--qt-crimson)';
+              msg.textContent = 'Working orders cancelled immediately · Open book flattening via marketable limits · Order gate locked.';
+              meta.textContent = 'Day P&L ≤ −3.5% or Kill Switch';
+            }
+          }
+
+          window.dispatchEvent(new CustomEvent('drover:riskchange', { detail: { mode } }));
+        };
+
+        document.querySelectorAll<HTMLButtonElement>('[data-surface-btn]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const s = btn.dataset.surfaceBtn === 'polar' ? 'polar' : 'obsidian';
+            applySurface(s);
+          });
+        });
+
+        document.querySelectorAll<HTMLButtonElement>('[data-risk-btn]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const r = btn.dataset.riskBtn;
+            if (r === 'NORMAL' || r === 'DEFENSIVE' || r === 'HALTED') applyRisk(r);
+          });
+        });
+
+        document.addEventListener('keydown', (e) => {
+          if (e.metaKey || e.ctrlKey || e.altKey) return;
+          const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase() ?? '';
+          if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+          if (e.key === '1' && window.location.pathname !== '/') window.location.assign('/');
+          if (e.key === '2' && window.location.pathname !== '/decisions') window.location.assign('/decisions');
+        });
+
+        const initialSurface = app.getAttribute('data-surface') === 'polar' ? 'polar' : 'obsidian';
+        const rawRisk = app.getAttribute('data-risk');
+        const initialRisk = rawRisk === 'DEFENSIVE' || rawRisk === 'HALTED' ? rawRisk : 'NORMAL';
+        applySurface(initialSurface);
+        applyRisk(initialRisk);
+
+        const sseText = document.getElementById('sse-status-text');
+        const sseDot = document.getElementById('sse-status-dot');
+        const apiUrl = app.dataset.apiUrl ?? '';
+        connectOptionalSse(apiUrl, (state, detail) => {
+          if (sseText) sseText.textContent = detail;
+          if (!sseDot) return;
+          if (state === 'live') sseDot.style.background = 'var(--qt-emerald)';
+          else if (state === 'connecting') sseDot.style.background = 'var(--qt-amber)';
+          else if (state === 'fallback') sseDot.style.background = 'var(--qt-amber)';
+          else sseDot.style.background = 'var(--qt-cyan)';
+        });
+      }
+    </script>
+  </body>
+</html>
