@@ -1,0 +1,49 @@
+/* Paper (day) and Night editions: theme tokens and base styles for the deck. */
+
+:root {
+  --ed-serif: "Iowan Old Style", "Palatino Linotype", Palatino, Charter, Georgia, ui-serif, serif;
+  --ed-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+  --ed-mono: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+}
+
+html[data-edition="paper"] {
+  color-scheme: light;
+  --ed-bg: #f5f1e8;
+  --ed-surface: #fcfbf7;
+  --ed-border: #dad3c5;
+  --ed-fg: #181614;
+  --ed-muted: #635d53;
+  --ed-accent: #426148;
+  --ed-accent-soft: #e9ede2;
+}
+
+html[data-edition="night"] {
+  color-scheme: dark;
+  --ed-bg: #0c0d0f;
+  --ed-surface: #141619;
+  --ed-border: #282c33;
+  --ed-fg: #efece6;
+  --ed-muted: #8e8a82;
+  --ed-accent: #b1c6a3;
+  --ed-accent-soft: #1c231d;
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+body {
+  font-family: var(--ed-sans);
+  font-size: 15px;
+  line-height: 1.65;
+  color: var(--ed-fg);
+  background: var(--ed-bg);
+  min-height: 100vh;
+  transition: background-color 180ms ease, color 180ms ease;
+}

@@ -1,4 +1,4 @@
-/* The deck shares the reference site's typography and theme tokens. */
+/* Slide deck layout; theme tokens come from theme.css. */
 .presentation {
   --deck-accent: var(--ed-accent);
 }
@@ -63,10 +63,8 @@
   cursor: pointer;
   font-family: inherit;
 }
-.deck-reference,
-.deck-footer > a,
-.deck-next-links a,
-.deck-mobile-detail {
+.deck-terminal,
+.deck-next-links a {
   color: var(--ed-fg);
   text-decoration-thickness: 1px;
   text-underline-offset: 5px;
@@ -187,12 +185,12 @@
   font-size: 13px;
 }
 .deck-boundary ul,
-.deck-status ul {
+.deck-columns ul {
   list-style: none;
   margin-top: 16px;
 }
 .deck-boundary li,
-.deck-status li {
+.deck-columns li {
   margin-top: 9px;
   font-size: 19px;
 }
@@ -228,16 +226,86 @@
   color: var(--ed-muted);
   font-size: 15px;
 }
-.deck-status {
+.deck-columns {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 60px;
   margin-top: 36px;
   max-width: 850px;
 }
-.deck-status > div {
+.deck-columns > div {
   border-top: 1px solid var(--ed-border);
   padding-top: 20px;
+}
+.deck-compare {
+  max-width: 1000px;
+  gap: 40px;
+}
+.deck-columns > .deck-emphasis {
+  border-top: 2px solid var(--deck-accent);
+}
+.deck-pipeline {
+  margin-top: 10px;
+  font: 500 15px/1.6 var(--ed-mono);
+}
+.deck-funnel h3 {
+  font-size: 46px;
+  letter-spacing: -1px;
+  margin: 6px 0 8px;
+}
+.deck-day {
+  grid-template-columns: repeat(6, 1fr);
+  gap: 22px;
+}
+.deck-trade {
+  grid-template-columns: repeat(5, 1fr);
+  gap: 24px;
+}
+.deck-day h3,
+.deck-trade h3 {
+  font-size: 21px;
+}
+.deck-day p,
+.deck-trade p {
+  font-size: 14px;
+}
+.deck-gates .is-now {
+  border-top: 2px solid var(--deck-accent);
+}
+.deck-guard {
+  max-width: 760px;
+  margin-top: 28px;
+  font-size: 14px;
+  color: var(--ed-muted);
+}
+.deck-guard strong {
+  color: var(--ed-fg);
+  font-weight: 500;
+}
+.deck-showcase {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr);
+  gap: 56px;
+  align-items: center;
+}
+.deck-showcase .deck-lede {
+  margin-bottom: 0;
+}
+.deck-shot img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border: 1px solid var(--ed-border);
+  border-radius: 8px;
+}
+html[data-edition="paper"] .deck-shot-night,
+html[data-edition="night"] .deck-shot-paper {
+  display: none;
+}
+.deck-shot figcaption {
+  margin-top: 12px;
+  font-size: 13px;
+  color: var(--ed-muted);
 }
 .deck-next-links {
   display: flex;
@@ -249,6 +317,9 @@
 .deck-footer {
   border-top: 1px solid var(--ed-border);
   font-size: 13px;
+}
+.deck-current {
+  color: var(--ed-muted);
 }
 .deck-navigation {
   display: flex;
@@ -294,11 +365,6 @@
 .deck-dots a[aria-current] span {
   background: var(--deck-accent);
 }
-.deck-mobile-detail {
-  display: inline-block;
-  margin-top: 24px;
-  font-size: 13px;
-}
 .deck-skip {
   position: absolute;
   top: 8px;
@@ -323,8 +389,31 @@
   .deck-ready .deck-slide.is-current {
     display: block;
   }
-  .deck-ready .deck-mobile-detail {
-    display: none;
+}
+/* Laptop-height screens: tighten vertical rhythm so each slide fits without scrolling. */
+@media (min-width: 761px) and (max-height: 820px) {
+  .deck-header,
+  .deck-footer {
+    padding: 14px 0;
+  }
+  .deck-slide {
+    padding-block: 28px 24px;
+  }
+  .deck-eyebrow {
+    margin-bottom: 16px;
+  }
+  .deck-slide h2 {
+    font-size: clamp(40px, 4.2vw, 58px);
+  }
+  .deck-columns,
+  .deck-diagram,
+  .deck-boundary,
+  .deck-timeline,
+  .deck-risk-states {
+    margin-top: 28px;
+  }
+  .deck-note {
+    margin-top: 22px;
   }
 }
 @media (max-width: 1000px) {
@@ -342,6 +431,15 @@
   }
   .deck-timeline {
     grid-template-columns: repeat(2, 1fr);
+  }
+  .deck-day,
+  .deck-trade {
+    grid-template-columns: repeat(3, 1fr);
+  }
+  .deck-funnel,
+  .deck-gates {
+    grid-template-columns: repeat(4, 1fr);
+    gap: 20px;
   }
 }
 @media (max-width: 760px) {
@@ -367,6 +465,10 @@
     font-size: clamp(38px, 9vw, 56px);
     letter-spacing: -1.5px;
   }
+  /* Desktop line breaks split phrases awkwardly at phone widths; let headings wrap. */
+  .deck-slide h2 br {
+    display: none;
+  }
   .deck-lede {
     font-size: 18px;
   }
@@ -376,8 +478,9 @@
   }
   .deck-diagram,
   .deck-boundary,
-  .deck-status,
-  .deck-risk-states {
+  .deck-columns,
+  .deck-risk-states,
+  .deck-showcase {
     grid-template-columns: 1fr;
     gap: 24px;
   }
@@ -408,8 +511,14 @@
   .deck-theme {
     min-height: 44px;
   }
-  .deck-reference {
+  .deck-terminal {
     padding-block: 12px;
+  }
+  .deck-day,
+  .deck-trade,
+  .deck-funnel,
+  .deck-gates {
+    grid-template-columns: repeat(2, 1fr);
   }
 }
 @media (max-width: 380px) {
@@ -428,7 +537,6 @@
 @media print {
   .deck-header,
   .deck-footer,
-  .deck-mobile-detail,
   .deck-skip {
     display: none !important;
   }

@@ -1,25 +1,30 @@
 ---
-import '../styles/editorial.css';
+import '../styles/theme.css';
 import '../styles/presentation.css';
 import { withBase } from '../lib/paths';
 
 const dashboardUrl = import.meta.env.PUBLIC_DASHBOARD_URL || 'https://drover-web.vercel.app';
 const slides = [
-  { id: 'idea', label: 'The idea', detail: 'architecture/#invariants' },
-  { id: 'boundary', label: 'The boundary', detail: 'risk-and-execution/#mediated-mcp' },
-  { id: 'system', label: 'The architecture', detail: 'architecture/#scheduler' },
-  { id: 'lifecycle', label: 'One trade', detail: 'risk-and-execution/#walkthrough' },
-  { id: 'guardrails', label: 'The safety model', detail: 'risk-and-execution/#operating-contract' },
-  { id: 'progress', label: 'Where we are', detail: 'operations/#modules' },
-  { id: 'next-step', label: 'What comes next', detail: 'operations/#release-gates' },
+  { id: 'idea', label: 'The idea' },
+  { id: 'problem', label: 'The problem' },
+  { id: 'boundary', label: 'The boundary' },
+  { id: 'discovery', label: 'Finding stocks' },
+  { id: 'system', label: 'The architecture' },
+  { id: 'day', label: 'A trading day' },
+  { id: 'lifecycle', label: 'One trade' },
+  { id: 'guardrails', label: 'The safety model' },
+  { id: 'cockpit', label: 'Watch it live' },
+  { id: 'progress', label: 'Where we are' },
+  { id: 'next-step', label: 'What comes next' },
 ];
+const total = String(slides.length).padStart(2, '0');
 ---
 <!doctype html>
 <html lang="en" data-edition="paper">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="description" content="Drover: AI-authored plans, deterministic risk controls, and deliberate paper-trading execution. Explore the design in seven slides." />
+    <meta name="description" content="Drover: AI-authored plans, deterministic risk controls, and deliberate paper-trading execution. The design in eleven slides." />
     <link rel="icon" type="image/svg+xml" href={withBase('favicon.svg')} />
     <title>drover · Let AI think. Let code trade.</title>
     <script is:inline>
@@ -32,13 +37,13 @@ const slides = [
   </head>
   <body class="presentation">
     <a href="#idea" class="deck-skip">Skip to presentation</a>
-    <div class="deck-shell" data-reference-url={withBase('architecture/')}>
+    <div class="deck-shell">
       <header class="deck-header">
         <a class="deck-brand" href={withBase('')} aria-label="Drover presentation home">drover<span>.</span></a>
         <span class="deck-meta">Design notes / v1.1 <span aria-hidden="true">·</span> Paper trading</span>
         <div class="deck-actions">
           <button type="button" class="deck-theme" aria-label="Switch to night edition" aria-pressed="false">Night</button>
-          <a href={withBase('architecture/')} class="deck-reference">Full spec ↗</a>
+          <a href={dashboardUrl} class="deck-terminal" target="_blank" rel="noopener noreferrer">Quant Terminal ↗</a>
         </div>
       </header>
 
@@ -49,24 +54,61 @@ const slides = [
           <p class="deck-lede">A plan-driven trading system with a deliberate boundary between reasoning and execution.</p>
           <div class="deck-flow" aria-label="Reason, plan, validate, execute"><span>Reason</span><span aria-hidden="true">→</span><span>Plan</span><span aria-hidden="true">→</span><span>Validate</span><span aria-hidden="true">→</span><span>Execute</span></div>
           <p class="deck-name"><strong>Why “Drover”?</strong> A drover guides a herd. Here, the core guides AI-authored plans toward execution, keeping every move within defined boundaries.</p>
-          <a class="deck-mobile-detail" href={withBase(slides[0].detail)}>Read the detail ↗</a>
+        </section>
+
+        <section class="deck-slide" tabindex="-1" id="problem" aria-labelledby="problem-title">
+          <p class="deck-eyebrow">02 / The problem</p>
+          <h2 id="problem-title">Wiring an LLM straight <br />to orders is fragile.</h2>
+          <div class="deck-columns deck-compare">
+            <div>
+              <p class="deck-label">The usual pipeline</p>
+              <p class="deck-pipeline">Event → LLM → Order</p>
+              <ul>
+                <li>Seconds of model latency on every tick</li>
+                <li>Different answers to the same input</li>
+                <li>The model holds the trading credentials</li>
+                <li>No protection while the model is slow or down</li>
+              </ul>
+            </div>
+            <div class="deck-emphasis">
+              <p class="deck-label">Drover’s pipeline</p>
+              <p class="deck-pipeline">Event → LLM → Plan → Code → Order</p>
+              <ul>
+                <li>The LLM writes a plan, not an order</li>
+                <li>Code sizes, prices and works every order</li>
+                <li>The agent never sees broker credentials</li>
+                <li>Stops and risk checks run without the model</li>
+              </ul>
+            </div>
+          </div>
         </section>
 
         <section class="deck-slide" tabindex="-1" id="boundary" aria-labelledby="boundary-title">
-          <p class="deck-eyebrow">02 / The boundary</p>
-          <h2 id="boundary-title">A plan is a proposal.<br />Code has the final say.</h2>
+          <p class="deck-eyebrow">03 / The boundary</p>
+          <h2 id="boundary-title">A plan is a proposal. <br />Code has the final say.</h2>
           <div class="deck-boundary">
             <div><p class="deck-label">Agent proposes</p><blockquote>“Target 12%.<br />Exit if the thesis breaks.”</blockquote><p class="deck-caption">Target weight · stop · thesis</p></div>
             <span class="deck-connector" aria-hidden="true">→</span>
             <div class="deck-emphasis"><p class="deck-label">Core decides</p><ul><li>Validate the plan</li><li>Apply portfolio limits</li><li>Place and reconcile orders</li></ul></div>
           </div>
-          <p class="deck-note">Illustrative proposal. The agent has no broker credentials and cannot submit raw orders.</p>
-          <a class="deck-mobile-detail" href={withBase(slides[1].detail)}>Read the detail ↗</a>
+          <p class="deck-note">Illustrative proposal. Only the core can place orders.</p>
+        </section>
+
+        <section class="deck-slide" tabindex="-1" id="discovery" aria-labelledby="discovery-title">
+          <p class="deck-eyebrow">04 / Finding stocks</p>
+          <h2 id="discovery-title">From the whole market <br />to a dozen names.</h2>
+          <ol class="deck-timeline deck-funnel">
+            <li><span class="deck-label">Screen</span><h3>~1,000</h3><p>Liquid US stocks that pass the price, market-cap and turnover filters.</p></li>
+            <li><span class="deck-label">Narrow</span><h3>300</h3><p>Those with the highest daily turnover.</p></li>
+            <li><span class="deck-label">Rank</span><h3>25</h3><p>Scored by a quant ranker in Python, with no LLM credits spent.</p></li>
+            <li><span class="deck-label">Choose</span><h3>8–12</h3><p>The Shortlist agent weighs news, macro and sector moves, can backtest a setup, then picks the watchlist.</p></li>
+          </ol>
+          <p class="deck-note">Screens run at 08:45 and 10:05 ET. After the open, at most four names without a position are swapped out; holdings always stay on the list.</p>
         </section>
 
         <section class="deck-slide" tabindex="-1" id="system" aria-labelledby="system-title">
-          <p class="deck-eyebrow">03 / The architecture</p>
-          <h2 id="system-title">One shared plan.<br />Two different speeds.</h2>
+          <p class="deck-eyebrow">05 / The architecture</p>
+          <h2 id="system-title">One shared plan. <br />Two different speeds.</h2>
           <div class="deck-diagram">
             <div class="deck-node"><p class="deck-label">Slow brain · Lanes 1 &amp; 2</p><h3>Shortlist &amp; Decision</h3><p>Curates watchlist.<br />Proposes plans.</p></div>
             <span class="deck-connector" aria-hidden="true">→</span>
@@ -74,63 +116,93 @@ const slides = [
             <span class="deck-connector" aria-hidden="true">→</span>
             <div class="deck-node"><p class="deck-label">Fast reflexes · Lane 0</p><h3>Python core</h3><p>Enforces risk.<br />Converges orders.</p></div>
           </div>
-          <p class="deck-note">Triggers coalesce; the agent pulls current state. The core responds independently of the LLM.</p>
-          <a class="deck-mobile-detail" href={withBase(slides[2].detail)}>Read the detail ↗</a>
+          <p class="deck-note">Triggers for the same stock merge into one review, and the agent always reads the latest state. The core keeps running whether or not the LLM responds.</p>
+        </section>
+
+        <section class="deck-slide" tabindex="-1" id="day" aria-labelledby="day-title">
+          <p class="deck-eyebrow">06 / A trading day</p>
+          <h2 id="day-title">One session, <br />open to close.</h2>
+          <ol class="deck-timeline deck-day">
+            <li><span class="deck-label">08:45</span><h3>Pre-open screen</h3><p>Read the macro calendar and pick the watchlist.</p></li>
+            <li><span class="deck-label">09:30</span><h3>Open</h3><p>Polling, stops and order handling start. Holdings are reviewed at 09:35.</p></li>
+            <li><span class="deck-label">10:05</span><h3>Post-open screen</h3><p>Re-rank on real volume and rotate up to four names.</p></li>
+            <li><span class="deck-label">All day</span><h3>Triggers</h3><p>Price breaks, volume spikes and news wake the agent for that stock.</p></li>
+            <li><span class="deck-label">15:45</span><h3>Overnight gate</h3><p>Positions without overnight approval and a valid stop are exited.</p></li>
+            <li><span class="deck-label">16:00</span><h3>Close</h3><p>Cancel leftover orders, reconcile and record equity.</p></li>
+          </ol>
+          <p class="deck-note">Times are US Eastern. Early closes are not handled yet; that is on the Gate 1 list.</p>
         </section>
 
         <section class="deck-slide" tabindex="-1" id="lifecycle" aria-labelledby="lifecycle-title">
-          <p class="deck-eyebrow">04 / One trade · illustrative</p>
-          <h2 id="lifecycle-title">From a signal<br />to a controlled exit.</h2>
-          <ol class="deck-timeline">
-            <li><span class="deck-label">01 · Observe</span><h3>Price crosses a level</h3><p>Triggers merge into one review.</p></li>
-            <li><span class="deck-label">02 · Decide</span><h3>Propose a target</h3><p>Risk validates weight and stop.</p></li>
-            <li><span class="deck-label">03 · Converge</span><h3>Work the order</h3><p>Track partial fills and reconcile.</p></li>
-            <li><span class="deck-label">04 · Protect</span><h3>Respond to the stop</h3><p>Attempt an exit without the LLM.</p></li>
+          <p class="deck-eyebrow">07 / One trade · illustrative</p>
+          <h2 id="lifecycle-title">From a signal <br />to a controlled exit.</h2>
+          <ol class="deck-timeline deck-trade">
+            <li><span class="deck-label">10:12 · Observe</span><h3>Three triggers, one review</h3><p>NVDA breaks $142 on 4× volume with fresh news. The triggers merge into one agent call.</p></li>
+            <li><span class="deck-label">10:12 · Decide</span><h3>Propose a plan</h3><p>Target 12%, stop at $138.80. Risk checks the 15% cap and the stop distance.</p></li>
+            <li><span class="deck-label">10:12 · Execute</span><h3>Work the order</h3><p>Code sizes 843 shares as a limit buy at $142.41. The fill arms the stop.</p></li>
+            <li><span class="deck-label">13:30 · Hold</span><h3>Trail the stop</h3><p>At $146.60 the agent raises the stop to $143.50, with no broker order needed.</p></li>
+            <li><span class="deck-label">14:20 · Protect</span><h3>Exit without the LLM</h3><p>Price falls through the stop; the core sends the exit on its next poll.</p></li>
           </ol>
-          <p class="deck-note">This lifecycle is covered by local integration tests. It is not a recorded trade or a guaranteed fill.</p>
-          <a class="deck-mobile-detail" href={withBase(slides[3].detail)}>Read the detail ↗</a>
+          <p class="deck-note">Built from behaviour covered by local integration tests. It is not a recorded trade or a guaranteed fill.</p>
         </section>
 
         <section class="deck-slide" tabindex="-1" id="guardrails" aria-labelledby="guardrails-title">
-          <p class="deck-eyebrow">05 / The safety model</p>
+          <p class="deck-eyebrow">08 / The safety model</p>
           <h2 id="guardrails-title">Risk sets the pace.</h2>
           <div class="deck-risk-states">
-            <div><span class="deck-label">Normal</span><h3>Trade within limits.</h3><p>Entries and adds pass deterministic checks.</p></div>
-            <div><span class="deck-label">Defensive</span><h3>Reduce exposure.</h3><p>Block increases and review the portfolio.</p></div>
-            <div><span class="deck-label">Halted</span><h3>Attempt to flatten.</h3><p>Cancel working orders and work exits when reachable.</p></div>
+            <div><span class="deck-label">Normal</span><h3>Trade within limits.</h3><p>Up to 15% per stock and 100% gross. Every position carries a stop.</p></div>
+            <div><span class="deck-label">Defensive · day −2% or drawdown −2.5%</span><h3>Stop adding risk.</h3><p>New buys are blocked; the agent reviews what to trim.</p></div>
+            <div><span class="deck-label">Halted · day −3.5% or kill switch</span><h3>Try to flatten.</h3><p>Cancel working orders and work exits while the broker is reachable.</p></div>
           </div>
-          <p class="deck-caveat">Thresholds trigger action; they do not guarantee a loss ceiling. Virtual stops depend on polling, market hours and broker availability.</p>
-          <a class="deck-mobile-detail" href={withBase(slides[4].detail)}>Read the detail ↗</a>
+          <p class="deck-guard"><strong>Stale data blocks buys.</strong> No new exposure if a quote is over 15s old or the account over 45s. These limits are provisional until market-hours polling data is in.</p>
+          <p class="deck-caveat">Thresholds trigger action; they do not guarantee a loss ceiling. Stops depend on polling, market hours and broker availability.</p>
+        </section>
+
+        <section class="deck-slide" tabindex="-1" id="cockpit" aria-labelledby="cockpit-title">
+          <p class="deck-eyebrow">09 / Watch it live</p>
+          <div class="deck-showcase">
+            <div>
+              <h2 id="cockpit-title">Every decision <br />on one screen.</h2>
+              <p class="deck-lede">The Quant Terminal streams the core’s state as it changes: equity against SPY, each position’s plan with its stop and target, the risk mode, and the agent’s activity.</p>
+              <div class="deck-next-links"><a href={dashboardUrl} target="_blank" rel="noopener noreferrer">Open the Quant Terminal ↗</a></div>
+            </div>
+            <figure class="deck-shot">
+              <img class="deck-shot-paper" src={withBase('cockpit-light.jpg')} width="1424" height="723" alt="Quant Terminal showing account equity, a Drover versus SPY performance chart and the watchlist" loading="lazy" />
+              <img class="deck-shot-night" src={withBase('cockpit-dark.jpg')} width="1424" height="723" alt="Quant Terminal showing account equity, a Drover versus SPY performance chart and the watchlist" loading="lazy" />
+              <figcaption>Shown with demo data. A live view needs the local dashboard API.</figcaption>
+            </figure>
+          </div>
         </section>
 
         <section class="deck-slide" tabindex="-1" id="progress" aria-labelledby="progress-title">
-          <p class="deck-eyebrow">06 / Where we are</p>
-          <h2 id="progress-title">The core is built.<br />The evidence comes next.</h2>
-          <div class="deck-status">
-            <div><p class="deck-label">Implemented · locally tested</p><ul><li>Broker, SQLite state &amp; polling probe</li><li>Screener, Shortlist (+ backtest) &amp; Decision</li><li>Risk, convergence &amp; live SSE terminal</li></ul></div>
-            <div><p class="deck-label">Planned / pending validation</p><ul><li>Trading freshness gates (post-probe)</li><li>ReplayBroker, holdout eval &amp; UI replay</li><li>Supervised session validation</li></ul></div>
+          <p class="deck-eyebrow">10 / Where we are</p>
+          <h2 id="progress-title">The core is built. <br />The evidence comes next.</h2>
+          <div class="deck-columns">
+            <div><p class="deck-label">Built · locally tested</p><ul><li>Broker connection &amp; SQLite state</li><li>Discovery, Shortlist &amp; Decision agents</li><li>Risk engine &amp; order handling</li><li>Stale-data gate &amp; reserved exit capacity</li><li>Live terminal &amp; polling probe</li></ul></div>
+            <div><p class="deck-label">Not yet</p><ul><li>Fresh-quote pricing for exits</li><li>Early-close &amp; DST session calendar</li><li>Supervised live paper sessions</li><li>Replay &amp; research evidence</li></ul></div>
           </div>
-          <p class="deck-note">341 Python and 18 frontend tests pass locally; local tests and interface probes do not establish full-session live reliability.</p>
-          <a class="deck-mobile-detail" href={withBase(slides[5].detail)}>Read the detail ↗</a>
+          <p class="deck-note">373 Python and 18 frontend tests pass locally (17 Nov 2026). No full trading session has been run live yet, so none of this is proven in the market.</p>
         </section>
 
         <section class="deck-slide" tabindex="-1" id="next-step" aria-labelledby="next-title">
-          <p class="deck-eyebrow">07 / What comes next</p>
-          <h2 id="next-title">Earn the right<br />to run unattended.</h2>
-          <p class="deck-lede">First: calibrate market-hours freshness gates and run supervised paper sessions with live telemetry and tested recovery.</p>
-          <div class="deck-flow"><span>Freshness gates</span><span aria-hidden="true">→</span><span>Supervised sessions</span><span aria-hidden="true">→</span><span>Replay &amp; recovery</span></div>
-          <div class="deck-next-links"><a href={withBase('operations/#release-gates')}>Explore the release gates ↗</a><a href={dashboardUrl} target="_blank" rel="noopener noreferrer">Open Quant Terminal ↗</a></div>
-          <p class="deck-note">Discovery, preset backtesting, the chart-first terminal, the read-only FastAPI SSE backend, and polling diagnostics are built; execution freshness gates, recorded replay, and full-session validation remain ahead.</p>
-          <a class="deck-mobile-detail" href={withBase(slides[6].detail)}>Read the detail ↗</a>
+          <p class="deck-eyebrow">11 / What comes next</p>
+          <h2 id="next-title">Earn the right <br />to run unattended.</h2>
+          <ol class="deck-timeline deck-gates">
+            <li class="is-now"><span class="deck-label">Gate 1 · now</span><h3>Supervised sessions</h3><p>Three watched paper sessions plus restart and outage drills: no duplicate orders, nothing left unreconciled.</p></li>
+            <li><span class="deck-label">Gate 2</span><h3>Discovery, live</h3><p>Show the screens behave in real sessions.</p></li>
+            <li><span class="deck-label">Gate 3</span><h3>Replay &amp; evidence</h3><p>Record and replay sessions exactly; test against cash, SPY and simple rules.</p></li>
+            <li><span class="deck-label">Gate 4</span><h3>Unattended</h3><p>Deployment, alerts, backups and a runbook, proven in practice.</p></li>
+          </ol>
+          <p class="deck-note">Each gate needs retained live evidence, not just passing tests. Passing a gate is an engineering milestone, not a profitability claim.</p>
         </section>
       </main>
 
       <footer class="deck-footer">
-        <a data-detail-link href={withBase(slides[0].detail)}>Read the detail ↗</a>
+        <span class="deck-current" aria-hidden="true">{slides[0].label}</span>
         <div class="deck-navigation" aria-label="Slide navigation">
-          <span class="deck-counter" aria-live="polite" aria-atomic="true">01 / 07</span>
+          <span class="deck-counter" aria-live="polite" aria-atomic="true">01 / {total}</span>
           <button data-direction="previous" type="button" aria-label="Previous slide" disabled>←</button>
-          <nav class="deck-dots" aria-label="Choose a slide">{slides.map((slide, index) => <a href={`#${slide.id}`} data-slide-link data-detail={withBase(slide.detail)} aria-label={`${index + 1}. ${slide.label}`} aria-current={index === 0 ? 'step' : undefined}><span></span></a>)}</nav>
+          <nav class="deck-dots" aria-label="Choose a slide">{slides.map((slide, index) => <a href={`#${slide.id}`} data-slide-link data-label={slide.label} aria-label={`${index + 1}. ${slide.label}`} aria-current={index === 0 ? 'step' : undefined}><span></span></a>)}</nav>
           <button data-direction="next" type="button" aria-label="Next slide">→</button>
         </div>
       </footer>

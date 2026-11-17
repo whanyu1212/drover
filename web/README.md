@@ -4,7 +4,7 @@ Live trading cockpit and execution/MCP audit log built with Astro and designed f
 
 - **`/`** — Cockpit: Net Liquidation & drawdown shield telemetry, interactive `DROVER` vs. `SPY` + Gross Exposure chart, 3-Lane Runtime Matrix + live `state_store.events` console tail, and the `SymbolPlan` Whiteboard matrix with laser price rulers.
 - **`/decisions`** — Execution & Mediated MCP Log: 4-node causal pipeline (`TRIGGER_BURST` → `PLAN_UPDATE` → `RISK_ENGINE` → `CONVERGENCE_EXEC`) with per-call millisecond latency telemetry.
-- **`/design`** — Redirects to the standalone Editorial Architecture & Spec site (`PUBLIC_DOCS_URL`).
+- **`/design`** — Redirects to the design deck on the GitHub Pages docs site (`PUBLIC_DOCS_URL`).
 
 ## Local Development
 
