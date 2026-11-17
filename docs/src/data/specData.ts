@@ -272,7 +272,7 @@ export const EMPIRICAL_PROBES: readonly EmpiricalProbe[] = [
 ];
 
 export const MODULE_MAP: readonly ModuleStatusRow[] = [
-  { pkg: 'drover.core', role: 'StateStore (SQLite WAL), two-tier quote/bar/account ingestion, domain models', status: 'built · v1.0', tone: 'up' },
+  { pkg: 'drover.core', role: 'StateStore (SQLite WAL), two-tier ingestion, trigger detector, 3-lane scheduler', status: 'built · v1.0', tone: 'up' },
   { pkg: 'drover.broker', role: 'BrokerAdapter protocol, guarded moomoo MCP client, PKCE OAuth, FakeBroker', status: 'built', tone: 'up' },
   { pkg: 'drover.agent', role: 'Qoder SDK runtime sandbox, mediated drover MCP tools, PlanUpdate loop', status: 'built · mediated', tone: 'up' },
   { pkg: 'drover.risk', role: 'Graduated NORMAL / DEFENSIVE / HALTED machine, weight clamping, hysteresis', status: 'built', tone: 'up' },

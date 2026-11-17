@@ -52,6 +52,10 @@ html[data-edition="night"] {
   padding: 0;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 html {
   scroll-behavior: smooth;
 }

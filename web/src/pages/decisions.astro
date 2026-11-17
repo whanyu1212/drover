@@ -1,11 +1,9 @@
 ---
 import TerminalLayout from '../layouts/TerminalLayout.astro';
 import { INITIAL_EXECUTIONS } from '../data/terminalData';
+import { computeExecutionCounts } from '../lib/executionList';
 
-const allCount = INITIAL_EXECUTIONS.length;
-const targetExitCount = INITIAL_EXECUTIONS.filter((d) => d.tags.includes('target_exit')).length;
-const keepCount = INITIAL_EXECUTIONS.filter((d) => d.tags.includes('keep')).length;
-const clampedCount = INITIAL_EXECUTIONS.filter((d) => d.tags.includes('clamped_blocked')).length;
+const counts = computeExecutionCounts(INITIAL_EXECUTIONS);
 ---
 
 <TerminalLayout title="Execution & MCP" active="execution">
@@ -18,10 +16,10 @@ const clampedCount = INITIAL_EXECUTIONS.filter((d) => d.tags.includes('clamped_b
     </div>
 
     <div id="qt-dec-filters" style="display: flex; flex-wrap: wrap; gap: 6px;" role="group" aria-label="Filter execution decisions">
-      <button type="button" data-dec-filter="all" aria-pressed="true" class="qt-seg-btn" style="border: 1px solid var(--qt-border); padding: 6px 12px;">ALL · {allCount}</button>
-      <button type="button" data-dec-filter="target_exit" aria-pressed="false" class="qt-seg-btn" style="border: 1px solid var(--qt-border); padding: 6px 12px;">TARGET / EXIT · {targetExitCount}</button>
-      <button type="button" data-dec-filter="keep" aria-pressed="false" class="qt-seg-btn" style="border: 1px solid var(--qt-border); padding: 6px 12px;">KEEP · {keepCount}</button>
-      <button type="button" data-dec-filter="clamped_blocked" aria-pressed="false" class="qt-seg-btn" style="border: 1px solid var(--qt-border); padding: 6px 12px;">CLAMPED / BLOCKED · {clampedCount}</button>
+      <button type="button" data-dec-filter="all" aria-pressed="true" class="qt-seg-btn" style="border: 1px solid var(--qt-border); padding: 6px 12px;">ALL · {counts.all}</button>
+      <button type="button" data-dec-filter="target_exit" aria-pressed="false" class="qt-seg-btn" style="border: 1px solid var(--qt-border); padding: 6px 12px;">TARGET / EXIT · {counts.target_exit}</button>
+      <button type="button" data-dec-filter="keep" aria-pressed="false" class="qt-seg-btn" style="border: 1px solid var(--qt-border); padding: 6px 12px;">KEEP · {counts.keep}</button>
+      <button type="button" data-dec-filter="clamped_blocked" aria-pressed="false" class="qt-seg-btn" style="border: 1px solid var(--qt-border); padding: 6px 12px;">CLAMPED / BLOCKED · {counts.clamped_blocked}</button>
     </div>
   </section>
 
@@ -74,7 +72,7 @@ const clampedCount = INITIAL_EXECUTIONS.filter((d) => d.tags.includes('clamped_b
             </button>
           </div>
 
-          <div id={`mcp-${d.id}`} class="qt-well" style="padding: 12px; display: flex; flex-direction: column; gap: 8px;" hidden={!isOpen}>
+          <div id={`mcp-${d.id}`} class="qt-well qt-mcp-drawer" hidden={!isOpen}>
             <div class="qt-mono" style="display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; font-size: 12px;">
               <span class="text-fg" style="font-weight: 700;">MEDIATED DROVER MCP CALL LATENCY</span>
               <span class="text-emerald">tools=[] · HTML stripped · 0 broker tokens</span>
@@ -100,13 +98,35 @@ const clampedCount = INITIAL_EXECUTIONS.filter((d) => d.tags.includes('clamped_b
       );
     })}
   </section>
+  <p id="qt-dec-empty" class="qt-panel qt-mono text-muted" style="padding: 16px;" hidden>No execution records match this filter.</p>
 </TerminalLayout>
 
 <script>
-  const filterBtns = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-dec-filter]'));
-  const cards = Array.from(document.querySelectorAll<HTMLElement>('#qt-dec-list article'));
+  import type { ExecutionRecord } from '../data/terminalData';
+  import { computeExecutionCounts, renderExecutionCards } from '../lib/executionList';
+  import { registerSnapshotConsumer } from '../lib/liveBridge';
 
-  function applyFilter(filter: string): void {
+  const filterBtns = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-dec-filter]'));
+  const listEl = document.getElementById('qt-dec-list');
+  const emptyEl = document.getElementById('qt-dec-empty');
+  let activeFilter = 'all';
+
+  function updateFilterLabels(records: readonly ExecutionRecord[]): void {
+    const c = computeExecutionCounts(records);
+    const labelMap: Record<string, string> = {
+      all: `ALL · ${c.all}`,
+      target_exit: `TARGET / EXIT · ${c.target_exit}`,
+      keep: `KEEP · ${c.keep}`,
+      clamped_blocked: `CLAMPED / BLOCKED · ${c.clamped_blocked}`,
+    };
+    filterBtns.forEach((btn) => {
+      const key = btn.dataset.decFilter ?? 'all';
+      if (labelMap[key]) btn.textContent = labelMap[key];
+    });
+  }
+
+  function applyFilter(filter: string, syncUrl = true): void {
+    activeFilter = filter;
     filterBtns.forEach((btn) => {
       const active = btn.dataset.decFilter === filter;
       btn.style.background = active ? 'var(--qt-amber-soft)' : 'var(--qt-well)';
@@ -114,10 +134,18 @@ const clampedCount = INITIAL_EXECUTIONS.filter((d) => d.tags.includes('clamped_b
       btn.style.borderColor = active ? 'var(--qt-amber)' : 'var(--qt-border)';
       btn.setAttribute('aria-pressed', String(active));
     });
+
+    let shownCount = 0;
+    const cards = Array.from(document.querySelectorAll<HTMLElement>('#qt-dec-list article'));
     cards.forEach((card) => {
       const tags = (card.dataset.tags ?? '').split(',');
-      card.hidden = filter !== 'all' && !tags.includes(filter);
+      const hide = filter !== 'all' && !tags.includes(filter);
+      card.hidden = hide;
+      if (!hide) shownCount++;
     });
+    if (emptyEl) emptyEl.hidden = shownCount > 0;
+
+    if (!syncUrl) return;
     const url = new URL(window.location.href);
     if (filter === 'all') url.searchParams.delete('filter');
     else url.searchParams.set('filter', filter);
@@ -125,22 +153,30 @@ const clampedCount = INITIAL_EXECUTIONS.filter((d) => d.tags.includes('clamped_b
   }
 
   filterBtns.forEach((btn) => {
-    btn.addEventListener('click', () => applyFilter(btn.dataset.decFilter ?? 'all'));
+    btn.addEventListener('click', () => applyFilter(btn.dataset.decFilter ?? 'all', true));
   });
 
-  document.querySelectorAll<HTMLButtonElement>('[data-mcp-toggle]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const id = btn.dataset.mcpToggle;
-      const drawer = id ? document.getElementById(`mcp-${id}`) : null;
-      if (!drawer) return;
-      drawer.hidden = !drawer.hidden;
-      const open = !drawer.hidden;
-      btn.setAttribute('aria-expanded', String(open));
-      btn.textContent = open ? 'HIDE MCP TELEMETRY ▴' : 'MCP TELEMETRY ▾';
-    });
+  listEl?.addEventListener('click', (event) => {
+    const btn = (event.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-mcp-toggle]');
+    if (!btn) return;
+    const id = btn.dataset.mcpToggle;
+    const drawer = id ? document.getElementById(`mcp-${id}`) : null;
+    if (!drawer) return;
+    drawer.hidden = !drawer.hidden;
+    const open = !drawer.hidden;
+    btn.setAttribute('aria-expanded', String(open));
+    btn.textContent = open ? 'HIDE MCP TELEMETRY ▴' : 'MCP TELEMETRY ▾';
   });
 
   const initial = new URLSearchParams(window.location.search).get('filter') ?? 'all';
   const valid = ['all', 'target_exit', 'keep', 'clamped_blocked'].includes(initial) ? initial : 'all';
-  applyFilter(valid);
+  applyFilter(valid, false);
+
+  registerSnapshotConsumer((snap) => {
+    if (!Array.isArray(snap.executions) || !listEl) return false;
+    renderExecutionCards(listEl, snap.executions);
+    updateFilterLabels(snap.executions);
+    applyFilter(activeFilter, false);
+    return true;
+  });
 </script>

@@ -82,7 +82,7 @@ const apiUrl = import.meta.env.PUBLIC_API_URL || '';
 
         <div class="qt-ribbon">
           <div class="qt-container qt-ribbon-inner">
-            <div class="qt-regime-list" aria-label="Market regime benchmarks">
+            <div id="qt-regime-list" class="qt-regime-list" aria-label="Market regime benchmarks">
               {REGIME_QUOTES.map((q) => {
                 const clr = q.up ? 'var(--qt-emerald)' : 'var(--qt-crimson)';
                 const pts = polylinePoints(q.pts, 36, 14, 1.5);
@@ -119,8 +119,8 @@ const apiUrl = import.meta.env.PUBLIC_API_URL || '';
               <span class="text-muted">╌</span>
               <span class="text-muted">16:00 CLS</span>
               <span class="qt-sse-pill" id="sse-status-pill">
-                <span class="qt-led" id="sse-status-dot" style="display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--qt-emerald);"></span>
-                <span id="sse-status-text">MOCK · REPLAY READY</span>
+                <span class="qt-led" id="sse-status-dot" style="display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--qt-cyan);"></span>
+                <span id="sse-status-text">MOCK DATA · REPLAY READY</span>
               </span>
             </div>
           </div>
@@ -148,7 +148,80 @@ const apiUrl = import.meta.env.PUBLIC_API_URL || '';
     </div>
 
     <script>
-      import { connectOptionalSse } from '../lib/sseStatus';
+      import type { RegimeQuote, RiskMode } from '../data/terminalData';
+      import { escapeHtml } from '../lib/htmlEscape';
+      import { dispatchSnapshot, setDeferredLiveHook } from '../lib/liveBridge';
+      import { connectOptionalSse, type SseConnectionState, type TerminalSnapshot } from '../lib/sseStatus';
+      import { polylinePoints } from '../lib/svgGeometry';
+
+      function updateAlertBanner(mode: RiskMode, isSimActive: boolean, simText: string): void {
+        const bar = document.getElementById('hud-alert-bar');
+        const tag = document.getElementById('hud-alert-tag');
+        const msg = document.getElementById('hud-alert-msg');
+        const meta = document.getElementById('hud-alert-meta');
+        if (!bar || !tag || !msg || !meta) return;
+
+        if (mode === 'DEFENSIVE' || mode === 'HALTED') {
+          bar.hidden = false;
+          const isDef = mode === 'DEFENSIVE';
+          bar.style.background = isDef ? 'var(--qt-amber-soft)' : 'var(--qt-crimson-soft)';
+          tag.textContent = isDef ? 'CIRCUIT: DEFENSIVE' : 'CIRCUIT: HALTED';
+          tag.style.background = 'var(--qt-panel)';
+          tag.style.color = isDef ? 'var(--qt-amber)' : 'var(--qt-crimson)';
+          msg.textContent = isDef
+            ? 'All risk-increasing plans blocked · Lane 1 RISK_REVIEW triggered · trims and stop tightening remain active.'
+            : 'Working orders cancelled immediately · Open book flattening via marketable limits · Order gate locked.';
+          meta.textContent = isDef ? 'Day P&L ≤ −2.0% or DD ≤ −2.5%' : 'Day P&L ≤ −3.5% or Kill Switch';
+          return;
+        }
+
+        if (isSimActive && simText) {
+          bar.hidden = false;
+          bar.style.background = 'var(--qt-amber-soft)';
+          tag.textContent = 'REPLAY // 10:12 ET';
+          tag.style.background = 'var(--qt-panel)';
+          tag.style.color = 'var(--qt-amber)';
+          msg.textContent = simText;
+          meta.textContent = 'Design Spec §8 Walkthrough';
+          return;
+        }
+
+        bar.hidden = true;
+      }
+
+      function renderRegimeStrip(quotes: readonly RegimeQuote[]): void {
+        const el = document.getElementById('qt-regime-list');
+        if (!el) return;
+        el.innerHTML = quotes
+          .map((q) => {
+            const clr = q.up ? 'var(--qt-emerald)' : 'var(--qt-crimson)';
+            const pts = polylinePoints(q.pts ?? [], 36, 14, 1.5);
+            const vwap = q.vwap ? ` ${escapeHtml(q.vwap)}` : '';
+            return `<div class="qt-panel qt-regime-chip">
+              <span class="text-fg" style="font-weight: 700;">${escapeHtml(q.sym)}</span>
+              <svg width="36" height="14" viewBox="0 0 36 14" aria-hidden="true">
+                <polyline fill="none" stroke="${clr}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" points="${pts}"></polyline>
+              </svg>
+              <span class="text-muted">${escapeHtml(q.price)}</span>
+              <span style="color: ${clr};">${escapeHtml(q.pct)}${vwap}</span>
+            </div>`;
+          })
+          .join('');
+      }
+
+      function setConnectionPill(state: SseConnectionState, detail: string): void {
+        const sseText = document.getElementById('sse-status-text');
+        const sseDot = document.getElementById('sse-status-dot');
+        if (sseText) sseText.textContent = detail;
+        if (!sseDot) return;
+        if (state === 'live') sseDot.style.background = 'var(--qt-emerald)';
+        else if (state === 'connecting' || state === 'fallback') sseDot.style.background = 'var(--qt-amber)';
+        else sseDot.style.background = 'var(--qt-cyan)';
+      }
+
+      function hasLayoutLiveFields(snap: TerminalSnapshot): boolean {
+        return Array.isArray(snap.regime) && typeof snap.clockLabel === 'string' && snap.clockLabel.length > 0;
+      }
 
       const app = document.getElementById('quant-app') as HTMLElement | null;
       if (app) {
@@ -166,7 +239,7 @@ const apiUrl = import.meta.env.PUBLIC_API_URL || '';
           });
         };
 
-        const applyRisk = (mode: 'NORMAL' | 'DEFENSIVE' | 'HALTED') => {
+        const applyRisk = (mode: RiskMode) => {
           app.setAttribute('data-risk', mode);
           try {
             sessionStorage.setItem('drover-terminal-risk', mode);
@@ -189,50 +262,50 @@ const apiUrl = import.meta.env.PUBLIC_API_URL || '';
               btn.style.color = 'var(--qt-muted)';
             }
           });
-
-          const bar = document.getElementById('hud-alert-bar');
-          const tag = document.getElementById('hud-alert-tag');
-          const msg = document.getElementById('hud-alert-msg');
-          const meta = document.getElementById('hud-alert-meta');
-          const isSimActive = app.dataset.simActive === 'true';
-
-          if (bar && tag && msg && meta) {
-            if (mode === 'NORMAL') {
-              if (!isSimActive) bar.hidden = true;
-            } else if (mode === 'DEFENSIVE') {
-              bar.hidden = false;
-              bar.style.background = 'var(--qt-amber-soft)';
-              tag.textContent = 'CIRCUIT: DEFENSIVE';
-              tag.style.background = 'var(--qt-panel)';
-              tag.style.color = 'var(--qt-amber)';
-              msg.textContent = 'All risk-increasing plans blocked · Lane 1 RISK_REVIEW triggered · trims and stop tightening remain active.';
-              meta.textContent = 'Day P&L ≤ −2.0% or DD ≤ −2.5%';
-            } else {
-              bar.hidden = false;
-              bar.style.background = 'var(--qt-crimson-soft)';
-              tag.textContent = 'CIRCUIT: HALTED';
-              tag.style.background = 'var(--qt-panel)';
-              tag.style.color = 'var(--qt-crimson)';
-              msg.textContent = 'Working orders cancelled immediately · Open book flattening via marketable limits · Order gate locked.';
-              meta.textContent = 'Day P&L ≤ −3.5% or Kill Switch';
-            }
-          }
-
+          updateAlertBanner(mode, app.dataset.simActive === 'true', app.dataset.simBannerText ?? '');
           window.dispatchEvent(new CustomEvent('drover:riskchange', { detail: { mode } }));
+        };
+
+        const lockDemoControls = (snap: TerminalSnapshot) => {
+          app.dataset.liveStream = 'true';
+          app.dataset.simActive = 'false';
+          delete app.dataset.simBannerText;
+          const simBtn = document.getElementById('sim-btn') as HTMLButtonElement | null;
+          if (simBtn) simBtn.hidden = true;
+          document.querySelectorAll<HTMLButtonElement>('[data-risk-btn]').forEach((btn) => {
+            btn.disabled = true;
+            btn.setAttribute('aria-disabled', 'true');
+            btn.title = 'Controlled by live SSE stream';
+          });
+          if (snap.clockLabel) {
+            const clockEl = document.getElementById('hud-clock-node');
+            if (clockEl) clockEl.textContent = snap.clockLabel;
+          }
+          if (snap.regime) renderRegimeStrip(snap.regime);
+          applyRisk(snap.mode);
         };
 
         document.querySelectorAll<HTMLButtonElement>('[data-surface-btn]').forEach((btn) => {
           btn.addEventListener('click', () => {
-            const s = btn.dataset.surfaceBtn === 'polar' ? 'polar' : 'obsidian';
-            applySurface(s);
+            applySurface(btn.dataset.surfaceBtn === 'polar' ? 'polar' : 'obsidian');
           });
         });
 
         document.querySelectorAll<HTMLButtonElement>('[data-risk-btn]').forEach((btn) => {
           btn.addEventListener('click', () => {
+            if (app.dataset.liveStream === 'true') return;
             const r = btn.dataset.riskBtn;
             if (r === 'NORMAL' || r === 'DEFENSIVE' || r === 'HALTED') applyRisk(r);
           });
+        });
+
+        window.addEventListener('drover:simchange', () => {
+          const r = app.getAttribute('data-risk');
+          updateAlertBanner(
+            r === 'DEFENSIVE' || r === 'HALTED' ? r : 'NORMAL',
+            app.dataset.simActive === 'true',
+            app.dataset.simBannerText ?? '',
+          );
         });
 
         document.addEventListener('keydown', (e) => {
@@ -243,23 +316,26 @@ const apiUrl = import.meta.env.PUBLIC_API_URL || '';
           if (e.key === '2' && window.location.pathname !== '/decisions') window.location.assign('/decisions');
         });
 
-        const initialSurface = app.getAttribute('data-surface') === 'polar' ? 'polar' : 'obsidian';
+        applySurface(app.getAttribute('data-surface') === 'polar' ? 'polar' : 'obsidian');
         const rawRisk = app.getAttribute('data-risk');
-        const initialRisk = rawRisk === 'DEFENSIVE' || rawRisk === 'HALTED' ? rawRisk : 'NORMAL';
-        applySurface(initialSurface);
-        applyRisk(initialRisk);
+        applyRisk(rawRisk === 'DEFENSIVE' || rawRisk === 'HALTED' ? rawRisk : 'NORMAL');
 
-        const sseText = document.getElementById('sse-status-text');
-        const sseDot = document.getElementById('sse-status-dot');
-        const apiUrl = app.dataset.apiUrl ?? '';
-        connectOptionalSse(apiUrl, (state, detail) => {
-          if (sseText) sseText.textContent = detail;
-          if (!sseDot) return;
-          if (state === 'live') sseDot.style.background = 'var(--qt-emerald)';
-          else if (state === 'connecting') sseDot.style.background = 'var(--qt-amber)';
-          else if (state === 'fallback') sseDot.style.background = 'var(--qt-amber)';
-          else sseDot.style.background = 'var(--qt-cyan)';
+        setDeferredLiveHook((snap) => {
+          lockDemoControls(snap);
+          setConnectionPill('live', 'LIVE SSE · FASTAPI');
         });
+
+        connectOptionalSse(
+          app.dataset.apiUrl ?? '',
+          setConnectionPill,
+          (snap) => {
+            if (!hasLayoutLiveFields(snap)) return false;
+            const accepted = dispatchSnapshot(snap);
+            if (!accepted) return false;
+            lockDemoControls(snap);
+            return true;
+          },
+        );
       }
     </script>
   </body>

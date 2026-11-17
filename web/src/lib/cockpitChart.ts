@@ -1,7 +1,12 @@
 /** Interactive equity vs. SPY + gross exposure chart controller. */
 
 import { CHART_SERIES, type ChartSeries } from '../data/terminalData';
+import { escapeHtml } from './htmlEscape';
 import { projectEquitySeries, type ProjectedPoint } from './svgGeometry';
+
+export interface EquityChartHandle {
+  updateSeries: (series5d?: ChartSeries, series1d?: ChartSeries) => void;
+}
 
 function setAttr(id: string, attr: string, value: string): void {
   document.getElementById(id)?.setAttribute(attr, value);
@@ -18,10 +23,10 @@ function formatReadout(pt: ProjectedPoint): string {
   const aSign = alphaBps >= 0 ? '+' : '−';
   const eqColor = pt.eqRet >= 0 ? 'var(--qt-emerald)' : 'var(--qt-crimson)';
   const fillPill = pt.fill
-    ? `<span class="qt-well" style="padding: 1px 6px; color: var(--qt-fg);">${pt.fill.label}</span>`
+    ? `<span class="qt-well" style="padding: 1px 6px; color: var(--qt-fg);">${escapeHtml(pt.fill.label)}</span>`
     : '';
   return [
-    `<span>${pt.t}</span>`,
+    `<span>${escapeHtml(pt.t)}</span>`,
     `<span class="text-fg" style="font-weight: 700;">${fmtMoney(pt.eq)}</span>`,
     `<span style="color: ${eqColor};">DRVR ${eqSign}${Math.abs(pt.eqRet).toFixed(2)}%</span>`,
     `<span class="text-cyan">SPY ${spySign}${Math.abs(pt.spyRet).toFixed(2)}%</span>`,
@@ -62,12 +67,12 @@ function renderFillMarkers(pts: readonly ProjectedPoint[]): void {
   const markersEl = document.getElementById('qt-eq-markers');
   if (!markersEl) return;
   markersEl.innerHTML = pts
-    .filter((p) => p.fill !== null)
+    .filter((p) => p.fill != null)
     .map((p) => {
-      const label = p.fill ? p.fill.label : '';
+      const label = escapeHtml(p.fill ? p.fill.label : '');
       const clr = p.fill && p.fill.kind === 'up' ? 'var(--qt-emerald)' : 'var(--qt-crimson)';
       return `<circle cx="${p.x.toFixed(1)}" cy="${p.yEq.toFixed(1)}" r="4.5" fill="${clr}" stroke="var(--qt-panel)" stroke-width="1.5">
-                <title>${p.t} · ${label}</title>
+                <title>${escapeHtml(p.t)} · ${label}</title>
               </circle>`;
     })
     .join('');
@@ -77,10 +82,11 @@ function renderXAxisTicks(pts: readonly ProjectedPoint[], xTicks: ChartSeries['x
   const xAxisEl = document.getElementById('qt-xaxis');
   if (!xAxisEl) return;
   xAxisEl.innerHTML = xTicks
-    .map((tk, idx) => {
+    .filter((tk) => tk.idx >= 0 && tk.idx < pts.length)
+    .map((tk, idx, arr) => {
       const pt = pts[tk.idx];
-      const anchor = idx === 0 ? 'start' : idx === xTicks.length - 1 ? 'end' : 'middle';
-      return `<text x="${pt.x.toFixed(1)}" y="282" text-anchor="${anchor}" fill="var(--qt-muted)" font-size="12" class="qt-mono">${tk.label}</text>`;
+      const anchor = idx === 0 ? 'start' : idx === arr.length - 1 ? 'end' : 'middle';
+      return `<text x="${pt.x.toFixed(1)}" y="282" text-anchor="${anchor}" fill="var(--qt-muted)" font-size="12" class="qt-mono">${escapeHtml(tk.label)}</text>`;
     })
     .join('');
 }
@@ -130,20 +136,28 @@ function updateCrosshair(pt: ProjectedPoint): void {
 }
 
 /** Attach range buttons and hover crosshair behavior to the cockpit chart SVG. */
-export function mountEquityChart(): void {
+export function mountEquityChart(): EquityChartHandle {
   const svg = document.getElementById('qt-svg') as SVGSVGElement | null;
   const hit = document.getElementById('qt-hit');
   const hoverGroup = document.getElementById('qt-hover');
   const readout = document.getElementById('hud-chart-readout');
   const eqGrid = document.getElementById('qt-eq-grid');
   const expGrid = document.getElementById('qt-exp-grid');
-  if (!svg || !hit || !hoverGroup || !readout || !eqGrid || !expGrid) return;
+  if (!svg || !hit || !hoverGroup || !readout || !eqGrid || !expGrid) {
+    return { updateSeries: () => {} };
+  }
 
+  let seriesMap: Record<'5D' | '1D', ChartSeries> = {
+    '5D': CHART_SERIES['5D'],
+    '1D': CHART_SERIES['1D'],
+  };
+  let activeRange: '5D' | '1D' = '5D';
   let projected: ProjectedPoint[] = [];
 
   const renderRange = (range: '5D' | '1D') => {
+    activeRange = range;
     styleRangeButtons(range);
-    const cfg = CHART_SERIES[range];
+    const cfg = seriesMap[range];
     projected = projectEquitySeries(cfg);
     eqGrid.innerHTML = buildGridSvg(cfg.yLabels, cfg.yMin, cfg.yMax, range === '5D');
     expGrid.innerHTML = buildExposureGridSvg();
@@ -170,4 +184,13 @@ export function mountEquityChart(): void {
   });
 
   renderRange('5D');
+  return {
+    updateSeries: (series5d, series1d) => {
+      seriesMap = {
+        '5D': series5d ?? seriesMap['5D'],
+        '1D': series1d ?? seriesMap['1D'],
+      };
+      renderRange(activeRange);
+    },
+  };
 }
