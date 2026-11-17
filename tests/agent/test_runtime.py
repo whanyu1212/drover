@@ -11,6 +11,7 @@ from qoder_agent_sdk import (
     PermissionResultDeny,
     QoderAgentOptions,
     ResultMessage,
+    SdkMcpTool,
     TextBlock,
     ToolPermissionContext,
 )
@@ -186,3 +187,67 @@ async def test_timeout_covers_startup(fake_client: type[_FakeClient]) -> None:
     assert run.timed_out
     assert run.duration_s < 0.5
     assert fake_client.instances[0].disconnected
+
+
+def _context_tool(text: str) -> SdkMcpTool[Any]:
+    async def handler(args: dict[str, Any]) -> dict[str, Any]:
+        if args.get("fail"):
+            raise RuntimeError("broker down")
+        return {"content": [{"type": "text", "text": text}]}
+
+    return SdkMcpTool("get_market_context", "context", {}, handler)
+
+
+async def test_tool_outputs_recorded() -> None:
+    """Each allowed call keeps what the agent saw and how long it took; denials keep none."""
+    run = AgentRun()
+    gate = PermissionGate(ROLE, run)
+    [tool] = runtime.recording_tools([_context_tool("NVDA 141.00")], run)
+    gate.decide(drover_tool("get_market_context"), {"count": 50})  # denied
+    gate.decide(drover_tool("get_market_context"), {"count": 5})
+
+    await tool.handler({"count": 5})
+
+    calls = json.loads(run.tool_calls_json())
+    assert [(c["denied_because"], c["output"]) for c in calls] == [
+        ("too many", None),
+        (None, "NVDA 141.00"),
+    ]
+    assert calls[1]["duration_ms"] is not None and calls[1]["duration_ms"] >= 0
+
+
+async def test_tool_output_bounded_and_errors_kept() -> None:
+    run = AgentRun()
+    gate = PermissionGate(ROLE, run)
+    [tool] = runtime.recording_tools([_context_tool("x" * 20_000)], run)
+    gate.decide(drover_tool("get_market_context"), {})
+    gate.decide(drover_tool("get_market_context"), {"fail": True})
+
+    await tool.handler({})
+    with pytest.raises(RuntimeError, match="broker down"):
+        await tool.handler({"fail": True})
+
+    long_output, failed = (c["output"] for c in json.loads(run.tool_calls_json()))
+    assert long_output.endswith("…[truncated 4000 chars]") and len(long_output) < 16_100
+    assert failed == "error: RuntimeError"
+
+
+async def test_run_agent_serves_recording_tools(
+    fake_client: type[_FakeClient], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """run_agent mounts the wrapped tools, so live calls land on the returned run."""
+    served: list[SdkMcpTool[Any]] = []
+    real_server = runtime.create_sdk_mcp_server
+
+    def capture(name: str, tools: list[SdkMcpTool[Any]]) -> Any:
+        served.extend(tools)
+        return real_server(name, tools=tools)
+
+    monkeypatch.setattr(runtime, "create_sdk_mcp_server", capture)
+    run = await runtime.run_agent(
+        ROLE, "snapshot", drover_tools=[_context_tool("SPY 600.00")], qoder_token="pat"
+    )
+
+    await served[0].handler({})
+
+    assert [c.output for c in run.tool_calls] == ["SPY 600.00"]

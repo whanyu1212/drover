@@ -156,6 +156,11 @@ class SymbolPlan(_Model):
     reason: str = Field(min_length=1)
     config_hash: str = ""
     updated_at: datetime
+    # Provenance: the agent run that proposed this revision (None for plans written by Lane 0,
+    # the overnight gate or a halt, whose reason names the source) and the risk engine's
+    # adjustments to what was proposed.
+    originating_run_id: int | None = None
+    adjustments: tuple[str, ...] = ()
 
     @model_validator(mode="after")
     def _consistent_approval(self) -> Self:
@@ -190,6 +195,10 @@ class AgentRunRecord(_Model):
     duration_s: float = Field(ge=0)
     timed_out: bool = False
     started_at: datetime
+    # False while the run's proposals are still being applied, and after a failure in
+    # between. `accepted_count` counts proposals accepted, which can exceed the plans that
+    # name the run: a repeated EXIT keeps the existing (possibly core-written) plan.
+    completed: bool = True
 
 
 class BookLevel(_Model):
@@ -502,6 +511,9 @@ class Order(_Model):
     ref: str
     created_at: datetime
     updated_at: datetime
+    # Drover's own record, not the broker's: the last price the order was priced from, the
+    # reference for slippage. None for orders Drover did not place or that predate it.
+    arrival_price: float | None = None
 
 
 class Fill(_Model):
@@ -535,6 +547,9 @@ class EquitySnapshot(_Model):
     total_assets: float
     cash: float
     market_value: float
+    # Context for attribution: the benchmark price and risk mode when the snapshot was taken.
+    spy_price: float | None = None
+    risk_mode: PortfolioRiskMode | None = None
 
 
 class CoreRuntime(_Model):

@@ -491,6 +491,18 @@ class ThreeLaneScheduler:
             return False
         ordered = await self._order_lane1_updates(accepted, reviewed, positions, cash.total_assets)
 
+        run_id = await self._record_run(
+            lane=1,
+            role=role,
+            symbols=tuple(reviewed),
+            prompt=prompt,
+            run=run,
+            applied_count=0,
+            rejected=rejected,
+            started_at=started_at,
+            consumed_ids=(),
+            completed=False,
+        )
         applied_count = await self._apply_updates(
             ordered,
             expected_symbols=reviewed,
@@ -499,19 +511,16 @@ class ThreeLaneScheduler:
             tradable=tradable,
             rejected=rejected,
             run=run,
+            run_id=run_id,
             bypass_min_hold=lead.type is TriggerType.RISK_REVIEW or is_pre_close,
             reject_non_overnight_target=is_pre_close,
         )
-        await self._record_run(
-            lane=1,
-            role=role,
-            symbols=tuple(reviewed),
-            prompt=prompt,
-            run=run,
-            applied_count=applied_count,
-            rejected=rejected,
-            started_at=started_at,
-            consumed_ids=consumed_ids,
+        await asyncio.to_thread(
+            self._store.complete_agent_run,
+            run_id,
+            accepted_count=applied_count,
+            rejected_errors=rejected,
+            consumed_trigger_ids=consumed_ids,
         )
         updated = applied_count > 0
         if is_pre_close:
@@ -670,6 +679,18 @@ class ThreeLaneScheduler:
         bypass = any(t.type is TriggerType.STOP_EXIT for t in triggers) or _is_pre_close_window(
             eval_at
         )
+        run_id = await self._record_run(
+            lane=2,
+            role=role,
+            symbols=(symbol,),
+            prompt=prompt,
+            run=run,
+            applied_count=0,
+            rejected=rejected,
+            started_at=started_at,
+            consumed_ids=(),
+            completed=False,
+        )
         applied_count = await self._apply_updates(
             accepted,
             expected_symbols=(symbol,),
@@ -678,19 +699,16 @@ class ThreeLaneScheduler:
             tradable=tradable,
             rejected=rejected,
             run=run,
+            run_id=run_id,
             bypass_min_hold=bypass,
             reject_non_overnight_target=_is_pre_close_window(eval_at),
         )
-        await self._record_run(
-            lane=2,
-            role=role,
-            symbols=(symbol,),
-            prompt=prompt,
-            run=run,
-            applied_count=applied_count,
-            rejected=rejected,
-            started_at=started_at,
-            consumed_ids=consumed_ids,
+        await asyncio.to_thread(
+            self._store.complete_agent_run,
+            run_id,
+            accepted_count=applied_count,
+            rejected_errors=rejected,
+            consumed_trigger_ids=consumed_ids,
         )
         self._last_symbol_eval[symbol] = eval_at
         if applied_count > 0:
@@ -835,6 +853,7 @@ class ThreeLaneScheduler:
         tradable: Sequence[str],
         rejected: list[str],
         run: AgentRun,
+        run_id: int,
         bypass_min_hold: bool,
         reject_non_overnight_target: bool,
     ) -> int:
@@ -860,6 +879,7 @@ class ThreeLaneScheduler:
                     consumed_ids=consumed_ids,
                     tradable=tradable,
                     eval_at=eval_at,
+                    run_id=run_id,
                     bypass_min_hold=bypass_min_hold,
                     reject_non_overnight_target=reject_non_overnight_target,
                 )
@@ -877,6 +897,7 @@ class ThreeLaneScheduler:
         consumed_ids: set[int],
         tradable: Sequence[str],
         eval_at: datetime,
+        run_id: int,
         bypass_min_hold: bool,
         reject_non_overnight_target: bool,
     ) -> str | None:
@@ -897,6 +918,7 @@ class ThreeLaneScheduler:
             tradable_symbols=tradable,
             at=eval_at,
             bypass_min_hold=bypass_min_hold,
+            originating_run_id=run_id,
         )
         if evaluation.verdict is PlanVerdict.REJECTED:
             return f"{update.symbol}: {evaluation.rejection_reason}"
@@ -932,7 +954,8 @@ class ThreeLaneScheduler:
         rejected: Sequence[str],
         started_at: datetime,
         consumed_ids: Sequence[int],
-    ) -> None:
+        completed: bool = True,
+    ) -> int:
         lane_val = 1 if lane == 1 else 2
         record = AgentRunRecord(
             lane=lane_val,
@@ -947,8 +970,9 @@ class ThreeLaneScheduler:
             duration_s=run.duration_s,
             timed_out=run.timed_out,
             started_at=started_at,
+            completed=completed,
         )
-        await asyncio.to_thread(
+        return await asyncio.to_thread(
             self._store.record_agent_run, record, consumed_trigger_ids=consumed_ids
         )
 

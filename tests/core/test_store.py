@@ -215,6 +215,18 @@ def test_quote_round_trip_and_filter(store: StateStore) -> None:
     assert store.quotes([]) == []
 
 
+_DROP_V6_COLUMNS = (
+    "ALTER TABLE plan_history DROP COLUMN originating_run_id; "
+    "ALTER TABLE plan_history DROP COLUMN adjustments_json; "
+    "ALTER TABLE symbol_plans DROP COLUMN originating_run_id; "
+    "ALTER TABLE symbol_plans DROP COLUMN adjustments_json; "
+    "ALTER TABLE orders DROP COLUMN arrival_price; "
+    "ALTER TABLE equity_snapshots DROP COLUMN spy_price; "
+    "ALTER TABLE equity_snapshots DROP COLUMN risk_mode; "
+)
+_DROP_V6_RUN_COLUMN = "ALTER TABLE agent_runs DROP COLUMN completed; "
+
+
 def test_upgrades_older_schema(db_path: Path) -> None:
     """A version 1 file gains later tables and keeps its data."""
     store = StateStore(db_path)
@@ -234,6 +246,9 @@ def test_upgrades_older_schema(db_path: Path) -> None:
         DROP TABLE risk_state;
         DROP TABLE triggers;
         DROP TABLE agent_runs;
+        ALTER TABLE orders DROP COLUMN arrival_price;
+        ALTER TABLE equity_snapshots DROP COLUMN spy_price;
+        ALTER TABLE equity_snapshots DROP COLUMN risk_mode;
         PRAGMA user_version = 1;
         """
     )
@@ -268,7 +283,9 @@ def test_upgrades_halt_timestamp(db_path: Path, mode: PortfolioRiskMode) -> None
         raw.executescript(
             "DROP TABLE core_runtime; DROP TABLE lane_activity; DROP TABLE execution_events; "
             "DROP TABLE quote_receipts; ALTER TABLE risk_state DROP COLUMN halted_us; "
-            "PRAGMA user_version = 3;"
+            + _DROP_V6_COLUMNS
+            + _DROP_V6_RUN_COLUMN
+            + "PRAGMA user_version = 3;"
         )
 
     upgraded = StateStore(db_path)
@@ -732,3 +749,116 @@ def test_consume_triggers_preserves_recorded_run_id(store: StateStore, db_path: 
             "SELECT consumed_by_run_id FROM triggers WHERE trigger_id=?", (trig.trigger_id,)
         ).fetchone()[0]
     assert consumed_by == run_id
+
+
+def test_upgrades_v5_keeping_data(db_path: Path) -> None:
+    """Existing plans, orders and equity survive v6; the new provenance starts empty."""
+    store = StateStore(db_path)
+    plan = store.save_plan(
+        PlanUpdate(
+            symbol="US.NVDA",
+            stance=PlanStance.TARGET,
+            target_weight=0.05,
+            stop_price=95.0,
+            confidence=0.7,
+            thesis="t",
+            invalidation="i",
+            reason="r",
+        ),
+        approved_weight=0.05,
+        updated_at=T0,
+    )
+    store.record_submitted_order(_order())
+    store.save_cash(
+        CashBalance(cash=1e6, buying_power=1e6, total_assets=1e6, market_value=0), T0, snapshot=True
+    )
+    store.close()
+    with sqlite3.connect(db_path) as raw:
+        raw.executescript(_DROP_V6_COLUMNS + _DROP_V6_RUN_COLUMN + "PRAGMA user_version = 5;")
+
+    upgraded = StateStore(db_path)
+
+    assert upgraded.schema_version == STATE_SCHEMA_VERSION == 6
+    kept = upgraded.plan("US.NVDA")
+    assert kept is not None and kept.plan_id == plan.plan_id
+    assert (kept.originating_run_id, kept.adjustments) == (None, ())
+    [order] = upgraded.orders()
+    assert (order.order_id, order.arrival_price) == ("1", None)
+    [equity] = upgraded.dashboard_state().equity
+    assert (equity.total_assets, equity.spy_price, equity.risk_mode) == (1e6, None, None)
+
+
+def test_arrival_price_survives_broker_sync(store: StateStore) -> None:
+    store.record_submitted_order(_order(arrival_price=100.0))
+
+    store.apply_orders(
+        [_order(status=OrderStatus.FILLED, filled_qty=10, avg_fill_price=101.0)], synced_at=T0
+    )
+
+    [order] = store.orders()
+    assert (order.status, order.filled_qty, order.arrival_price) == (OrderStatus.FILLED, 10, 100.0)
+
+
+def test_equity_snapshot_records_context(store: StateStore) -> None:
+    spy = Quote(
+        symbol="US.SPY",
+        last_price=600.0,
+        prev_close=600.0,
+        open=600.0,
+        high=600.0,
+        low=600.0,
+        volume=1,
+        ts=T0,
+    )
+    store.upsert_quotes([spy], received_at=T0)
+    store.save_risk_state(
+        RiskStateSnapshot(
+            mode=PortfolioRiskMode.DEFENSIVE,
+            day_start_equity=1e6,
+            session_peak_equity=1e6,
+            updated_at=T0,
+        )
+    )
+
+    store.save_cash(
+        CashBalance(cash=1e6, buying_power=1e6, total_assets=1e6, market_value=0), T0, snapshot=True
+    )
+
+    [equity] = store.dashboard_state().equity
+    assert (equity.spy_price, equity.risk_mode) == (600.0, PortfolioRiskMode.DEFENSIVE)
+
+
+def test_plan_keeps_provenance(store: StateStore) -> None:
+    saved = store.save_plan(
+        PlanUpdate(
+            symbol="US.NVDA",
+            stance=PlanStance.TARGET,
+            target_weight=0.2,
+            stop_price=95.0,
+            confidence=0.7,
+            thesis="t",
+            invalidation="i",
+            reason="r",
+        ),
+        approved_weight=0.15,
+        updated_at=T0,
+        originating_run_id=7,
+        adjustments=["clamped weight 0.200 -> 0.150 (symbol cap)"],
+    )
+
+    active = store.plan("US.NVDA")
+    [revision] = store.plan_history("US.NVDA")
+    expected = (7, ("clamped weight 0.200 -> 0.150 (symbol cap)",))
+    assert (saved.originating_run_id, saved.adjustments) == expected
+    assert active is not None and (active.originating_run_id, active.adjustments) == expected
+    assert (revision.originating_run_id, revision.adjustments) == expected
+
+
+def test_refuses_newer_schema(db_path: Path) -> None:
+    """Older code must not write rows that no longer fit a newer schema's columns."""
+    StateStore(db_path).close()
+    with sqlite3.connect(db_path) as raw:
+        raw.execute(f"PRAGMA user_version = {STATE_SCHEMA_VERSION + 1}")
+
+    with pytest.raises(RuntimeError, match="newer than this code"):
+        StateStore(db_path)

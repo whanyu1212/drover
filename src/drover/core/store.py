@@ -221,6 +221,18 @@ _MIGRATIONS: list[str] = [
     );
     CREATE TABLE quote_receipts (symbol TEXT PRIMARY KEY, received_us INTEGER NOT NULL);
     """,
+    # v6: provenance for audit, replay and attribution. Existing rows keep NULL / '[]'.
+    # originating_run_id holds an agent_runs.run_id (NULL for core-written plans).
+    """
+    ALTER TABLE plan_history ADD COLUMN originating_run_id INTEGER;
+    ALTER TABLE plan_history ADD COLUMN adjustments_json TEXT NOT NULL DEFAULT '[]';
+    ALTER TABLE symbol_plans ADD COLUMN originating_run_id INTEGER;
+    ALTER TABLE symbol_plans ADD COLUMN adjustments_json TEXT NOT NULL DEFAULT '[]';
+    ALTER TABLE orders ADD COLUMN arrival_price REAL;
+    ALTER TABLE equity_snapshots ADD COLUMN spy_price REAL;
+    ALTER TABLE equity_snapshots ADD COLUMN risk_mode TEXT;
+    ALTER TABLE agent_runs ADD COLUMN completed INTEGER NOT NULL DEFAULT 1;
+    """,
 ]
 
 STATE_SCHEMA_VERSION = len(_MIGRATIONS)
@@ -229,6 +241,8 @@ _ORDER_SYNC_KEY = "orders"
 _HEARTBEAT_KEY = "heartbeat"
 _ACCOUNT_SYNC_KEY = "account_updated"
 _SESSION_KEY_PREFIX = "session:"
+# Benchmark recorded on equity snapshots for attribution.
+BENCHMARK_SYMBOL = "US.SPY"
 _OPEN_STATUSES = (OrderStatus.SUBMITTED.value, OrderStatus.PARTIALLY_FILLED.value)
 # Execution events that stay open until resolved and surface as dashboard issues meanwhile.
 _ALERT_KINDS = ("OUTCOME_UNKNOWN", "CANCEL_FAILED", "EXIT_BLOCKED", "STOP_UNPROTECTED")
@@ -279,6 +293,12 @@ class StateStore:
     def _migrate(self) -> None:
         with self._lock:
             version = self.schema_version
+            if version > STATE_SCHEMA_VERSION:
+                # Older code would write rows that no longer fit the newer columns.
+                raise RuntimeError(
+                    f"state database is schema v{version}, newer than this code's "
+                    f"v{STATE_SCHEMA_VERSION}; run the matching Drover version"
+                )
             for number, script in enumerate(_MIGRATIONS[version:], start=version + 1):
                 # executescript commits first; the version bump is part of the same script.
                 self._db.executescript(
@@ -466,9 +486,22 @@ class StateStore:
                 (cash.cash, cash.buying_power, cash.total_assets, cash.market_value, _us(at)),
             )
             if snapshot:
+                spy = db.execute(
+                    "SELECT last_price FROM quotes WHERE symbol=?", (BENCHMARK_SYMBOL,)
+                ).fetchone()
+                risk = db.execute("SELECT mode FROM risk_state WHERE id=1").fetchone()
                 db.execute(
-                    "INSERT OR REPLACE INTO equity_snapshots VALUES (?,?,?,?)",
-                    (_us(at), cash.total_assets, cash.cash, cash.market_value),
+                    "INSERT OR REPLACE INTO equity_snapshots "
+                    "(ts_us, total_assets, cash, market_value, spy_price, risk_mode) "
+                    "VALUES (?,?,?,?,?,?)",
+                    (
+                        _us(at),
+                        cash.total_assets,
+                        cash.cash,
+                        cash.market_value,
+                        spy["last_price"] if spy is not None else None,
+                        risk["mode"] if risk is not None else None,
+                    ),
                 )
 
     def last_equity_time(self) -> datetime | None:
@@ -535,8 +568,12 @@ class StateStore:
                     ).rowcount
                     if inserted:
                         fills.append(fill)
+                # The broker's view replaces every column except Drover's own arrival price.
                 db.execute(
-                    "INSERT OR REPLACE INTO orders VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    f"INSERT INTO orders ({_ORDER_COLUMNS}) VALUES ({_ORDER_PLACEHOLDERS}) "
+                    "ON CONFLICT (order_id) DO UPDATE SET "
+                    + ", ".join(f"{c}=excluded.{c}" for c in _ORDER_BROKER_COLUMNS[1:])
+                    + ", arrival_price=COALESCE(excluded.arrival_price, orders.arrival_price)",
                     _order_tuple(order),
                 )
         return fills
@@ -545,9 +582,22 @@ class StateStore:
         """Record a newly placed order immediately so convergence sees it before the next sync."""
         with self._transaction() as db:
             db.execute(
-                "INSERT OR IGNORE INTO orders VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                f"INSERT OR IGNORE INTO orders ({_ORDER_COLUMNS}) VALUES ({_ORDER_PLACEHOLDERS})",
                 _order_tuple(order),
             )
+
+    def set_arrival_price(self, ref: str, price: float) -> bool:
+        """Fill in the arrival price of an order first seen through a broker sync.
+
+        Returns whether an order with `ref` is stored yet; until it is, the caller keeps the
+        price for a later sync.
+        """
+        with self._transaction() as db:
+            db.execute(
+                "UPDATE orders SET arrival_price=? WHERE ref=? AND arrival_price IS NULL",
+                (price, ref),
+            )
+            return db.execute("SELECT 1 FROM orders WHERE ref=?", (ref,)).fetchone() is not None
 
     def orders(
         self, *, open_only: bool = False, limit: int | None = None, current_first: bool = False
@@ -581,6 +631,7 @@ class StateStore:
                 ref=row["ref"],
                 created_at=_dt(row["created_us"]),
                 updated_at=_dt(row["updated_us"]),
+                arrival_price=row["arrival_price"],
             )
             for row in rows
         ]
@@ -701,8 +752,14 @@ class StateStore:
         approved_weight: float | None,
         updated_at: datetime,
         config_hash: str = "",
+        originating_run_id: int | None = None,
+        adjustments: Sequence[str] = (),
     ) -> SymbolPlan:
-        """Append a new revision to `plan_history` and update the active `symbol_plans` row."""
+        """Append a new revision to `plan_history` and update the active `symbol_plans` row.
+
+        `originating_run_id` names the agent run that proposed it and `adjustments` the risk
+        engine's changes to that proposal; both are None/empty for core-written plans.
+        """
         requested_weight = 0.0 if update.stance is PlanStance.EXIT else update.target_weight
         limit_low = update.limit_band[0] if update.limit_band is not None else None
         limit_high = update.limit_band[1] if update.limit_band is not None else None
@@ -728,6 +785,8 @@ class StateStore:
             reason=update.reason,
             config_hash=config_hash,
             updated_at=_dt(stamp),
+            originating_run_id=originating_run_id,
+            adjustments=tuple(adjustments),
         )
         values = (
             update.symbol,
@@ -747,25 +806,28 @@ class StateStore:
             update.reason,
             config_hash,
             stamp,
+            originating_run_id,
+            json.dumps(list(adjustments)),
         )
+        columns = (
+            "symbol, stance, requested_weight, approved_weight, urgency, "
+            "limit_low, limit_high, stop_price, take_profit_price, "
+            "watch_levels_json, hold_overnight, confidence, "
+            "thesis, invalidation, reason, config_hash, updated_us, "
+            "originating_run_id, adjustments_json"
+        )
+        placeholders = ", ".join("?" * len(values))
         with self._transaction() as db:
             cursor = db.execute(
-                """INSERT INTO plan_history (
-                    symbol, stance, requested_weight, approved_weight, urgency,
-                    limit_low, limit_high, stop_price, take_profit_price,
-                    watch_levels_json, hold_overnight, confidence,
-                    thesis, invalidation, reason, config_hash, updated_us
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                values,
+                f"INSERT INTO plan_history ({columns}) VALUES ({placeholders})", values
             )
             plan_id = cursor.lastrowid
             if plan_id is None:
                 raise RuntimeError("sqlite INSERT INTO plan_history returned no lastrowid")
             db.execute(
-                """INSERT OR REPLACE INTO symbol_plans VALUES (
-                    ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
-                )""",
-                (update.symbol, plan_id, *values[1:]),
+                f"INSERT OR REPLACE INTO symbol_plans (plan_id, {columns}) "
+                f"VALUES (?, {placeholders})",
+                (plan_id, *values),
             )
         return provisional.model_copy(update={"plan_id": plan_id})
 
@@ -887,8 +949,8 @@ class StateStore:
                 """INSERT INTO agent_runs (
                     lane, role, symbols_json, prompt, tool_calls_json,
                     accepted_count, rejected_json, num_turns, credits,
-                    duration_s, timed_out, started_us
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    duration_s, timed_out, started_us, completed
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     record.lane,
                     record.role,
@@ -902,6 +964,7 @@ class StateStore:
                     record.duration_s,
                     int(record.timed_out),
                     _us(record.started_at),
+                    int(record.completed),
                 ),
             )
             run_id = cursor.lastrowid
@@ -910,6 +973,28 @@ class StateStore:
             if consumed_trigger_ids:
                 _mark_triggers_consumed(db, run_id, consumed_trigger_ids)
         return run_id
+
+    def complete_agent_run(
+        self,
+        run_id: int,
+        *,
+        accepted_count: int,
+        rejected_errors: Sequence[str],
+        consumed_trigger_ids: Sequence[int] = (),
+    ) -> None:
+        """Record a run's outcome once its proposals are applied, and consume its triggers.
+
+        A run is inserted before its plans are applied so they can name it; until this is
+        called its triggers stay pending, so a failure in between retries them.
+        """
+        with self._transaction() as db:
+            db.execute(
+                "UPDATE agent_runs SET accepted_count=?, rejected_json=?, completed=1 "
+                "WHERE run_id=?",
+                (accepted_count, json.dumps(list(rejected_errors)), run_id),
+            )
+            if consumed_trigger_ids:
+                _mark_triggers_consumed(db, run_id, consumed_trigger_ids)
 
     def agent_runs(self, *, limit: int = 50) -> list[AgentRunRecord]:
         with self._lock:
@@ -931,6 +1016,7 @@ class StateStore:
                 duration_s=row["duration_s"],
                 timed_out=bool(row["timed_out"]),
                 started_at=_dt(row["started_us"]),
+                completed=bool(row["completed"]),
             )
             for row in rows
         ]
@@ -1080,6 +1166,10 @@ class StateStore:
                             total_assets=row["total_assets"],
                             cash=row["cash"],
                             market_value=row["market_value"],
+                            spy_price=row["spy_price"],
+                            risk_mode=(
+                                PortfolioRiskMode(row["risk_mode"]) if row["risk_mode"] else None
+                            ),
                         )
                         for row in reversed(equity)
                     ),
@@ -1183,6 +1273,8 @@ def _row_to_plan(row: sqlite3.Row) -> SymbolPlan:
         reason=row["reason"],
         config_hash=row["config_hash"],
         updated_at=_dt(row["updated_us"]),
+        originating_run_id=row["originating_run_id"],
+        adjustments=tuple(str(item) for item in json.loads(row["adjustments_json"])),
     )
 
 
@@ -1212,6 +1304,24 @@ def _decode_strings(payload: str) -> tuple[str, ...]:
     return tuple(str(item) for item in cast(list[Any], raw))
 
 
+_ORDER_BROKER_COLUMNS = (
+    "order_id",
+    "symbol",
+    "side",
+    "qty",
+    "limit_price",
+    "status",
+    "status_code",
+    "filled_qty",
+    "avg_fill_price",
+    "ref",
+    "created_us",
+    "updated_us",
+)
+_ORDER_COLUMNS = ", ".join((*_ORDER_BROKER_COLUMNS, "arrival_price"))
+_ORDER_PLACEHOLDERS = ", ".join("?" * (len(_ORDER_BROKER_COLUMNS) + 1))
+
+
 def _order_tuple(order: Order) -> tuple[Any, ...]:
     return (
         order.order_id,
@@ -1226,6 +1336,7 @@ def _order_tuple(order: Order) -> tuple[Any, ...]:
         order.ref,
         _us(order.created_at),
         _us(order.updated_at),
+        order.arrival_price,
     )
 
 
