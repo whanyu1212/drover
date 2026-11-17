@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/public/favicon.svg" alt="Drover logo: a longhorn bull with a rising price line" width="96" /></p>
+
 # drover
 
 Plan-driven AI paper-trading system for the **Moomoo SG x Qoder AI Trading Agent Challenge**.

@@ -6,10 +6,10 @@ import { withBase } from '../lib/paths';
 const dashboardUrl = import.meta.env.PUBLIC_DASHBOARD_URL || 'https://drover-web.vercel.app';
 const slides = [
   { id: 'idea', label: 'The idea' },
-  { id: 'problem', label: 'The problem' },
   { id: 'boundary', label: 'The boundary' },
   { id: 'discovery', label: 'Finding stocks' },
   { id: 'system', label: 'The architecture' },
+  { id: 'whiteboard', label: 'The whiteboard' },
   { id: 'day', label: 'A trading day' },
   { id: 'lifecycle', label: 'One trade' },
   { id: 'guardrails', label: 'The safety model' },
@@ -39,7 +39,23 @@ const total = String(slides.length).padStart(2, '0');
     <a href="#idea" class="deck-skip">Skip to presentation</a>
     <div class="deck-shell">
       <header class="deck-header">
-        <a class="deck-brand" href={withBase('')} aria-label="Drover presentation home">drover<span>.</span></a>
+        <a class="deck-brand" href={withBase('')} aria-label="Drover presentation home">
+          <svg class="deck-logo" viewBox="0 0 64 64" aria-hidden="true">
+            <mask id="deck-logo-cut">
+              <rect width="64" height="64" fill="#fff" />
+              <polyline points="27,43.4 30.8,38.4 34,41.2 37.9,34.6" fill="none" stroke="#000" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round" />
+              <polygon points="40.3,30.4 40.9,36 35.6,33.6" stroke="#000" stroke-width="1" stroke-linejoin="round" />
+            </mask>
+            <g fill="currentColor" mask="url(#deck-logo-cut)">
+              <path d="M25.5 20.2C15.5 21.8 8 20.5 3.2 6C3.8 18 11 28 24.5 28.2Z" />
+              <path d="M38.5 20.2C48.5 21.8 56 20.5 60.8 6C60.2 18 53 28 39.5 28.2Z" />
+              <path d="M21.6 26.6C18.2 28.6 15.4 29.4 12.6 28.4C14.4 25.6 17.6 24.4 21.6 24.6Z" />
+              <path d="M42.4 26.6C45.8 28.6 48.6 29.4 51.4 28.4C49.6 25.6 46.4 24.4 42.4 24.6Z" />
+              <path d="M21.5 22Q32 15.5 42.5 22Q43.7 23 43.4 25.2Q41.4 38 38.4 49.2Q36.9 56.6 32 56.6Q27.1 56.6 25.6 49.2Q22.6 38 20.6 25.2Q20.3 23 21.5 22Z" />
+            </g>
+          </svg>
+          drover
+        </a>
         <span class="deck-meta">Design notes / v1.1 <span aria-hidden="true">·</span> Paper trading</span>
         <div class="deck-actions">
           <button type="button" class="deck-theme" aria-label="Switch to night edition" aria-pressed="false">Night</button>
@@ -49,74 +65,157 @@ const total = String(slides.length).padStart(2, '0');
 
       <main id="deck-slides" aria-label="Drover design presentation">
         <section class="deck-slide is-current" tabindex="-1" id="idea" aria-labelledby="idea-title">
-          <p class="deck-eyebrow">01 / The idea</p>
-          <h1 id="idea-title">Let AI think.<br />Let code trade.</h1>
-          <p class="deck-lede">A plan-driven trading system with a deliberate boundary between reasoning and execution.</p>
-          <div class="deck-flow" aria-label="Reason, plan, validate, execute"><span>Reason</span><span aria-hidden="true">→</span><span>Plan</span><span aria-hidden="true">→</span><span>Validate</span><span aria-hidden="true">→</span><span>Execute</span></div>
-          <p class="deck-name"><strong>Why “Drover”?</strong> A drover guides a herd. Here, the core guides AI-authored plans toward execution, keeping every move within defined boundaries.</p>
-        </section>
-
-        <section class="deck-slide" tabindex="-1" id="problem" aria-labelledby="problem-title">
-          <p class="deck-eyebrow">02 / The problem</p>
-          <h2 id="problem-title">Wiring an LLM straight <br />to orders is fragile.</h2>
-          <div class="deck-columns deck-compare">
+          <div class="deck-intro">
             <div>
-              <p class="deck-label">The usual pipeline</p>
-              <p class="deck-pipeline">Event → LLM → Order</p>
-              <ul>
-                <li>Seconds of model latency on every tick</li>
-                <li>Different answers to the same input</li>
-                <li>The model holds the trading credentials</li>
-                <li>No protection while the model is slow or down</li>
-              </ul>
+            <p class="deck-eyebrow">01 / The idea</p>
+            <h1 id="idea-title">Let AI think.<br />Let code trade.</h1>
+            <p class="deck-lede">A plan-driven trading system with a deliberate boundary between reasoning and execution.</p>
+            <div class="deck-morph">
+              <p class="deck-morph-steps" aria-hidden="true"><span class="deck-morph-step" style="--i: 0">Reason</span><span>→</span><span class="deck-morph-step" style="--i: 1">Plan</span><span>→</span><span class="deck-morph-step" style="--i: 2">Validate</span><span>→</span><span class="deck-morph-step" style="--i: 3">Execute</span></p>
+              <ol class="deck-morph-card" aria-label="Reason, plan, validate, execute: one illustrative trade">
+                <li class="deck-frame deck-frame-reason" style="--i: 0"><span class="deck-dots" aria-hidden="true"><i></i><i></i><i></i></span><span class="deck-sr-only">Reason:</span> NVDA breaks $142 on 4× volume, with fresh news…</li>
+                <li class="deck-frame" style="--i: 1"><span class="deck-chip">Plan</span>NVDA · TARGET 12% · stop $138.80</li>
+                <li class="deck-frame" style="--i: 2"><span class="deck-chip">Risk</span><span class="deck-checks"><span><span class="deck-ok">✓</span> 12% ≤ 15% cap</span><span><span class="deck-ok">✓</span> stop set</span><span><span class="deck-ok">✓</span> fresh data</span></span></li>
+                <li class="deck-frame deck-frame-execute" style="--i: 3"><span class="deck-chip">Order</span><span>BUY 843 NVDA @ $142.41 · <span class="deck-ok">filled</span></span></li>
+              </ol>
             </div>
-            <div class="deck-emphasis">
-              <p class="deck-label">Drover’s pipeline</p>
-              <p class="deck-pipeline">Event → LLM → Plan → Code → Order</p>
-              <ul>
-                <li>The LLM writes a plan, not an order</li>
-                <li>Code sizes, prices and works every order</li>
-                <li>The agent never sees broker credentials</li>
-                <li>Stops and risk checks run without the model</li>
-              </ul>
+            <p class="deck-name"><strong>Why “Drover”?</strong> A drover guides a herd. Here, the core guides AI-authored plans toward execution, keeping every move within defined boundaries.</p>
             </div>
+            <figure class="deck-poster">
+              <div class="deck-poster-card"><img src={withBase('challenge-poster.jpg')} width="760" height="760" alt="Poster for the moomoo × Qoder AI Trading Agent Challenge, with the moomoo bull and the Qoder duck at a laptop" /></div>
+              <figcaption>Built for the moomoo × Qoder AI Trading Agent Challenge</figcaption>
+            </figure>
           </div>
         </section>
 
         <section class="deck-slide" tabindex="-1" id="boundary" aria-labelledby="boundary-title">
-          <p class="deck-eyebrow">03 / The boundary</p>
-          <h2 id="boundary-title">A plan is a proposal. <br />Code has the final say.</h2>
-          <div class="deck-boundary">
-            <div><p class="deck-label">Agent proposes</p><blockquote>“Target 12%.<br />Exit if the thesis breaks.”</blockquote><p class="deck-caption">Target weight · stop · thesis</p></div>
-            <span class="deck-connector" aria-hidden="true">→</span>
-            <div class="deck-emphasis"><p class="deck-label">Core decides</p><ul><li>Validate the plan</li><li>Apply portfolio limits</li><li>Place and reconcile orders</li></ul></div>
+          <p class="deck-eyebrow">02 / The boundary</p>
+          <h2 id="boundary-title">The AI proposes. <br />Code has the final say.</h2>
+          <div class="deck-fence">
+            <div class="deck-zone deck-zone-ai"><p class="deck-label">AI side</p><h3>Agent</h3><p>Reads the market. Proposes a plan.</p></div>
+            <div class="deck-wall" aria-hidden="true"><span class="deck-lock"><svg viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2" /><path d="M8 11V8a4 4 0 0 1 8 0v3" /></svg></span></div>
+            <div class="deck-zone deck-zone-code"><p class="deck-label">Code side</p><h3>Python core</h3><p>Holds the broker keys. Checks, sizes and trades.</p></div>
+            <p class="deck-card deck-card-plan"><span class="deck-chip">Plan</span>TARGET 12% · stop $138.80<span class="deck-stamp">✓ within limits</span></p>
+            <p class="deck-card deck-card-order"><span class="deck-chip">Order</span>BUY 843 @ $142.41</p>
+            <p class="deck-card deck-card-rogue"><span class="deck-chip">Raw order</span>BUY 10,000 NVDA<span class="deck-stamp">✕ agents can’t place orders</span></p>
           </div>
-          <p class="deck-note">Illustrative proposal. Only the core can place orders.</p>
+          <p class="deck-why"><span class="deck-label">Why not LLM → order?</span><span>seconds of latency</span><span>a different answer each run</span><span>holds the broker keys</span><span>stalls when the model does</span></p>
         </section>
 
         <section class="deck-slide" tabindex="-1" id="discovery" aria-labelledby="discovery-title">
-          <p class="deck-eyebrow">04 / Finding stocks</p>
+          <p class="deck-eyebrow">03 / Finding stocks</p>
           <h2 id="discovery-title">From the whole market <br />to a dozen names.</h2>
-          <ol class="deck-timeline deck-funnel">
-            <li><span class="deck-label">Screen</span><h3>~1,000</h3><p>Liquid US stocks that pass the price, market-cap and turnover filters.</p></li>
-            <li><span class="deck-label">Narrow</span><h3>300</h3><p>Those with the highest daily turnover.</p></li>
-            <li><span class="deck-label">Rank</span><h3>25</h3><p>Scored by a quant ranker in Python, with no LLM credits spent.</p></li>
-            <li><span class="deck-label">Choose</span><h3>8–12</h3><p>The Shortlist agent weighs news, macro and sector moves, can backtest a setup, then picks the watchlist.</p></li>
-          </ol>
-          <p class="deck-note">Screens run at 08:45 and 10:05 ET. After the open, at most four names without a position are swapped out; holdings always stay on the list.</p>
+          <div class="deck-anatomy">
+            <ol class="deck-stages">
+              <li class="deck-stage" style="--i: 0"><b>~1,000</b><p>Liquid US stocks, the 300 most traded today</p><span class="deck-role">Code</span></li>
+              <li class="deck-stage" style="--i: 1"><b>25</b><p>Ranked by a Python score, no AI credits</p><span class="deck-role">Code</span></li>
+              <li class="deck-stage deck-stage-ai" style="--i: 2"><b>8–12</b><p>Chosen with news, macro and backtests</p><span class="deck-role deck-role-ai">AI</span></li>
+              <li class="deck-stage" style="--i: 3"><b>Rules</b><p>Holdings stay; at most 4 swaps after the open</p><span class="deck-role">Code</span></li>
+            </ol>
+            <figure class="deck-pick" aria-label="Illustrative pick: how NVDA could make the watchlist">
+              <div class="deck-pick-head"><h3>NVDA<small>NVIDIA · illustrative</small></h3><span class="deck-score">0.85</span></div>
+              <div class="deck-bars">
+              <div class="deck-bar"><span>Volume vs normal <small>35%</small></span><span class="deck-track"><i style="--w: 92%"></i></span><span>0.92</span></div>
+              <div class="deck-bar"><span>Momentum <small>30%</small></span><span class="deck-track"><i style="--w: 81%"></i></span><span>0.81</span></div>
+              <div class="deck-bar"><span>Daily range <small>20%</small></span><span class="deck-track"><i style="--w: 66%"></i></span><span>0.66</span></div>
+              <div class="deck-bar"><span>Liquidity &amp; sector <small>15%</small></span><span class="deck-track"><i style="--w: 95%"></i></span><span>0.95</span></div>
+              </div>
+              <p class="deck-ai-note"><b>Shortlist agent</b>Breakout setup with supplier news. Watch $142.00 and $137.50.</p>
+              <p class="deck-pinned">✓ On today’s watchlist; its watch levels now fire price triggers</p>
+            </figure>
+          </div>
+          <p class="deck-note">Screens run at 08:45 and 10:05 ET. The weights are the ranker’s real ones; NVDA’s scores are illustrative.</p>
         </section>
 
         <section class="deck-slide" tabindex="-1" id="system" aria-labelledby="system-title">
-          <p class="deck-eyebrow">05 / The architecture</p>
-          <h2 id="system-title">One shared plan. <br />Two different speeds.</h2>
-          <div class="deck-diagram">
-            <div class="deck-node"><p class="deck-label">Slow brain · Lanes 1 &amp; 2</p><h3>Shortlist &amp; Decision</h3><p>Curates watchlist.<br />Proposes plans.</p></div>
-            <span class="deck-connector" aria-hidden="true">→</span>
-            <div class="deck-node deck-emphasis"><p class="deck-label">Shared whiteboard</p><h3>SQLite state</h3><p>Risk-approved targets,<br />stops and thesis.</p></div>
-            <span class="deck-connector" aria-hidden="true">→</span>
-            <div class="deck-node"><p class="deck-label">Fast reflexes · Lane 0</p><h3>Python core</h3><p>Enforces risk.<br />Converges orders.</p></div>
+          <p class="deck-eyebrow">04 / The architecture</p>
+          <h2 id="system-title">One core owns the state and the keys.</h2>
+          <div class="deck-map">
+            <svg class="deck-map-svg" viewBox="0 0 1000 360" role="img" aria-label="System map. The Python core holds data intake, the SQLite whiteboard, Lane 0 for risk, stops and orders, the scheduler for Lanes 1 and 2, and Drover's tools. Only the core talks to the Moomoo paper account. Qoder agents work through Drover's tools without a broker token. The Quant Terminal reads a read-only live feed.">
+              <rect class="box" x="0" y="130" width="170" height="96" rx="10" />
+              <text class="label" x="14" y="152">Outside</text>
+              <text class="serif" x="14" y="178">Moomoo paper</text>
+              <text class="small" x="14" y="198">quotes · account · orders</text>
+              <text class="small" x="14" y="214">via hosted MCP</text>
+              <rect class="core" x="230" y="0" width="520" height="360" rx="16" />
+              <text class="label logo" x="248" y="24">Python core</text>
+              <rect class="box" x="250" y="40" width="210" height="70" rx="10" />
+              <text class="name" x="266" y="68">Data intake</text>
+              <text class="small" x="266" y="88">quotes 5s · account 15s · news</text>
+              <rect class="state" x="380" y="145" width="220" height="74" rx="12" />
+              <text class="serif" x="398" y="175">SQLite whiteboard</text>
+              <text class="small" x="398" y="197">plans · positions · orders · history</text>
+              <rect class="box" x="250" y="258" width="210" height="80" rx="10" />
+              <text class="label logo" x="266" y="280">Lane 0 · fast</text>
+              <text class="name" x="266" y="302">Risk · stops · orders</text>
+              <text class="small" x="266" y="322">no LLM, every poll</text>
+              <rect class="box" x="520" y="40" width="210" height="70" rx="10" />
+              <text class="label ai-text" x="536" y="62">Lanes 1 &amp; 2 · slow</text>
+              <text class="name" x="536" y="84">Scheduler</text>
+              <text class="small" x="536" y="102">triggers · screens · reviews</text>
+              <rect class="box" x="520" y="258" width="210" height="80" rx="10" />
+              <text class="name" x="536" y="290">Drover tools</text>
+              <text class="small" x="536" y="310">read context · submit plans</text>
+              <text class="small" x="536" y="326">risk-checked on the way in</text>
+              <rect class="ai" x="810" y="70" width="190" height="120" rx="12" />
+              <text class="label ai-text" x="826" y="94">AI sandbox</text>
+              <text class="serif" x="826" y="122">Qoder agents</text>
+              <text class="small" x="826" y="144">Shortlist · Decision</text>
+              <text class="small" x="826" y="164">no broker token</text>
+              <rect class="box" x="810" y="250" width="190" height="88" rx="10" />
+              <text class="label" x="826" y="272">Viewer</text>
+              <text class="serif" x="826" y="298">Quant Terminal</text>
+              <text class="small" x="826" y="318">read-only live feed</text>
+              <path class="wire" d="M170 160 C 210 160, 210 75, 250 75" /><path class="flow fast" d="M170 160 C 210 160, 210 75, 250 75" />
+              <path class="wire" d="M250 298 C 205 298, 205 200, 170 200" /><path class="flow fast" d="M250 298 C 205 298, 205 200, 170 200" />
+              <path class="wire" d="M355 110 L 420 145" /><path class="flow fast" d="M355 110 L 420 145" />
+              <path class="wire" d="M420 219 L 355 258" /><path class="flow fast" d="M420 219 L 355 258" />
+              <path class="wire" d="M560 145 L 625 110" /><path class="flow slow" d="M560 145 L 625 110" />
+              <path class="wire" d="M730 75 C 770 75, 770 110, 810 110" /><path class="flow slow" d="M730 75 C 770 75, 770 110, 810 110" />
+              <path class="wire" d="M810 160 C 770 160, 770 298, 730 298" /><path class="flow slow" d="M810 160 C 770 160, 770 298, 730 298" />
+              <path class="wire" d="M625 258 L 560 219" /><path class="flow slow" d="M625 258 L 560 219" />
+              <path class="wire" d="M600 182 C 780 182, 770 294, 810 294" /><path class="flow read" d="M600 182 C 780 182, 770 294, 810 294" />
+              <g class="lock" transform="translate(196 180)"><circle r="15" /><rect x="-6" y="-1" width="12" height="9" rx="1.5" /><path d="M-3.5 -1 v-3 a3.5 3.5 0 0 1 7 0 v3" /></g>
+            </svg>
+            <ul class="deck-map-list">
+              <li><span class="deck-role deck-role-plain">Outside</span><b>Moomoo paper account</b><small>Quotes, account and orders. Only the core holds the token.</small></li>
+              <li class="deck-map-core"><span class="deck-role">Python core</span><b>Data intake → SQLite whiteboard</b><small>Lane 0 handles risk, stops and orders every poll, with no LLM. The scheduler wakes agents when something happens.</small></li>
+              <li class="deck-map-ai"><span class="deck-role deck-role-ai">AI sandbox</span><b>Qoder agents</b><small>Shortlist and Decision, using only Drover’s tools. No broker token.</small></li>
+              <li><span class="deck-role deck-role-plain">Viewer</span><b>Quant Terminal</b><small>A read-only live feed.</small></li>
+            </ul>
+            <p class="deck-map-legend" aria-hidden="true"><span class="fast">every few seconds, no LLM</span><span class="slow">only when something happens</span><span class="read">read-only</span></p>
           </div>
-          <p class="deck-note">Triggers for the same stock merge into one review, and the agent always reads the latest state. The core keeps running whether or not the LLM responds.</p>
+        </section>
+
+        <section class="deck-slide" tabindex="-1" id="whiteboard" aria-labelledby="whiteboard-title">
+          <p class="deck-eyebrow">05 / The whiteboard</p>
+          <h2 id="whiteboard-title">One plan per stock. <br />Everyone reads the same page.</h2>
+          <div class="deck-board">
+            <div class="deck-actors">
+              <div class="deck-actor deck-actor-writes"><span class="deck-role deck-role-ai">Writes</span><b>Decision agent</b><small>proposes the plan</small></div>
+              <div class="deck-actor deck-actor-approves"><span class="deck-role">Approves</span><b>Risk engine</b><small>sets the approved weight</small></div>
+            </div>
+            <div class="deck-record">
+              <p class="deck-sr-only">Example plan history for NVDA. Plan 41 at 10:12: TARGET, 12% approved, stop $138.80, watching $146.50, thesis breakout on news. Plan 42 at 13:30: KEEP, stop trailed to $143.50, watching $150.00, held overnight. Plan 43 at 14:20: EXIT at 0%, stop hit, thesis broken.</p>
+              <div aria-hidden="true">
+                <div class="deck-record-head"><b>US.NVDA</b><span class="deck-role">SQLite · live row</span></div>
+                <dl class="deck-fields">
+                  <dt>stance</dt><dd><span>TARGET</span><span class="changed">KEEP</span><span class="changed">EXIT</span></dd>
+                  <dt>weight</dt><dd><span>asked 12% · approved 12%</span><span>approved 12%</span><span class="changed">approved 0%</span></dd>
+                  <dt>stop</dt><dd><span>$138.80</span><span class="changed">$143.50</span><span>$143.50</span></dd>
+                  <dt>watch levels</dt><dd><span>$146.50</span><span class="changed">$150.00</span><span>none</span></dd>
+                  <dt>thesis</dt><dd><span>Breakout on news</span><span>Trailing the stop</span><span class="changed">Stop hit; thesis broken</span></dd>
+                  <dt>overnight</dt><dd><span>no</span><span class="changed">yes</span><span>no</span></dd>
+                </dl>
+                <p class="deck-versions"><i>plan 41 · 10:12</i><i>plan 42 · 13:30</i><i>plan 43 · 14:20</i></p>
+              </div>
+            </div>
+            <div class="deck-actors">
+              <div class="deck-actor"><span class="deck-role">Reads · every 5 s</span><b>Lane 0</b><small>stops, targets, orders</small></div>
+              <div class="deck-actor"><span class="deck-role deck-role-plain">Reads · live</span><b>Quant Terminal</b><small>shows the plan as it changes</small></div>
+            </div>
+          </div>
+          <p class="deck-note">Illustrative values. Each agent run starts fresh, seeded with the stock’s last plan, so memory lives in the database rather than a growing chat. Every version stays in the plan history.</p>
         </section>
 
         <section class="deck-slide" tabindex="-1" id="day" aria-labelledby="day-title">
@@ -130,7 +229,7 @@ const total = String(slides.length).padStart(2, '0');
             <li><span class="deck-label">15:45</span><h3>Overnight gate</h3><p>Positions without overnight approval and a valid stop are exited.</p></li>
             <li><span class="deck-label">16:00</span><h3>Close</h3><p>Cancel leftover orders, reconcile and record equity.</p></li>
           </ol>
-          <p class="deck-note">Times are US Eastern. Early closes are not handled yet; that is on the Gate 1 list.</p>
+          <p class="deck-note">Times are US Eastern on a regular day. A versioned NYSE calendar handles holidays and 1:00 p.m. early closes, moving the overnight gate to 15 minutes before the close.</p>
         </section>
 
         <section class="deck-slide" tabindex="-1" id="lifecycle" aria-labelledby="lifecycle-title">
@@ -178,17 +277,17 @@ const total = String(slides.length).padStart(2, '0');
           <p class="deck-eyebrow">10 / Where we are</p>
           <h2 id="progress-title">The core is built. <br />The evidence comes next.</h2>
           <div class="deck-columns">
-            <div><p class="deck-label">Built · locally tested</p><ul><li>Broker connection &amp; SQLite state</li><li>Discovery, Shortlist &amp; Decision agents</li><li>Risk engine &amp; order handling</li><li>Stale-data gate &amp; reserved exit capacity</li><li>Live terminal &amp; polling probe</li></ul></div>
-            <div><p class="deck-label">Not yet</p><ul><li>Fresh-quote pricing for exits</li><li>Early-close &amp; DST session calendar</li><li>Supervised live paper sessions</li><li>Replay &amp; research evidence</li></ul></div>
+            <div><p class="deck-label">Built · locally tested</p><ul><li>Broker connection &amp; SQLite state</li><li>Discovery, Shortlist &amp; Decision agents</li><li>Risk engine &amp; order handling</li><li>Stale-data gate &amp; safer exits</li><li>NYSE calendar &amp; live terminal</li></ul></div>
+            <div><p class="deck-label">Not yet</p><ul><li>Polling limits calibrated in market hours</li><li>Supervised live paper sessions</li><li>Restart &amp; outage drills</li><li>Replay &amp; research evidence</li></ul></div>
           </div>
-          <p class="deck-note">373 Python and 18 frontend tests pass locally (17 Nov 2026). No full trading session has been run live yet, so none of this is proven in the market.</p>
+          <p class="deck-note">441 Python and 18 frontend tests pass locally (17 Nov 2026). No full trading session has been run live yet, so none of this is proven in the market.</p>
         </section>
 
         <section class="deck-slide" tabindex="-1" id="next-step" aria-labelledby="next-title">
           <p class="deck-eyebrow">11 / What comes next</p>
           <h2 id="next-title">Earn the right <br />to run unattended.</h2>
           <ol class="deck-timeline deck-gates">
-            <li class="is-now"><span class="deck-label">Gate 1 · now</span><h3>Supervised sessions</h3><p>Three watched paper sessions plus restart and outage drills: no duplicate orders, nothing left unreconciled.</p></li>
+            <li><span class="deck-label">Gate 1 · now</span><h3>Supervised sessions</h3><p>Three watched paper sessions plus restart and outage drills: no duplicate orders, nothing left unreconciled.</p></li>
             <li><span class="deck-label">Gate 2</span><h3>Discovery, live</h3><p>Show the screens behave in real sessions.</p></li>
             <li><span class="deck-label">Gate 3</span><h3>Replay &amp; evidence</h3><p>Record and replay sessions exactly; test against cash, SPY and simple rules.</p></li>
             <li><span class="deck-label">Gate 4</span><h3>Unattended</h3><p>Deployment, alerts, backups and a runbook, proven in practice.</p></li>

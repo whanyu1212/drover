@@ -1,5 +1,19 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
-  <rect x="1.5" y="1.5" width="21" height="21" rx="5" fill="#FCFBF7" stroke="#B45309" stroke-width="1.5"/>
-  <path d="M5.5 16 L9.5 10.5 L13 13 L18.5 7" fill="none" stroke="#B45309" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-  <circle cx="18.5" cy="7" r="1.8" fill="#B45309"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <title>drover</title>
+  <style>
+    g { fill: #1f8a4c; }
+    @media (prefers-color-scheme: dark) { g { fill: #4ade80; } }
+  </style>
+  <mask id="cut">
+    <rect width="64" height="64" fill="#fff" />
+    <polyline points="27,43.4 30.8,38.4 34,41.2 37.9,34.6" fill="none" stroke="#000" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round" />
+    <polygon points="40.3,30.4 40.9,36 35.6,33.6" stroke="#000" stroke-width="1" stroke-linejoin="round" />
+  </mask>
+  <g mask="url(#cut)">
+    <path d="M25.5 20.2C15.5 21.8 8 20.5 3.2 6C3.8 18 11 28 24.5 28.2Z" />
+    <path d="M38.5 20.2C48.5 21.8 56 20.5 60.8 6C60.2 18 53 28 39.5 28.2Z" />
+    <path d="M21.6 26.6C18.2 28.6 15.4 29.4 12.6 28.4C14.4 25.6 17.6 24.4 21.6 24.6Z" />
+    <path d="M42.4 26.6C45.8 28.6 48.6 29.4 51.4 28.4C49.6 25.6 46.4 24.4 42.4 24.6Z" />
+    <path d="M21.5 22Q32 15.5 42.5 22Q43.7 23 43.4 25.2Q41.4 38 38.4 49.2Q36.9 56.6 32 56.6Q27.1 56.6 25.6 49.2Q22.6 38 20.6 25.2Q20.3 23 21.5 22Z" />
+  </g>
 </svg>

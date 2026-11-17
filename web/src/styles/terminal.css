@@ -9,6 +9,7 @@
 
 #quant-app[data-surface='obsidian'] {
   color-scheme: dark;
+  --qt-logo: #4ade80;
   --qt-bg: #131722;
   --qt-panel: #1e222d;
   --qt-panel-top: #1e222d;
@@ -36,6 +37,7 @@
 
 #quant-app[data-surface='polar'] {
   color-scheme: light;
+  --qt-logo: #1f8a4c;
   --qt-bg: #f0f3fa;
   --qt-panel: #ffffff;
   --qt-panel-top: #ffffff;
@@ -155,15 +157,9 @@ body {
   text-decoration: none;
 }
 .qt-brand-mark {
-  display: grid;
-  place-items: center;
-  width: 26px;
-  height: 26px;
-  border-radius: 7px;
-  color: white;
-  background: #2962ff;
-  font-size: 22px;
-  line-height: 1;
+  width: 30px;
+  height: 30px;
+  color: var(--qt-logo);
 }
 .qt-workspace-nav {
   display: flex;

@@ -44,7 +44,23 @@ const apiUrl = import.meta.env.PUBLIC_API_URL || '';
         <div class="qt-container">
           <div class="qt-cmd-row">
             <div class="qt-cmd-left">
-              <a href="/" class="qt-brand-badge"><span class="qt-brand-mark" aria-hidden="true">d</span>drover</a>
+              <a href="/" class="qt-brand-badge">
+                <svg class="qt-brand-mark" viewBox="0 0 64 64" aria-hidden="true">
+                  <mask id="qt-brand-cut">
+                    <rect width="64" height="64" fill="#fff" />
+                    <polyline points="27,43.4 30.8,38.4 34,41.2 37.9,34.6" fill="none" stroke="#000" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round" />
+                    <polygon points="40.3,30.4 40.9,36 35.6,33.6" stroke="#000" stroke-width="1" stroke-linejoin="round" />
+                  </mask>
+                  <g fill="currentColor" mask="url(#qt-brand-cut)">
+                    <path d="M25.5 20.2C15.5 21.8 8 20.5 3.2 6C3.8 18 11 28 24.5 28.2Z" />
+                    <path d="M38.5 20.2C48.5 21.8 56 20.5 60.8 6C60.2 18 53 28 39.5 28.2Z" />
+                    <path d="M21.6 26.6C18.2 28.6 15.4 29.4 12.6 28.4C14.4 25.6 17.6 24.4 21.6 24.6Z" />
+                    <path d="M42.4 26.6C45.8 28.6 48.6 29.4 51.4 28.4C49.6 25.6 46.4 24.4 42.4 24.6Z" />
+                    <path d="M21.5 22Q32 15.5 42.5 22Q43.7 23 43.4 25.2Q41.4 38 38.4 49.2Q36.9 56.6 32 56.6Q27.1 56.6 25.6 49.2Q22.6 38 20.6 25.2Q20.3 23 21.5 22Z" />
+                  </g>
+                </svg>
+                drover
+              </a>
               <nav class="qt-workspace-nav" aria-label="Workspace views">
                 <a href="/" class="qt-nav-link" aria-current={active === 'cockpit' ? 'page' : undefined}>Workspace</a>
                 <a href="/decisions" class="qt-nav-link" aria-current={active === 'execution' ? 'page' : undefined}>Activity</a>
