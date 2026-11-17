@@ -128,6 +128,9 @@ class OrderExecutor:
         # passes its tick start, and broker calls during convergence take further time.
         self._clock = clock
         self._unknown_since: dict[str, datetime] = {}
+        # symbol -> (ref, price) of a placement whose outcome was unknown, so the order's
+        # arrival price can be filled in once a broker sync shows it.
+        self._unknown_arrival: dict[str, tuple[str, float]] = {}
         self._attempt_floor: dict[int, int] = {}
         self._stale_blocked: frozenset[str] = frozenset()
         # Symbols rate-limited on the previous pass: an episode is consecutive limited passes.
@@ -587,6 +590,7 @@ class OrderExecutor:
             )
         except OrderOutcomeUnknownError:
             self._unknown_since[plan.symbol] = at
+            self._unknown_arrival[plan.symbol] = (ref, quote.last_price)
             logger.error(
                 "order outcome unknown for %s (%s); pausing symbol until sync", plan.symbol, ref
             )
@@ -610,6 +614,7 @@ class OrderExecutor:
             ref=ref,
             created_at=at,
             updated_at=at,
+            arrival_price=quote.last_price,
         )
         await asyncio.to_thread(self._store.record_submitted_order, submitted)
         self._exit_backoff.pop(plan.plan_id, None)
@@ -705,7 +710,14 @@ class OrderExecutor:
         if last_sync is None or last_sync <= unknown_at:
             return True
         self._unknown_since.pop(symbol, None)
+        await self._backfill_unknown_arrivals([symbol])
         return False
+
+    async def _backfill_unknown_arrivals(self, symbols: Sequence[str]) -> None:
+        for symbol in symbols:
+            pending = self._unknown_arrival.pop(symbol, None)
+            if pending is not None:
+                await asyncio.to_thread(self._store.set_arrival_price, *pending)
 
     async def _reconcile_broker(self, *, since: datetime, at: datetime) -> list[Fill]:
         orders = await self._broker.list_orders(since)
@@ -721,6 +733,7 @@ class OrderExecutor:
             complete=False,
         )
         self._unknown_since.clear()
+        await self._backfill_unknown_arrivals(list(self._unknown_arrival))
         return fills
 
 

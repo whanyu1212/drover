@@ -1708,3 +1708,44 @@ async def test_refresh_rechecks_every_symbol(tmp_path: Path, clock: Clock) -> No
     # Only AAPL was stale and fetched, but NVDA aged to 16s while that fetch ran.
     assert broker.quote_calls == [["US.AAPL"]]
     assert sorted(stale) == ["US.AAPL", "US.NVDA"]
+
+
+async def test_order_records_arrival_price(
+    env: tuple[FakeBroker, StateStore, RiskEngine, OrderExecutor, Lane0Runner],
+    clock: Clock,
+) -> None:
+    """Each order keeps the price it was priced from, the reference for its slippage."""
+    _, store, risk, executor, _ = env
+    risk.evaluate_plan(_target("US.NVDA"), tradable_symbols={"US.NVDA"}, at=clock.now)
+
+    await executor.converge(at=clock.now)
+
+    [order] = store.orders(open_only=True)
+    assert (order.arrival_price, order.limit_price) == (100.0, 100.15)
+
+
+async def test_unknown_outcome_order_gets_arrival_price(tmp_path: Path, clock: Clock) -> None:
+    """An order placed in transit (outcome unknown) gets its arrival price once a sync shows it."""
+
+    class PlacedInTransit(FakeBroker):
+        fail_once = True
+
+        async def place_limit_order(self, request: OrderRequest) -> str:
+            order_id = await super().place_limit_order(request)
+            if self.fail_once:
+                self.fail_once = False
+                raise OrderOutcomeUnknownError(request.ref)
+            return order_id
+
+    broker = PlacedInTransit(cash=1_000_000.0, clock=clock)
+    _, store, risk, executor, _ = await _environment(broker, tmp_path, clock)
+    risk.evaluate_plan(_target("US.NVDA"), tradable_symbols={"US.NVDA"}, at=clock.now)
+    [unknown], _ = await executor.converge(at=clock.now)
+    assert unknown.kind is ActionKind.OUTCOME_UNKNOWN
+    clock.now += timedelta(seconds=10)
+    await _poller(broker, store, clock).poll_account()
+
+    await executor.converge(at=clock.now)
+
+    [order] = store.orders(open_only=True)
+    assert (order.ref, order.arrival_price) == ("plan-1:1", 100.0)

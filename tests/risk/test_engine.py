@@ -404,3 +404,16 @@ def test_reissued_exit_keeps_plan(store: StateStore) -> None:
     immediate = exit_with(Urgency.IMMEDIATE)
     assert immediate != normal
     assert exit_with(Urgency.NORMAL) == immediate
+
+
+def test_plan_records_run_and_adjustments(store: StateStore) -> None:
+    ev = RiskEngine(store).evaluate_plan(
+        _target("US.NVDA", 0.25),
+        tradable_symbols={"US.NVDA"},
+        at=T0,
+        originating_run_id=3,
+    )
+
+    assert ev.plan is not None and ev.plan.originating_run_id == 3
+    assert ev.plan.adjustments == ("clamped weight 0.250 -> 0.150 (symbol cap)",)
+    assert ev.plan.adjustments == ev.adjustments

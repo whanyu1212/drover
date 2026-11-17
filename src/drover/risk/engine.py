@@ -156,8 +156,13 @@ class RiskEngine:
         tradable_symbols: Collection[str],
         at: datetime,
         bypass_min_hold: bool = False,
+        originating_run_id: int | None = None,
     ) -> PlanEvaluation:
-        """Check `update` against portfolio risk rules; clamp weights/stops or reject."""
+        """Check `update` against portfolio risk rules; clamp weights/stops or reject.
+
+        `originating_run_id` is stored on the saved plan with the engine's adjustments, so
+        every order can be traced back to the agent run that proposed it.
+        """
         if update.symbol not in tradable_symbols:
             return _reject(f"{update.symbol} is not on the active watchlist or holdings")
         cash = self._store.cash()
@@ -181,7 +186,14 @@ class RiskEngine:
         prior_plan = self._store.plan(update.symbol)
 
         if update.stance is PlanStance.KEEP:
-            return self._approve_keep(update, held=held, quote=quote, prior=prior_plan, at=at)
+            return self._approve_keep(
+                update,
+                held=held,
+                quote=quote,
+                prior=prior_plan,
+                at=at,
+                originating_run_id=originating_run_id,
+            )
         if update.stance is PlanStance.EXIT:
             hold_err = self._check_min_hold(
                 update.symbol, held=held, mode=mode, at=at, bypass=bypass_min_hold
@@ -201,6 +213,7 @@ class RiskEngine:
                 approved_weight=0.0,
                 updated_at=at,
                 config_hash=self._config.config_hash(),
+                originating_run_id=originating_run_id,
             )
             return PlanEvaluation(verdict=PlanVerdict.APPROVED, plan=saved)
 
@@ -215,6 +228,7 @@ class RiskEngine:
             current_weight=current_weight,
             at=at,
             bypass_min_hold=bypass_min_hold,
+            originating_run_id=originating_run_id,
         )
 
     def _approve_keep(
@@ -225,6 +239,7 @@ class RiskEngine:
         quote: Quote | None,
         prior: SymbolPlan | None,
         at: datetime,
+        originating_run_id: int | None,
     ) -> PlanEvaluation:
         adjustments: list[str] = []
         stop = update.stop_price
@@ -239,6 +254,8 @@ class RiskEngine:
             approved_weight=None,
             updated_at=at,
             config_hash=self._config.config_hash(),
+            originating_run_id=originating_run_id,
+            adjustments=adjustments,
         )
         return PlanEvaluation(
             verdict=PlanVerdict.APPROVED, plan=saved, adjustments=tuple(adjustments)
@@ -257,6 +274,7 @@ class RiskEngine:
         current_weight: float,
         at: datetime,
         bypass_min_hold: bool,
+        originating_run_id: int | None,
     ) -> PlanEvaluation:
         assert update.target_weight is not None and update.stop_price is not None
         if quote is None or quote.last_price <= 0:
@@ -312,6 +330,8 @@ class RiskEngine:
             approved_weight=approved_weight,
             updated_at=at,
             config_hash=self._config.config_hash(),
+            originating_run_id=originating_run_id,
+            adjustments=adjustments,
         )
         return PlanEvaluation(
             verdict=PlanVerdict.APPROVED, plan=saved, adjustments=tuple(adjustments)

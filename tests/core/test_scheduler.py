@@ -260,6 +260,83 @@ async def test_early_close_bootstrap_window(tmp_path: Path, at: datetime, bootst
     assert bool(screens) is bootstraps
 
 
+async def test_plan_traces_to_agent_run(tmp_path: Path) -> None:
+    """A plan names the agent run that proposed it, and that run consumed its trigger."""
+    clock = Clock(T_OPEN_1012)
+
+    async def runner(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]) -> AgentRun:
+        await _submit(
+            tools,
+            {
+                "symbol": "US.NVDA",
+                "stance": "TARGET",
+                "target_weight": 0.25,
+                "urgency": "IMMEDIATE",
+                "stop_price": 135.0,
+                "confidence": 0.8,
+                "thesis": "Breakout.",
+                "invalidation": "Below 135.",
+                "reason": "Enter.",
+            },
+        )
+        return AgentRun(num_turns=1, credits=0.03)
+
+    _, store, core = _make_core(tmp_path, clock, runner)
+    await core.startup()
+    store.add_trigger(PendingTrigger(type=TriggerType.PRICE_BREAK, symbol="US.NVDA", ts=clock.now))
+
+    assert await core.scheduler.step_once() is True
+
+    [run] = store.agent_runs()
+    plan = store.plan("US.NVDA")
+    assert plan is not None and plan.originating_run_id == run.run_id
+    assert plan.adjustments == ("clamped weight 0.250 -> 0.150 (symbol cap)",)
+    assert run.accepted_count == 1 and run.rejected_errors == () and run.completed
+    assert store.pending_triggers() == []
+    [order] = store.orders(open_only=True)
+    assert order.ref == f"plan-{plan.plan_id}:1" and order.arrival_price == 141.0
+
+
+async def test_interrupted_run_left_incomplete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failure while applying a run's plans leaves the run marked incomplete and its
+    triggers pending, so the work is retried instead of silently dropped."""
+    clock = Clock(T_OPEN_1012)
+
+    async def runner(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]) -> AgentRun:
+        await _submit(
+            tools,
+            {
+                "symbol": "US.NVDA",
+                "stance": "TARGET",
+                "target_weight": 0.05,
+                "urgency": "IMMEDIATE",
+                "stop_price": 135.0,
+                "confidence": 0.8,
+                "thesis": "Breakout.",
+                "invalidation": "Below 135.",
+                "reason": "Enter.",
+            },
+        )
+        return AgentRun(num_turns=1)
+
+    def failing_evaluate(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("store unavailable")
+
+    _, store, core = _make_core(tmp_path, clock, runner)
+    await core.startup()
+    store.add_trigger(PendingTrigger(type=TriggerType.PRICE_BREAK, symbol="US.NVDA", ts=clock.now))
+    monkeypatch.setattr(RiskEngine, "evaluate_plan", failing_evaluate)
+
+    with pytest.raises(RuntimeError, match="store unavailable"):
+        await core.scheduler.step_once()
+
+    [run] = store.agent_runs()
+    assert (run.completed, run.accepted_count) == (False, 0)
+    assert [t.type for t in store.pending_triggers()] == [TriggerType.PRICE_BREAK]
+
+
 async def test_startup_refuses_uncovered_calendar(tmp_path: Path) -> None:
     clock = Clock(datetime(2028, 12, 15, 15, 0, tzinfo=UTC))  # 30-day horizon passes 2028
 

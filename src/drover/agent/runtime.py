@@ -12,8 +12,8 @@ import tempfile
 import time
 from asyncio import timeout
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
-from typing import Any
+from dataclasses import dataclass, field, replace
+from typing import Any, cast
 
 from qoder_agent_sdk import (
     AssistantMessage,
@@ -56,11 +56,19 @@ class AgentRole:
     timeout_s: float = 30.0
 
 
-@dataclass(frozen=True)
+# Bounds how much each call stores. Outputs are what the agent saw, including untrusted
+# market text and broker error messages: readers must treat them as data, never instructions.
+_MAX_TOOL_OUTPUT_CHARS = 16_000
+
+
+@dataclass
 class ToolCall:
     name: str
     args: dict[str, Any]
     denied_because: str | None
+    # Filled in once an allowed call returns: what the agent saw and how long it took.
+    output: str | None = None
+    duration_ms: float | None = None
 
 
 @dataclass
@@ -82,14 +90,82 @@ class AgentRun:
             self.num_turns = message.num_turns
             self.credits = message.total_credits
 
+    def record_tool_result(
+        self, name: str, args: Mapping[str, Any], output: str, duration_ms: float
+    ) -> None:
+        """Attach a tool's output and duration to the allowed call it answers."""
+        for call in self.tool_calls:
+            if (
+                call.name == name
+                and call.args == args
+                and call.denied_because is None
+                and call.output is None
+            ):
+                call.output, call.duration_ms = _bounded(output), duration_ms
+                return
+        # The permission gate normally records the call first; keep the result regardless.
+        self.tool_calls.append(ToolCall(name, dict(args), None, _bounded(output), duration_ms))
+
     def tool_calls_json(self) -> str:
         """Serialise recorded tool calls for `StateStore.record_agent_run`."""
         return json.dumps(
             [
-                {"name": c.name, "args": c.args, "denied_because": c.denied_because}
+                {
+                    "name": c.name,
+                    "args": c.args,
+                    "denied_because": c.denied_because,
+                    "output": c.output,
+                    "duration_ms": c.duration_ms,
+                }
                 for c in self.tool_calls
             ]
         )
+
+
+def recording_tools(tools: Sequence[SdkMcpTool[Any]], run: AgentRun) -> list[SdkMcpTool[Any]]:
+    """Wrap Drover's tools so each call's output and duration land on `run`."""
+    return [_recording_tool(tool, run) for tool in tools]
+
+
+def _recording_tool(tool: SdkMcpTool[Any], run: AgentRun) -> SdkMcpTool[Any]:
+    async def handler(args: dict[str, Any]) -> dict[str, Any]:
+        started = time.monotonic()
+        try:
+            result = await tool.handler(args)
+        except Exception as err:
+            elapsed = (time.monotonic() - started) * 1000
+            run.record_tool_result(
+                drover_tool(tool.name), args, f"error: {type(err).__name__}", elapsed
+            )
+            raise
+        run.record_tool_result(
+            drover_tool(tool.name), args, _result_text(result), (time.monotonic() - started) * 1000
+        )
+        return result
+
+    return replace(tool, handler=handler)
+
+
+def _result_text(result: Mapping[str, Any]) -> str:
+    """The text an MCP tool result showed the agent (its text content blocks)."""
+    content = result.get("content")
+    if not isinstance(content, list):
+        return json.dumps(result, default=str)
+    texts: list[str] = []
+    for raw in cast(list[Any], content):
+        if not isinstance(raw, dict):
+            continue
+        block = cast(dict[str, Any], raw)
+        if block.get("type") == "text":
+            texts.append(str(block.get("text", "")))
+    return "\n".join(texts)
+
+
+def _bounded(text: str) -> str:
+    if len(text) <= _MAX_TOOL_OUTPUT_CHARS:
+        return text
+    dropped = len(text) - _MAX_TOOL_OUTPUT_CHARS
+    return f"{text[:_MAX_TOOL_OUTPUT_CHARS]}…[truncated {dropped} chars]"
 
 
 def drover_tool(short_name: str) -> str:
@@ -171,7 +247,9 @@ async def run_agent(
         strict_mcp_config=True,
         setting_sources=[],
         mcp_servers={
-            DROVER_SERVER: create_sdk_mcp_server(DROVER_SERVER, tools=list(drover_tools)),
+            DROVER_SERVER: create_sdk_mcp_server(
+                DROVER_SERVER, tools=recording_tools(drover_tools, run)
+            ),
         },
         hooks={"PreToolUse": [HookMatcher(matcher=None, hooks=[gate.pre_tool_use_hook])]},
         can_use_tool=gate.can_use_tool,
