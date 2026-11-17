@@ -11,8 +11,11 @@ from drover.core.models import (
     OrderSide,
     PlanStance,
     PlanUpdate,
+    ScreenFilter,
     Urgency,
+    WatchlistCandidate,
     WatchlistEntry,
+    WatchlistSubmission,
 )
 
 T0 = datetime(2026, 11, 16, 15, 0, tzinfo=UTC)
@@ -133,3 +136,52 @@ def test_rejects_bad_order_request(overrides: dict[str, Any]) -> None:
     }
     with pytest.raises(ValidationError):
         OrderRequest.model_validate({**request, **overrides})
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"min_price": 50.0, "max_price": 20.0},
+        {"min_market_cap": 5e9, "max_market_cap": 1e9},
+        {"min_change_1d_pct": 5.0, "max_change_1d_pct": 2.0},
+    ],
+)
+def test_rejects_inverted_screen_filter_bounds(overrides: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError):
+        ScreenFilter.model_validate(overrides)
+
+
+def test_watchlist_candidate_validates_prefix_and_stop_below_ceiling() -> None:
+    # Stop sitting between pullback level (137.5) and breakout level (142.0) is valid.
+    candidate = WatchlistCandidate(
+        symbol="US.NVDA",
+        thesis="Breakout above 142 or pullback support at 137.5.",
+        watch_levels=(142.0, 137.5),
+        stop_price=138.8,
+        screen_score=0.88,
+    )
+    entry = candidate.to_entry()
+    assert isinstance(entry, WatchlistEntry)
+    assert (entry.symbol, entry.stop_price, entry.watch_levels) == (
+        "US.NVDA",
+        138.8,
+        (142.0, 137.5),
+    )
+    sub = WatchlistSubmission(entries=(candidate,), summary="Semis leader")
+    assert len(sub.entries) == 1
+
+    with pytest.raises(ValidationError):
+        WatchlistCandidate(
+            symbol="NVDA",
+            thesis="Missing US prefix.",
+            watch_levels=(142.0,),
+            screen_score=0.8,
+        )
+    with pytest.raises(ValidationError):
+        WatchlistCandidate(
+            symbol="US.NVDA",
+            thesis="Stop above watch ceiling.",
+            watch_levels=(142.0, 137.5),
+            stop_price=142.0,
+            screen_score=0.8,
+        )

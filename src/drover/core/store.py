@@ -667,6 +667,11 @@ class StateStore:
             for row in rows
         ]
 
+    def watchlist_updated_at(self) -> datetime | None:
+        with self._lock:
+            row = self._db.execute("SELECT MAX(updated_us) FROM watchlist").fetchone()
+        return _dt(int(row[0])) if row is not None and row[0] is not None else None
+
     # SymbolPlans (Whiteboard + append-only plan_history)
 
     def save_plan(
@@ -847,11 +852,11 @@ class StateStore:
         return [_row_to_trigger(row) for row in rows]
 
     def consume_triggers(self, trigger_ids: Sequence[int]) -> None:
-        """Mark triggers handled by deterministic core without creating an `agent_runs` row."""
+        """Mark unconsumed triggers handled by core without overwriting an `agent_runs` link."""
         if not trigger_ids:
             return
         with self._transaction() as db:
-            _mark_triggers_consumed(db, 0, trigger_ids)
+            _mark_triggers_consumed(db, 0, trigger_ids, only_unconsumed=True)
 
     def record_agent_run(
         self, record: AgentRunRecord, *, consumed_trigger_ids: Sequence[int] = ()
@@ -1079,11 +1084,16 @@ def _insert_trigger(db: sqlite3.Connection, trigger: PendingTrigger) -> PendingT
 
 
 def _mark_triggers_consumed(
-    db: sqlite3.Connection, run_id: int, trigger_ids: Sequence[int]
+    db: sqlite3.Connection,
+    run_id: int,
+    trigger_ids: Sequence[int],
+    *,
+    only_unconsumed: bool = False,
 ) -> None:
     placeholders = ",".join("?" for _ in trigger_ids)
+    guard = " AND consumed_by_run_id IS NULL" if only_unconsumed else ""
     db.execute(
-        f"UPDATE triggers SET consumed_by_run_id=? WHERE trigger_id IN ({placeholders})",
+        f"UPDATE triggers SET consumed_by_run_id=? WHERE trigger_id IN ({placeholders}){guard}",
         (run_id, *trigger_ids),
     )
 

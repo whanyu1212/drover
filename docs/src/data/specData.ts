@@ -1,4 +1,4 @@
-/** Design specification v1.1: implementation baseline reviewed 17 Nov 2026 at 9eb2c88. Planned requirements are not implementation claims. */
+/** Design specification v1.1: implementation status updated for Gate 2 discovery and live dashboard telemetry. Planned requirements are not implementation claims. */
 
 export interface InvariantCard {
   num: string;
@@ -100,7 +100,7 @@ export const THREE_LANES: readonly LaneSpec[] = [
     lane: 'Lane 1 · Portfolio Runs',
     runs: 'Qoder SDK (scheduled or risk-escalated)',
     budget: '75s timeout · 12 turns',
-    responsibility: 'Implemented: 09:35 & 15:45 ET PORTFOLIO_REVIEW and DEFENSIVE RISK_REVIEW. Planned: 08:45 & 10:05 ET SCREEN; no handler is wired into run_core.py.',
+    responsibility: 'Implemented: 08:45 & 10:05 ET SCREEN (Shortlist), 09:35 & 15:45 ET PORTFOLIO_REVIEW, and DEFENSIVE RISK_REVIEW.',
   },
   {
     lane: 'Lane 2 · Symbol Mailbox',
@@ -117,16 +117,16 @@ export const TRIGGER_CATALOGUE: readonly TriggerSpec[] = [
   { trigger: 'NEWS', lane: 'Lane 2 (med)', condition: 'Unseen headline on held or watched symbol', purpose: 'Assess catalyst impact before or during a move' },
   { trigger: 'VOL_SPIKE', lane: 'Lane 2 (med)', condition: 'Bar volume/range exceeds k× rolling 20-bar baseline', purpose: 'Catch unscheduled momentum or institutional flow' },
   { trigger: 'BAR_CLOSE', lane: 'Lane 2 (low)', condition: '15m bar closes outside quiet dead-band', purpose: 'Routine check; quiet bars skip wake-up to save credits' },
-  { trigger: 'SCREEN (planned)', lane: 'Lane 1', condition: '08:45 ET (pre-open) and 10:05 ET (post-open)', purpose: 'Rank universe after macro prints and opening rotation' },
+  { trigger: 'SCREEN', lane: 'Lane 1', condition: '08:45 ET (pre-open) and 10:05 ET (post-open)', purpose: 'Rank universe after macro prints and opening rotation' },
   { trigger: 'PORTFOLIO_REVIEW', lane: 'Lane 1', condition: '09:35 ET (open) and 15:45 ET (pre-close gate)', purpose: 'Review full book; enforce mandatory overnight hold gate' },
   { trigger: 'RISK_REVIEW', lane: 'Lane 1', condition: 'Portfolio transitions into DEFENSIVE mode', purpose: 'Selectively trim weakest theses before hard halt' },
 ];
 
 export const SESSION_CADENCE: readonly CadenceStep[] = [
-  { time: '08:45 ET', event: 'SCREEN (pre-open, planned)', action: 'Absorb 08:30 macro releases (CPI/NFP/Claims), build watchlist, seed initial watch_levels' },
+  { time: '08:45 ET', event: 'SCREEN (pre-open)', action: 'Absorb 08:30 macro releases (CPI/NFP/Claims), build 8–12 watchlist, seed initial watch_levels' },
   { time: '09:30 ET', event: 'SESSION_OPEN', action: 'Enable Lane 0 poll-driven virtual stops, order convergence, and intraday trigger detection' },
   { time: '09:35 ET', event: 'PORTFOLIO_REVIEW', action: 'Re-evaluate overnight holdings once opening auction volatility clears' },
-  { time: '10:05 ET', event: 'SCREEN (post-open, planned)', action: 'Re-rank on cash-session volume; rotate up to 4 flat picks for opening-range leaders' },
+  { time: '10:05 ET', event: 'SCREEN (post-open)', action: 'Re-rank on cash-session volume; rotate up to 4 flat picks for opening-range leaders' },
   { time: '09:30–15:45', event: 'Intraday loop', action: 'Lane 0 polls continuously; Lane 2 evaluates coalesced symbol triggers' },
   { time: '15:45 ET', event: 'PORTFOLIO_REVIEW', action: 'Overnight gate: positions lacking hold_overnight=True + valid stop_price flip to EXIT' },
   { time: '16:00 ET', event: 'SESSION_CLOSE', action: 'Implemented: cancel/reconcile working orders, snapshot equity, refresh daily bars. Planned: daily drift & attribution report' },
@@ -148,16 +148,16 @@ export const PLAN_CONTRACT_SNIPPET = `class PlanUpdate(BaseModel):
     reason: str`;
 
 export const ROLE_TOOLSETS: readonly McpToolSpec[] = [
-  { tool: 'get_market_context(symbols, interval, count)', decision: 'Yes (<=100 bars)', shortlist: 'Planned', backend: 'StateStore SQLite cache first, BrokerAdapter fallback' },
+  { tool: 'get_market_context(symbols, interval, count)', decision: 'Yes (<=100 bars)', shortlist: 'Yes (<=100 bars)', backend: 'StateStore SQLite cache first, BrokerAdapter fallback' },
   { tool: 'get_order_book(symbol)', decision: 'Yes (top 5 + bps)', shortlist: 'No', backend: 'BrokerAdapter (quote_order_book)' },
-  { tool: 'get_news_digest(symbol, limit=5)', decision: 'Yes', shortlist: 'Planned', backend: 'BrokerAdapter (news_search), HTML-stripped, 5-min cache' },
-  { tool: 'get_fundamentals_digest(symbol)', decision: 'Yes', shortlist: 'Planned', backend: 'Consensus, target price, P/E and market cap; short-interest/earnings expansion planned' },
-  { tool: 'get_macro_calendar()', decision: 'Yes', shortlist: 'Planned', backend: 'Economic calendar adapter; session calendar handled separately' },
-  { tool: 'screen_market(filters)', decision: 'No', shortlist: 'Planned', backend: 'BrokerAdapter (quote_stock_screen)' },
-  { tool: 'get_sector_movers()', decision: 'No', shortlist: 'Planned', backend: 'quote_plate_list + quote_plate_stock' },
+  { tool: 'get_news_digest(symbol, limit=5)', decision: 'Yes', shortlist: 'Yes', backend: 'BrokerAdapter (news_search), HTML-stripped, 5-min cache' },
+  { tool: 'get_fundamentals_digest(symbol)', decision: 'Yes', shortlist: 'Yes', backend: 'Consensus, target price, P/E and market cap; short-interest/earnings expansion planned' },
+  { tool: 'get_macro_calendar()', decision: 'Yes', shortlist: 'Yes', backend: 'Economic calendar adapter; session calendar handled separately' },
+  { tool: 'screen_market(filters)', decision: 'No', shortlist: 'Yes (1..50 rows)', backend: 'BrokerAdapter (quote_stock_screen)' },
+  { tool: 'get_sector_movers()', decision: 'No', shortlist: 'Yes (top US plates)', backend: 'quote_plate_list + quote_stock_quote + quote_plate_stock' },
   { tool: 'run_backtest(symbol, preset)', decision: 'No', shortlist: 'Planned', backend: 'Local 15m/1d bar harness (zero credits)' },
   { tool: 'submit_plan(...)', decision: 'Sole output', shortlist: 'No', backend: 'Pydantic PlanUpdate validator → Risk Engine' },
-  { tool: 'submit_watchlist(...)', decision: 'No', shortlist: 'Planned output', backend: 'Pydantic WatchlistSubmission → StateStore' },
+  { tool: 'submit_watchlist(...)', decision: 'No', shortlist: 'Sole output', backend: 'Pydantic WatchlistSubmission → Reconciler & StateStore' },
 ];
 
 export const RISK_STATES: readonly RiskStateSpec[] = [
@@ -208,8 +208,8 @@ export const VALIDATION_RULES: readonly ValidationRule[] = [
 export const SESSION_WALKTHROUGH: readonly WalkthroughStep[] = [
   {
     time: '08:45 ET',
-    title: 'Planned morning discovery (Lane 1 · SCREEN)',
-    summary: 'Quant ranker narrows ~1,000 liquid US stocks to top 25. Shortlist Agent checks macro calendar, news digest, and run_backtest(), then seeds US.NVDA flat with watch_levels=[142.00, 137.50]. Zero orders sent.',
+    title: 'Morning discovery (Lane 1 · SCREEN)',
+    summary: 'Quant ranker narrows liquid US stocks to top 25. Shortlist Agent checks macro calendar, news digest, and sector movers, then seeds US.NVDA flat with watch_levels=[142.00, 137.50]. Zero orders sent.',
   },
   {
     time: '10:12 ET',
@@ -274,10 +274,10 @@ export const EMPIRICAL_PROBES: readonly EmpiricalProbe[] = [
 export const MODULE_MAP: readonly ModuleStatusRow[] = [
   { pkg: 'drover.core', role: 'StateStore (SQLite WAL), two-tier ingestion, trigger detector, 3-lane scheduler', status: 'implemented · local tests', tone: 'up' },
   { pkg: 'drover.broker', role: 'BrokerAdapter protocol, guarded moomoo MCP client, PKCE OAuth, FakeBroker', status: 'implemented · local tests', tone: 'up' },
-  { pkg: 'drover.agent', role: 'Qoder SDK runtime sandbox, mediated drover MCP tools, PlanUpdate loop', status: 'decision role implemented', tone: 'up' },
+  { pkg: 'drover.agent', role: 'Qoder SDK runtime sandbox, mediated drover MCP tools, Decision & Shortlist roles', status: 'decision & shortlist implemented', tone: 'up' },
   { pkg: 'drover.risk', role: 'Graduated NORMAL / DEFENSIVE / HALTED machine, weight clamping, hysteresis', status: 'implemented · local tests', tone: 'up' },
   { pkg: 'drover.execution', role: 'Urgency-aware limit convergence, ref-idempotent retries, Lane 0 virtual stops', status: 'implemented · local tests', tone: 'up' },
-  { pkg: 'drover.screener', role: 'Two-pass US universe filter, quantitative factor ranker, shortlist seeding', status: 'planned', tone: 'muted' },
+  { pkg: 'drover.screener', role: 'Two-pass US universe filter, quantitative factor ranker, shortlist reconciliation', status: 'implemented · local tests', tone: 'up' },
   { pkg: 'drover.research', role: 'Historical 15m/1d bar backtest harness, ReplayBroker, nightly drift report', status: 'planned', tone: 'muted' },
-  { pkg: 'drover.dashboard', role: 'Terminal frontend and SSE client implemented; FastAPI stream and recorded replay planned', status: 'UI only · backend planned', tone: 'accent' },
+  { pkg: 'drover.dashboard', role: 'Read-only FastAPI SSE backend and Quant Terminal frontend; recorded-session replay planned', status: 'live SSE built · replay planned', tone: 'accent' },
 ];

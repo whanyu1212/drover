@@ -37,7 +37,7 @@ const toc = [
     <p class="ed-p">
       Python tool handlers strip raw HTML from news payloads, wrap external prose in <span class="ed-mono">&lt;untrusted_market_text&gt;</span> tags, and serve cached SQLite context with broker fallback for missing or stale market data, depth, news, fundamentals and calendar reads. Tool latency has not been benchmarked.
     </p>
-    <p class="ed-p">The Decision role and its five read tools are implemented. The Shortlist role, screening, sector-mover, backtest and watchlist-submission tools are planned.</p>
+    <p class="ed-p">The Decision role (five read tools + <span class="ed-mono">submit_plan</span>) and Shortlist role (six read tools + <span class="ed-mono">submit_watchlist</span>) are implemented. Local <span class="ed-mono">run_backtest</span> remains planned.</p>
     <div class="ed-ledger">
       <div class="ed-table-wrap">
         <table class="ed-table">
@@ -180,7 +180,7 @@ const toc = [
 
   <section id="walkthrough" class="ed-section">
     <h2 class="ed-h2">Illustrative Target Session (<span class="ed-mono">$1,000,000</span> Book)</h2>
-    <p class="ed-p">This example combines implemented execution behavior with planned discovery. It is not a recorded session or performance result; quantities, prices and timing are illustrative.</p>
+    <p class="ed-p">This example illustrates implemented discovery and execution behavior. It is not a recorded session or performance result; quantities, prices and timing are illustrative.</p>
     <ol class="ed-steps">
       {SESSION_WALKTHROUGH.map((step) => (
         <li class="ed-step-item">

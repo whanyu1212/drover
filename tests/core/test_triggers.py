@@ -334,8 +334,15 @@ async def test_news_primes_then_emits_once_per_batch_and_survives_errors(
 
     # Polling before 180s interval is skipped; transient transport error at 180s does not crash.
     assert await detector.poll_news(("US.NVDA",), at=T0 + timedelta(seconds=60)) == []
+    # Incremental priming of a newly discovered symbol keeps the existing poll schedule intact.
+    broker.set_news(
+        "US.AMD",
+        [NewsDigestItem(title="Old AMD item", source="Wire", published_at=T0 - timedelta(hours=1))],
+    )
+    await detector.prime_news(("US.AMD",), at=T0 + timedelta(seconds=120))
+    assert store.pending_triggers("US.AMD") == []
     broker.fail_next = True
-    assert await detector.poll_news(("US.NVDA",), at=T0 + timedelta(minutes=3)) == []
+    assert await detector.poll_news(("US.NVDA", "US.AMD"), at=T0 + timedelta(minutes=3)) == []
 
     broker.set_news(
         "US.NVDA",
@@ -374,3 +381,38 @@ async def test_news_primes_then_emits_once_per_batch_and_survives_errors(
     broker.auth_fail = True
     with pytest.raises(BrokerAuthError):
         await detector.poll_news(("US.NVDA",), at=T0 + timedelta(minutes=12))
+
+
+async def test_prime_quotes_preserves_existing_live_level_state(
+    env: tuple[FakeBroker, StateStore, TriggerDetector],
+) -> None:
+    _, store, detector = env
+    store.replace_watchlist(
+        [
+            WatchlistEntry(
+                symbol="US.AMD",
+                thesis="Breakout.",
+                watch_levels=(150.0,),
+                screen_score=0.9,
+            )
+        ],
+        updated_at=T0,
+    )
+    tradable = ("US.AMD",)
+
+    assert await detector.on_quotes([_quote("US.AMD", 149.5, T0)], tradable, at=T0) == []
+    first = await detector.on_quotes(
+        [_quote("US.AMD", 150.2, T0 + timedelta(seconds=5))],
+        tradable,
+        at=T0 + timedelta(seconds=5),
+    )
+    assert len(first) == 1
+
+    # Delayed post-screen prime with an older quote must not re-arm the already-disarmed level.
+    await detector.prime_quotes([_quote("US.AMD", 149.5, T0)], tradable)
+    dup = await detector.on_quotes(
+        [_quote("US.AMD", 150.4, T0 + timedelta(seconds=10))],
+        tradable,
+        at=T0 + timedelta(seconds=10),
+    )
+    assert dup == []

@@ -11,6 +11,7 @@ from drover.core.models import (
     CashBalance,
     FundamentalsDigest,
     MacroEvent,
+    MarketSnapshot,
     NewsDigestItem,
     Order,
     OrderBookSnapshot,
@@ -19,6 +20,14 @@ from drover.core.models import (
     OrderStatus,
     Position,
     Quote,
+    ScreenedStock,
+    ScreenFilter,
+    ScreenSortField,
+    SectorMover,
+)
+
+_REGIME_SYMBOLS = frozenset(
+    {"US.SPY", "US.QQQ", "US.IWM", "US.TLT", "US.XLK", "US.XLF", "US.XLE", "US.SOXX"}
 )
 
 
@@ -42,6 +51,9 @@ class FakeBroker:
         self._news: dict[str, list[NewsDigestItem]] = {}
         self._fundamentals: dict[str, FundamentalsDigest] = {}
         self._calendar: list[MacroEvent] = []
+        self._screened: list[ScreenedStock] | None = None
+        self._snapshots: dict[str, MarketSnapshot] = {}
+        self._sector_movers: list[SectorMover] = []
         self._orders: dict[str, Order] = {}
         self._positions: dict[str, Position] = {}
         self._order_ids = (str(n) for n in itertools.count(1))
@@ -63,6 +75,16 @@ class FakeBroker:
 
     def set_macro_calendar(self, events: Sequence[MacroEvent]) -> None:
         self._calendar = list(events)
+
+    def set_screened_stocks(self, stocks: Sequence[ScreenedStock]) -> None:
+        self._screened = list(stocks)
+
+    def set_market_snapshots(self, snapshots: Sequence[MarketSnapshot]) -> None:
+        for snap in snapshots:
+            self._snapshots[snap.symbol] = snap
+
+    def set_sector_movers(self, movers: Sequence[SectorMover]) -> None:
+        self._sector_movers = list(movers)
 
     def fill(self, order_id: str, qty: int, price: float) -> None:
         """Fill `qty` more shares of a resting order at `price`."""
@@ -160,6 +182,121 @@ class FakeBroker:
     async def find_order(self, ref: str, since: datetime) -> Order | None:
         return next((o for o in await self.list_orders(since) if o.ref == ref), None)
 
+    async def screen_stocks(self, filters: ScreenFilter | None = None) -> list[ScreenedStock]:
+        criteria = filters or ScreenFilter()
+        pool = (
+            list(self._screened)
+            if self._screened is not None
+            else [self._quote_to_screened(q, criteria) for q in self._quotes.values()]
+        )
+        filtered = [
+            stock
+            for stock in pool
+            if stock is not None
+            and stock.last_price >= criteria.min_price
+            and (criteria.max_price is None or stock.last_price <= criteria.max_price)
+            and stock.market_cap >= criteria.min_market_cap
+            and (criteria.max_market_cap is None or stock.market_cap <= criteria.max_market_cap)
+            and stock.avg_turnover_20d >= criteria.min_avg_turnover_20d
+            and (
+                criteria.min_change_1d_pct is None
+                or stock.change_1d_pct >= criteria.min_change_1d_pct
+            )
+            and (
+                criteria.max_change_1d_pct is None
+                or stock.change_1d_pct <= criteria.max_change_1d_pct
+            )
+            and (
+                criteria.min_amplitude_1d_pct is None
+                or stock.amplitude_1d_pct >= criteria.min_amplitude_1d_pct
+            )
+        ]
+        filtered.sort(key=lambda s: _screen_sort_key(s, criteria.sort_by))
+        return filtered[: criteria.limit]
+
+    async def get_market_snapshots(self, symbols: Sequence[str]) -> list[MarketSnapshot]:
+        snapshots: list[MarketSnapshot] = []
+        for symbol in dict.fromkeys(symbols):
+            if symbol in self._snapshots:
+                snapshots.append(self._snapshots[symbol])
+                continue
+            quote = self._quotes.get(symbol)
+            if quote is not None:
+                fund = self._fundamentals.get(symbol)
+                amp_pct = (
+                    ((quote.high - quote.low) / quote.prev_close) * 100.0
+                    if quote.prev_close > 0
+                    else 0.0
+                )
+                snapshots.append(
+                    MarketSnapshot(
+                        symbol=quote.symbol,
+                        name=quote.symbol.removeprefix("US."),
+                        last_price=quote.last_price,
+                        prev_close=quote.prev_close,
+                        open=quote.open,
+                        high=quote.high,
+                        low=quote.low,
+                        volume=quote.volume,
+                        turnover=quote.last_price * quote.volume,
+                        amplitude_pct=max(0.0, amp_pct),
+                        volume_ratio=1.5 if quote.volume > 0 else 0.0,
+                        market_cap=fund.market_cap if fund else None,
+                        pe_ttm=fund.pe_ttm if fund else None,
+                    )
+                )
+        return snapshots
+
+    async def get_sector_movers(
+        self, limit: int = 8, leaders_per_sector: int = 3, *, pre_market: bool = False
+    ) -> list[SectorMover]:
+        del pre_market
+        if not 1 <= limit <= 25:
+            raise ValueError(f"limit must be 1 to 25, got {limit}")
+        if not 0 <= leaders_per_sector <= 10:
+            raise ValueError(f"leaders_per_sector must be 0 to 10, got {leaders_per_sector}")
+        ordered = sorted(
+            self._sector_movers,
+            key=lambda m: (-abs(m.change_pct), -m.turnover, m.plate_code),
+        )
+        return [
+            m.model_copy(update={"leaders": m.leaders[:leaders_per_sector]})
+            for m in ordered[:limit]
+        ]
+
+    def _quote_to_screened(self, quote: Quote, criteria: ScreenFilter) -> ScreenedStock | None:
+        if not quote.symbol.startswith("US.") or quote.symbol in _REGIME_SYMBOLS:
+            return None
+        if quote.last_price <= 0:
+            return None
+        change_1d = (
+            ((quote.last_price / quote.prev_close) - 1.0) * 100.0 if quote.prev_close > 0 else 0.0
+        )
+        amplitude_1d = (
+            ((quote.high - quote.low) / quote.prev_close) * 100.0 if quote.prev_close > 0 else 0.0
+        )
+        turnover_1d = max(0.0, quote.last_price * quote.volume)
+        fund = self._fundamentals.get(quote.symbol)
+        market_cap = (
+            fund.market_cap
+            if fund is not None and fund.market_cap is not None
+            else max(2_000_000_000.0, criteria.min_market_cap)
+        )
+        avg_turnover_20d = (
+            max(turnover_1d, criteria.min_avg_turnover_20d) if turnover_1d > 0 else 0.0
+        )
+        return ScreenedStock(
+            symbol=quote.symbol,
+            name=quote.symbol.removeprefix("US."),
+            last_price=quote.last_price,
+            market_cap=market_cap,
+            change_1d_pct=change_1d,
+            change_20d_pct=change_1d,
+            amplitude_1d_pct=max(0.0, amplitude_1d),
+            turnover_1d=turnover_1d,
+            avg_turnover_20d=avg_turnover_20d,
+        )
+
     def _apply_to_position(self, symbol: str, signed_qty: int, price: float) -> None:
         current = self._positions.get(symbol)
         old_qty = current.qty if current else 0
@@ -176,3 +313,15 @@ class FakeBroker:
         self._positions[symbol] = Position(
             symbol=symbol, qty=new_qty, avg_cost=avg_cost, market_value=new_qty * price
         )
+
+
+def _screen_sort_key(stock: ScreenedStock, sort_by: ScreenSortField) -> tuple[float, str]:
+    metric = {
+        ScreenSortField.TURNOVER_1D: -stock.turnover_1d,
+        ScreenSortField.ABS_CHANGE_1D: -abs(stock.change_1d_pct),
+        ScreenSortField.CHANGE_1D: -stock.change_1d_pct,
+        ScreenSortField.CHANGE_20D: -stock.change_20d_pct,
+        ScreenSortField.AMPLITUDE_1D: -stock.amplitude_1d_pct,
+        ScreenSortField.MARKET_CAP: -stock.market_cap,
+    }[sort_by]
+    return (metric, stock.symbol)

@@ -33,6 +33,7 @@ async def main(
     watchlist: list[str],
     config_path: Path | None,
     seconds: float | None,
+    fixed_watchlist: bool,
 ) -> None:
     qoder_token = os.environ.pop("QODER_PERSONAL_ACCESS_TOKEN", "")
     if not qoder_token:
@@ -50,13 +51,15 @@ async def main(
             ingestor=ingestor,
             decision_runner=qoder_decision_runner(qoder_token),
             risk_config=risk_config,
+            enable_discovery=not fixed_watchlist,
         )
         fills = await core.startup()
         logger.info(
-            "core started: account=%s, config=%s, watchlist=%s, rebuild_fills=%d",
+            "core started: account=%s, config=%s, discovery=%s, watchlist=%s, rebuild_fills=%d",
             account_id,
             risk_config.config_hash(),
-            watchlist,
+            not fixed_watchlist,
+            ingestor.tradable_symbols(),
             len(fills),
         )
 
@@ -80,6 +83,11 @@ if __name__ == "__main__":
     parser.add_argument("--watchlist", default="US.NVDA,US.AAPL,US.MSFT,US.AMZN")
     parser.add_argument("--config", type=Path, default=None, help="optional strategy_config JSON")
     parser.add_argument("--seconds", type=float, default=None, help="optional bounded run length")
+    parser.add_argument(
+        "--fixed-watchlist",
+        action="store_true",
+        help="disable scheduled SCREEN discovery and trade only --watchlist",
+    )
     args = parser.parse_args()
     logging.basicConfig(
         level=logging.INFO,
@@ -88,4 +96,6 @@ if __name__ == "__main__":
     for noisy in ("httpx", "mcp", "qoder_agent_sdk"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
     symbols = [s.strip() for s in args.watchlist.split(",") if s.strip()]
-    asyncio.run(main(args.account, args.db, symbols, args.config, args.seconds))
+    asyncio.run(
+        main(args.account, args.db, symbols, args.config, args.seconds, args.fixed_watchlist)
+    )

@@ -44,6 +44,7 @@ from drover.execution.executor import OrderExecutor
 from drover.execution.reflex import Lane0Runner, record_fill_triggers
 from drover.risk.config import DEFAULT_RISK_CONFIG, RiskConfig
 from drover.risk.engine import PlanVerdict, RiskEngine
+from drover.screener import DEFAULT_SCREENER_CONFIG, DiscoveryService, ScreenerConfig
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +53,7 @@ HEARTBEAT_EVERY = timedelta(seconds=60)
 _CONTEXT_INTRADAY_BARS = 52
 _CONTEXT_DAILY_BARS = 65
 _DAILY_REFRESH_COOLDOWN = timedelta(minutes=5)
+_MAX_SCREEN_BROKER_RETRIES = 3
 
 NYSE_HOLIDAYS_2026: frozenset[date] = frozenset(
     {
@@ -92,7 +94,7 @@ _URGENT_LANE2 = frozenset({TriggerType.STOP_EXIT, TriggerType.FILL})
 _HIGH_ROUTINE = frozenset({TriggerType.PRICE_BREAK, TriggerType.NEWS, TriggerType.VOL_SPIKE})
 
 type DecisionRunner = Callable[[AgentRole, str, Sequence[SdkMcpTool[Any]]], Awaitable[AgentRun]]
-type ScreenHandler = Callable[[PendingTrigger], Awaitable[None]]
+type ScreenHandler = Callable[[PendingTrigger], Awaitable[Any]]
 
 
 @contextlib.asynccontextmanager
@@ -250,7 +252,9 @@ class ThreeLaneScheduler:
                 lane1,
                 key=lambda t: (_LANE1_PRIORITY.get(t.type, 9), t.ts, t.trigger_id or 0),
             )
-            return 0.0 if lead.type is TriggerType.SCREEN else backoff
+            if lead.type is TriggerType.SCREEN:
+                return backoff if self._screen_handler is not None else 0.0
+            return backoff
         if any(t.type in _URGENT_LANE2 for t in pending):
             return backoff
         waits: list[float] = []
@@ -366,26 +370,59 @@ class ThreeLaneScheduler:
             key=lambda t: (_LANE1_PRIORITY.get(t.type, 9), t.ts, t.trigger_id or 0),
         )
         phase = lead.details.get("phase")
-        batch = [t for t in lane1 if t.type is lead.type and t.details.get("phase") == phase]
+        bootstrap = bool(lead.details.get("bootstrap"))
+        batch = [
+            t
+            for t in lane1
+            if t.type is lead.type
+            and t.details.get("phase") == phase
+            and bool(t.details.get("bootstrap")) == bootstrap
+        ]
         consumed_ids = [t.trigger_id for t in batch if t.trigger_id is not None]
 
         if lead.type is TriggerType.SCREEN:
-            await self._run_screen(lead, consumed_ids)
-            return True
+            return await self._run_screen(lead, consumed_ids, at=at)
         return await self._run_lane1_review(lead, consumed_ids, at=at)
 
-    async def _run_screen(self, lead: PendingTrigger, consumed_ids: list[int]) -> None:
+    async def _run_screen(
+        self, lead: PendingTrigger, consumed_ids: list[int], *, at: datetime
+    ) -> bool:
+        if self._screen_handler is not None and self.in_retry_backoff(at):
+            return False
         if self._screen_handler is not None:
             try:
                 await self._screen_handler(lead)
             except (BrokerAuthError, asyncio.CancelledError):
                 raise
+            except BrokerError:
+                self._note_runner_failure(at)
+                await asyncio.to_thread(
+                    self._store.record_lane_activity, 1, "screening", "failed", self._clock()
+                )
+                if self._consecutive_failures < _MAX_SCREEN_BROKER_RETRIES:
+                    logger.warning(
+                        "SCREEN transient broker error (attempt %d/%d); backing off",
+                        self._consecutive_failures,
+                        _MAX_SCREEN_BROKER_RETRIES,
+                        exc_info=True,
+                    )
+                    return False
+                logger.exception(
+                    "SCREEN failed after %d broker retries; keeping previous watchlist intact",
+                    _MAX_SCREEN_BROKER_RETRIES,
+                )
+                self._consecutive_failures = 0
+                self._retry_not_before = None
             except Exception:
                 await asyncio.to_thread(
                     self._store.record_lane_activity, 1, "screening", "failed", self._clock()
                 )
                 logger.exception("SCREEN failed; keeping previous watchlist and SymbolPlans intact")
+            else:
+                self._consecutive_failures = 0
+                self._retry_not_before = None
         await asyncio.to_thread(self._store.consume_triggers, consumed_ids)
+        return True
 
     async def _run_lane1_review(
         self,
@@ -941,6 +978,7 @@ class DroverCore:
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         on_heartbeat: Callable[[datetime], Awaitable[None]] | None = None,
         has_screen_handler: bool = False,
+        enable_discovery: bool = False,
     ) -> None:
         self._store = store
         self._broker = broker
@@ -955,6 +993,7 @@ class DroverCore:
         self._clock = clock
         self._on_heartbeat = on_heartbeat
         self._has_screen_handler = has_screen_handler
+        self._enable_discovery = enable_discovery
         self._session_lock = asyncio.Lock()
         self._wake_event = asyncio.Event()
 
@@ -971,6 +1010,8 @@ class DroverCore:
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         screen_handler: ScreenHandler | None = None,
         on_heartbeat: Callable[[datetime], Awaitable[None]] | None = None,
+        enable_discovery: bool = False,
+        screener_config: ScreenerConfig = DEFAULT_SCREENER_CONFIG,
     ) -> "DroverCore":
         """Assemble the full v1.0 deterministic core + mediated scheduler stack."""
         execution_lock = asyncio.Lock()
@@ -978,6 +1019,20 @@ class DroverCore:
         executor = OrderExecutor(broker, store, risk_config)
         lane0 = Lane0Runner(store, risk, executor)
         detector = TriggerDetector(store, broker, trigger_config)
+        toolbox = ContextToolbox(store, broker, clock=clock)
+        if screen_handler is None and enable_discovery:
+            discovery = DiscoveryService(
+                store=store,
+                broker=broker,
+                ingestor=ingestor,
+                detector=detector,
+                agent_runner=decision_runner,
+                execution_lock=execution_lock,
+                toolbox=toolbox,
+                config=screener_config,
+                clock=clock,
+            )
+            screen_handler = discovery.run_screen
         scheduler = ThreeLaneScheduler(
             store,
             broker,
@@ -990,6 +1045,7 @@ class DroverCore:
             cooldown_s=trigger_config.cooldown_s,
             execution_lock=execution_lock,
             screen_handler=screen_handler,
+            toolbox=toolbox,
         )
         return cls(
             store=store,
@@ -1004,6 +1060,7 @@ class DroverCore:
             clock=clock,
             on_heartbeat=on_heartbeat,
             has_screen_handler=screen_handler is not None,
+            enable_discovery=enable_discovery,
         )
 
     @property
@@ -1023,6 +1080,11 @@ class DroverCore:
     async def _startup(self) -> list[Any]:
         """Rebuild broker state into SQLite, initialize risk mode and prime news baselines."""
         now = self._clock()
+        persisted_watchlist = (
+            await asyncio.to_thread(self._store.watchlist) if self._enable_discovery else []
+        )
+        if persisted_watchlist:
+            self._ingestor.set_watchlist([entry.symbol for entry in persisted_watchlist])
         fills = await self._ingestor.rebuild()
         if fills:
             await record_fill_triggers(self._store, fills)
@@ -1030,6 +1092,29 @@ class DroverCore:
         tradable = self._ingestor.tradable_symbols()
         await self._detector.prime_quotes(await asyncio.to_thread(self._store.quotes), tradable)
         await self._detector.prime_news(tradable, at=now)
+        if self._enable_discovery and is_trading_day(now):
+            ny_now = now.astimezone(NEW_YORK)
+            if time(10, 45) <= ny_now.time() < _PRE_CLOSE_START:
+                watchlist_at = await asyncio.to_thread(self._store.watchlist_updated_at)
+                fresh_today = (
+                    bool(persisted_watchlist)
+                    and watchlist_at is not None
+                    and watchlist_at.astimezone(NEW_YORK).date() == ny_now.date()
+                )
+                if not fresh_today:
+                    day_start_utc = datetime.combine(
+                        ny_now.date(), time(0, 0), tzinfo=NEW_YORK
+                    ).astimezone(UTC)
+                    await asyncio.to_thread(
+                        self._store.enqueue_session_trigger,
+                        "screen_bootstrap",
+                        PendingTrigger(
+                            type=TriggerType.SCREEN,
+                            ts=now,
+                            details={"phase": "post_open", "bootstrap": True},
+                        ),
+                        since_utc=day_start_utc,
+                    )
         await self._maybe_heartbeat(now)
         return fills
 

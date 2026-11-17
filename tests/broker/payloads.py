@@ -193,12 +193,178 @@ MARKET_SNAPSHOT: dict[str, Any] = {
         "snapshot_list": [
             {
                 "code": "US.AAPL",
+                "name": "Apple",
+                "last_price": 356.27,
+                "prev_close_price": 354.88,
+                "open_price": 357.96,
+                "high_price": 360.83,
+                "low_price": 355.75,
+                "volume": 40027467,
+                "turnover": 14_290_000_000.0,
+                "amplitude": 1.43,
+                "volume_ratio": 1.32,
+                "turnover_rate": 0.28,
                 "pe_ttm_ratio": 39.673,
                 "total_market_val": 5_177_380_481_140,
+                "sec_status": "NORMAL",
+                "suspension": False,
+                "equity_valid": True,
+                "pre_price": 358.10,
+                "pre_change_rate": 0.907,
+                "pre_high_price": 359.0,
+                "pre_low_price": 356.5,
+                "pre_turnover": 120_000_000.0,
+                "pre_amplitude": 0.70,
+                "pre_volume": 335_000,
             }
         ]
     },
 }
+
+PLATE_LIST: dict[str, Any] = {
+    "ret_code": 0,
+    "ret_msg": "success",
+    "data": {
+        "plate_list": [
+            {"code": "US.LIST2431", "plate_id": "LIST2431", "plate_name": "Internet Retail"},
+            {"code": "US.LIST2511", "plate_id": "LIST2511", "plate_name": "Real Estate"},
+        ]
+    },
+}
+
+PLATE_QUOTES: dict[str, Any] = {
+    "ret_code": 0,
+    "ret_msg": "success",
+    "data": {
+        "quote_list": [
+            {
+                "code": "US.LIST2511",
+                "name": "Real Estate",
+                "data_time": 1794862800000,
+                "last_price": 665.94,
+                "prev_close_price": 668.41,
+                "open_price": 670.01,
+                "high_price": 674.06,
+                "low_price": 665.83,
+                "volume": 2030235,
+                "turnover": 57_360_581,
+                "amplitude": 1.23,
+            },
+            {
+                "code": "US.LIST2431",
+                "name": "Internet Retail",
+                "data_time": 1794862800000,
+                "last_price": 918.0,
+                "prev_close_price": 900.0,
+                "open_price": 902.0,
+                "high_price": 920.0,
+                "low_price": 901.0,
+                "volume": 50_000_000,
+                "turnover": 9_500_000_000,
+                "amplitude": 2.11,
+            },
+        ]
+    },
+}
+
+PLATE_STOCK: dict[str, Any] = {
+    "ret_code": 0,
+    "ret_msg": "success",
+    "data": {
+        "stock_list": [
+            {"code": "US.LIST_ETF", "stock_name": "Retail ETF", "stock_type": "ETF"},
+            {"code": "AMZN", "stock_name": "Amazon", "stock_type": "STOCK"},
+            {"code": "US.BABA", "stock_name": "Alibaba", "stock_type": "STOCK"},
+            {"code": "US.SE", "stock_name": "Sea", "stock_type": "STOCK"},
+        ]
+    },
+    "pagination": {"has_more": False, "next_key": "-1", "total": 4},
+}
+
+
+def stock_screen_item(
+    code: str = "US.NVDA",
+    name: str = "NVIDIA",
+    *,
+    last_price_milli: str = "156140",
+    mktcap_milli: str = "3762974000000000",
+    chg_1d_milli: str = "-4120",
+    chg_20d_milli: str | None = "-28075",
+    amp_1d_milli: str = "5029",
+    turnover_1d_milli: str = "52655360927000",
+    turnover_20d_sum_milli: str = "799872280897000",
+) -> dict[str, Any]:
+    results: list[dict[str, Any]] = [
+        {
+            "basic_property_result": {
+                "property": {"name": 1102},
+                "res": {"result_type": 3, "sval": name},
+                "value": name,
+            }
+        },
+        {
+            "simple_property_result": {
+                "value": last_price_milli,
+                "property": {"name": 2201},
+                "res": {"result_type": 2, "ival": last_price_milli},
+            }
+        },
+        {
+            "simple_property_result": {
+                "value": mktcap_milli,
+                "property": {"name": 2301},
+                "res": {"result_type": 2, "ival": mktcap_milli},
+            }
+        },
+        {
+            "cumulative_property_result": {
+                "value": chg_1d_milli,
+                "property": {"name": 3102, "days": 1, "period_average": 0},
+                "res": {"result_type": 2, "ival": chg_1d_milli},
+            }
+        },
+        {
+            "cumulative_property_result": {
+                "value": chg_20d_milli,
+                "property": {"name": 3102, "days": 20, "period_average": 0},
+                "res": {"result_type": 2, "ival": chg_20d_milli},
+            }
+        },
+        {
+            "cumulative_property_result": {
+                "value": amp_1d_milli,
+                "property": {"name": 3103, "days": 1, "period_average": 0},
+                "res": {"result_type": 2, "ival": amp_1d_milli},
+            }
+        },
+        {
+            "cumulative_property_result": {
+                "value": turnover_1d_milli,
+                "property": {"name": 3105, "days": 1, "period_average": 0},
+                "res": {"result_type": 2, "ival": turnover_1d_milli},
+            }
+        },
+        {
+            "cumulative_property_result": {
+                "value": turnover_20d_sum_milli,
+                "property": {"name": 3105, "days": 20, "period_average": 1},
+                "res": {"result_type": 2, "ival": turnover_20d_sum_milli},
+            }
+        },
+    ]
+    return {"code": code, "name": name, "results": results}
+
+
+def stock_screen_page(
+    items: list[dict[str, Any]], *, has_more: bool = False, next_key: str = "-1"
+) -> dict[str, Any]:
+    return {
+        "ret_code": 0,
+        "ret_msg": "success",
+        "data": {"items": items},
+        "pagination": {"has_more": has_more, "next_key": next_key, "total": len(items)},
+    }
+
 
 ANALYST_CONSENSUS: dict[str, Any] = {
     "ret_code": 0,

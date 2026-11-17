@@ -37,6 +37,7 @@ from drover.core.models import (
     CashBalance,
     FundamentalsDigest,
     MacroEvent,
+    MarketSnapshot,
     NewsDigestItem,
     Order,
     OrderBookSnapshot,
@@ -45,6 +46,10 @@ from drover.core.models import (
     OrderStatus,
     Position,
     Quote,
+    ScreenedStock,
+    ScreenFilter,
+    ScreenSortField,
+    SectorMover,
 )
 
 logger = logging.getLogger(__name__)
@@ -78,8 +83,50 @@ _MAX_BOOK_DEPTH = 60
 _MAX_NEWS_LIMIT = 50
 _MAX_CALENDAR_LIMIT = 20
 _MAX_SUMMARY_CHARS = 250
+_MAX_SCREEN_PAGE = 300
+_MAX_BATCH_CODES = 400
+_SCREEN_SCALE = 1000.0
+_SCREEN_AVG_DAYS = 20
 # How far back to look for an order whose placement failed in transit.
 _LOOKUP_WINDOW = timedelta(minutes=10)
+
+_SCREEN_RETRIEVE_QUERIES: tuple[dict[str, Any], ...] = (
+    {"basic_property": {"name": 1102}},
+    {"simple_property": {"name": 2201}},
+    {"simple_property": {"name": 2301}},
+    {"cumulative_property": {"name": 3102, "days": 1, "period_average": False}},
+    {"cumulative_property": {"name": 3102, "days": 20, "period_average": False}},
+    {"cumulative_property": {"name": 3103, "days": 1, "period_average": False}},
+    {"cumulative_property": {"name": 3105, "days": 1, "period_average": False}},
+    {"cumulative_property": {"name": 3105, "days": 20, "period_average": True}},
+)
+
+_SCREEN_SORT_MAP: dict[ScreenSortField, dict[str, Any]] = {
+    ScreenSortField.TURNOVER_1D: {
+        "direction": 2,
+        "cumulative_property": {"name": 3105, "days": 1, "period_average": False},
+    },
+    ScreenSortField.ABS_CHANGE_1D: {
+        "direction": 4,
+        "cumulative_property": {"name": 3102, "days": 1, "period_average": False},
+    },
+    ScreenSortField.CHANGE_1D: {
+        "direction": 2,
+        "cumulative_property": {"name": 3102, "days": 1, "period_average": False},
+    },
+    ScreenSortField.CHANGE_20D: {
+        "direction": 2,
+        "cumulative_property": {"name": 3102, "days": 20, "period_average": False},
+    },
+    ScreenSortField.AMPLITUDE_1D: {
+        "direction": 2,
+        "cumulative_property": {"name": 3103, "days": 1, "period_average": False},
+    },
+    ScreenSortField.MARKET_CAP: {
+        "direction": 2,
+        "simple_property": {"name": 2301},
+    },
+}
 
 
 class _HtmlStripper(HTMLParser):
@@ -204,6 +251,130 @@ class MoomooBroker:
         return [
             _parse_macro_event(item) for item in _data_list(payload, "quote_economic_calendar_hot")
         ]
+
+    async def screen_stocks(self, filters: ScreenFilter | None = None) -> list[ScreenedStock]:
+        criteria = filters or ScreenFilter()
+        queries = _build_screen_queries(criteria)
+        sort_spec = _SCREEN_SORT_MAP[criteria.sort_by]
+        collected: list[ScreenedStock] = []
+        next_key = ""
+        while len(collected) < criteria.limit:
+            page_limit = min(_MAX_SCREEN_PAGE, criteria.limit - len(collected))
+            args: dict[str, Any] = {
+                "screen_queries": queries,
+                "retrieve_queries": list(_SCREEN_RETRIEVE_QUERIES),
+                "sort": sort_spec,
+                "limit": page_limit,
+            }
+            if next_key:
+                args["next_key"] = next_key
+            payload = await self._tools.call("quote_stock_screen", args)
+            items = _items(payload, "quote_stock_screen", "items")
+            for item in items:
+                parsed = _parse_screened_stock(item)
+                if parsed is not None:
+                    collected.append(parsed)
+                    if len(collected) >= criteria.limit:
+                        break
+            pagination: Mapping[str, Any] = payload.get("pagination") or {}
+            next_key = str(pagination.get("next_key") or "")
+            if not pagination.get("has_more") or not items or next_key in ("", "0", "-1"):
+                break
+        return collected
+
+    async def get_market_snapshots(self, symbols: Sequence[str]) -> list[MarketSnapshot]:
+        unique = list(dict.fromkeys(symbols))
+        snapshots: list[MarketSnapshot] = []
+        for idx in range(0, len(unique), _MAX_BATCH_CODES):
+            batch = unique[idx : idx + _MAX_BATCH_CODES]
+            payload = await self._tools.call("quote_market_snapshot", {"code_list": batch})
+            items = _items(payload, "quote_market_snapshot", "snapshot_list")
+            snapshots.extend(_parse_market_snapshot(item) for item in items)
+        return snapshots
+
+    async def get_sector_movers(
+        self,
+        limit: int = 8,
+        leaders_per_sector: int = 3,
+        *,
+        pre_market: bool = False,
+    ) -> list[SectorMover]:
+        if not 1 <= limit <= 25:
+            raise ValueError(f"limit must be 1 to 25, got {limit}")
+        if not 0 <= leaders_per_sector <= 10:
+            raise ValueError(f"leaders_per_sector must be 0 to 10, got {leaders_per_sector}")
+
+        plates_payload = await self._tools.call(
+            "quote_plate_list", {"market": "US", "plate_class": "INDUSTRY"}
+        )
+        plates = _items(plates_payload, "quote_plate_list", "plate_list")
+        if not plates:
+            return []
+
+        plate_names: dict[str, str] = {}
+        for plate in plates:
+            code = str(_field(plate, "code"))
+            plate_names[code] = str(plate.get("plate_name") or code)
+
+        plate_codes = list(plate_names)
+        ranked_plates: list[tuple[str, str, float, float, float]] = []
+        for idx in range(0, len(plate_codes), _MAX_BATCH_CODES):
+            batch = plate_codes[idx : idx + _MAX_BATCH_CODES]
+            quote_payload = await self._tools.call("quote_stock_quote", {"code_list": batch})
+            for item in _items(quote_payload, "quote_stock_quote", "quote_list"):
+                code = str(_field(item, "code"))
+                last_price = _opt_float(item.get("last_price"))
+                prev_close = _opt_float(item.get("prev_close_price"))
+                if prev_close is None or last_price is None:
+                    continue
+                change_pct = (last_price / prev_close - 1.0) * 100.0
+                turnover = max(0.0, float(item.get("turnover") or 0.0))
+                amplitude = max(0.0, float(item.get("amplitude") or 0.0))
+                ranked_plates.append(
+                    (code, plate_names.get(code, code), change_pct, turnover, amplitude)
+                )
+
+        ranked_plates.sort(key=lambda row: (-abs(row[2]), -row[3], row[0]))
+        movers: list[SectorMover] = []
+        for code, name, change_pct, turnover, amplitude in ranked_plates[:limit]:
+            leaders: tuple[str, ...] = ()
+            if leaders_per_sector > 0:
+                leaders = await self._fetch_plate_leaders(
+                    code, leaders_per_sector, pre_market=pre_market
+                )
+            movers.append(
+                SectorMover(
+                    plate_code=code,
+                    plate_name=name,
+                    change_pct=round(change_pct, 4),
+                    turnover=turnover,
+                    amplitude_pct=amplitude,
+                    leaders=leaders,
+                )
+            )
+        return movers
+
+    async def _fetch_plate_leaders(
+        self, plate_code: str, limit: int, *, pre_market: bool
+    ) -> tuple[str, ...]:
+        payload = await self._tools.call(
+            "quote_plate_stock",
+            {
+                "plate_code": plate_code,
+                "sort_field": "PRE_TURNOVER" if pre_market else "TURNOVER",
+                "price_type": "BEFORE" if pre_market else "NORMAL",
+                "ascend": False,
+                "limit": max(limit * 2, 6),
+            },
+        )
+        leaders: list[str] = []
+        for item in _items(payload, "quote_plate_stock", "stock_list"):
+            if item.get("stock_type") != "STOCK":
+                continue
+            leaders.append(_normalise_symbol(str(_field(item, "code")), 2))
+            if len(leaders) >= limit:
+                break
+        return tuple(leaders)
 
     async def get_cash(self) -> CashBalance:
         self._require_verified()
@@ -535,4 +706,198 @@ def _parse_position(item: Mapping[str, Any]) -> Position:
         qty=_whole(_field(item, "qty"), "qty"),
         avg_cost=float(_field(item, "cost_price")),
         market_value=float(_field(item, "market_val")),
+    )
+
+
+def _range_query(
+    prop: dict[str, Any],
+    *,
+    lower: int | None = None,
+    upper: int | None = None,
+    kind: str,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {"property": prop}
+    if lower is not None:
+        body["lower"] = {"value": lower, "includes": True}
+    if upper is not None:
+        body["upper"] = {"value": upper, "includes": True}
+    return {kind: body}
+
+
+def _build_screen_queries(filters: ScreenFilter) -> list[dict[str, Any]]:
+    queries: list[dict[str, Any]] = [
+        {"simple_field_query": {"simple_field": 1, "screen_value_list": [2]}},
+        _range_query(
+            {"name": 2201},
+            lower=round(filters.min_price * _SCREEN_SCALE),
+            upper=round(filters.max_price * _SCREEN_SCALE)
+            if filters.max_price is not None
+            else None,
+            kind="simple_property_query",
+        ),
+    ]
+    if filters.min_market_cap > 0 or filters.max_market_cap is not None:
+        queries.append(
+            _range_query(
+                {"name": 2301},
+                lower=round(filters.min_market_cap * _SCREEN_SCALE)
+                if filters.min_market_cap > 0
+                else None,
+                upper=round(filters.max_market_cap * _SCREEN_SCALE)
+                if filters.max_market_cap is not None
+                else None,
+                kind="simple_property_query",
+            )
+        )
+    if filters.min_avg_turnover_20d > 0:
+        # moomoo returns and filters the 20-day cumulative sum on property 3105 (even when
+        # period_average=True), so convert the daily-average threshold into a 20-day total.
+        queries.append(
+            _range_query(
+                {"name": 3105, "days": _SCREEN_AVG_DAYS, "period_average": True},
+                lower=round(filters.min_avg_turnover_20d * _SCREEN_AVG_DAYS * _SCREEN_SCALE),
+                kind="cumulative_property_query",
+            )
+        )
+    if filters.min_change_1d_pct is not None or filters.max_change_1d_pct is not None:
+        queries.append(
+            _range_query(
+                {"name": 3102, "days": 1, "period_average": False},
+                lower=round(filters.min_change_1d_pct * _SCREEN_SCALE)
+                if filters.min_change_1d_pct is not None
+                else None,
+                upper=round(filters.max_change_1d_pct * _SCREEN_SCALE)
+                if filters.max_change_1d_pct is not None
+                else None,
+                kind="cumulative_property_query",
+            )
+        )
+    if filters.min_amplitude_1d_pct is not None:
+        queries.append(
+            _range_query(
+                {"name": 3103, "days": 1, "period_average": False},
+                lower=round(filters.min_amplitude_1d_pct * _SCREEN_SCALE),
+                kind="cumulative_property_query",
+            )
+        )
+    return queries
+
+
+def _extract_screen_results(raw_results: Any) -> dict[tuple[int, int], Any]:
+    extracted: dict[tuple[int, int], Any] = {}
+    if not isinstance(raw_results, list):
+        return extracted
+    for raw_entry in cast(list[object], raw_results):
+        if not isinstance(raw_entry, Mapping):
+            continue
+        entry = cast(Mapping[str, Any], raw_entry)
+        for wrapper in entry.values():
+            if not isinstance(wrapper, Mapping):
+                continue
+            body = cast(Mapping[str, Any], wrapper)
+            prop = body.get("property")
+            if not isinstance(prop, Mapping) or "name" not in prop:
+                continue
+            prop_map = cast(Mapping[str, Any], prop)
+            prop_id = int(prop_map["name"])
+            days = int(prop_map.get("days") or 1)
+            val = body.get("value")
+            if val is None and isinstance(body.get("res"), Mapping):
+                res = cast(Mapping[str, Any], body["res"])
+                val = res.get("ival") if res.get("ival") is not None else res.get("sval")
+            extracted[(prop_id, days)] = val
+    return extracted
+
+
+def _scaled_float(raw: Any, scale: float = _SCREEN_SCALE) -> float | None:
+    if raw is None or raw == "":
+        return None
+    return float(raw) / scale
+
+
+def _parse_screened_stock(item: Mapping[str, Any]) -> ScreenedStock | None:
+    symbol = _normalise_symbol(str(_field(item, "code")), 2)
+    fields = _extract_screen_results(item.get("results"))
+    last_price = _scaled_float(fields.get((2201, 1)))
+    if last_price is None or last_price <= 0:
+        return None
+    name = str(fields.get((1102, 1)) or item.get("name") or "")
+    market_cap = max(0.0, _scaled_float(fields.get((2301, 1))) or 0.0)
+    change_1d = _scaled_float(fields.get((3102, 1))) or 0.0
+    change_20d = _scaled_float(fields.get((3102, _SCREEN_AVG_DAYS))) or 0.0
+    amplitude_1d = max(0.0, _scaled_float(fields.get((3103, 1))) or 0.0)
+    turnover_1d = max(0.0, _scaled_float(fields.get((3105, 1))) or 0.0)
+    avg_turnover_20d = max(
+        0.0,
+        _scaled_float(fields.get((3105, _SCREEN_AVG_DAYS)), _SCREEN_SCALE * _SCREEN_AVG_DAYS)
+        or 0.0,
+    )
+    return ScreenedStock(
+        symbol=symbol,
+        name=name,
+        last_price=last_price,
+        market_cap=market_cap,
+        change_1d_pct=change_1d,
+        change_20d_pct=change_20d,
+        amplitude_1d_pct=amplitude_1d,
+        turnover_1d=turnover_1d,
+        avg_turnover_20d=avg_turnover_20d,
+    )
+
+
+def _parse_pre_market_fields(
+    item: Mapping[str, Any], prev_close: float
+) -> tuple[float | None, float | None, float | None, float | None, float, float]:
+    raw_pre_price = float(item.get("pre_price") or 0.0)
+    raw_pre_vol = float(item.get("pre_volume") or 0.0)
+    if raw_pre_price <= 0 or raw_pre_vol <= 0:
+        return None, None, None, None, 0.0, 0.0
+    raw_rate = item.get("pre_change_rate")
+    if raw_rate is not None:
+        pre_change_pct: float | None = float(raw_rate)
+    elif prev_close > 0:
+        pre_change_pct = (raw_pre_price / prev_close - 1.0) * 100.0
+    else:
+        pre_change_pct = None
+    return (
+        raw_pre_price,
+        pre_change_pct,
+        _opt_float(item.get("pre_high_price")),
+        _opt_float(item.get("pre_low_price")),
+        max(0.0, float(item.get("pre_turnover") or 0.0)),
+        max(0.0, float(item.get("pre_amplitude") or 0.0)),
+    )
+
+
+def _parse_market_snapshot(item: Mapping[str, Any]) -> MarketSnapshot:
+    symbol = _normalise_symbol(str(_field(item, "code")), 2)
+    last_price = float(item.get("last_price") or 0.0)
+    prev_close = float(item.get("prev_close_price") or 0.0)
+    pre_price, pre_change_pct, pre_high, pre_low, pre_turnover, pre_amp = _parse_pre_market_fields(
+        item, prev_close
+    )
+    return MarketSnapshot(
+        symbol=symbol,
+        name=str(item.get("name") or ""),
+        last_price=last_price,
+        prev_close=prev_close,
+        open=float(item.get("open_price") or 0.0),
+        high=float(item.get("high_price") or 0.0),
+        low=float(item.get("low_price") or 0.0),
+        volume=int(item.get("volume") or 0),
+        turnover=max(0.0, float(item.get("turnover") or 0.0)),
+        amplitude_pct=max(0.0, float(item.get("amplitude") or 0.0)),
+        volume_ratio=max(0.0, float(item.get("volume_ratio") or 0.0)),
+        turnover_rate_pct=max(0.0, float(item.get("turnover_rate") or 0.0)),
+        market_cap=_opt_float(item.get("total_market_val")),
+        pe_ttm=_opt_float(item.get("pe_ttm_ratio")),
+        sec_status=str(item.get("sec_status") or "NORMAL"),
+        suspended=bool(item.get("suspension", False)),
+        equity_valid=bool(item.get("equity_valid", True)),
+        pre_price=pre_price,
+        pre_change_pct=pre_change_pct,
+        pre_high=pre_high,
+        pre_low=pre_low,
+        pre_turnover=pre_turnover,
+        pre_amplitude_pct=pre_amp,
     )
