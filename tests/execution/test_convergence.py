@@ -1,12 +1,18 @@
 import asyncio
 import logging
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from drover.broker.base import BrokerApiError, BrokerAuthError, OrderOutcomeUnknownError
+from drover.broker.base import (
+    BrokerApiError,
+    BrokerAuthError,
+    BrokerTransportError,
+    OrderOutcomeUnknownError,
+)
 from drover.broker.fake import FakeBroker
 from drover.core.ingestion import Ingestor, TickUpdate
 from drover.core.models import (
@@ -769,8 +775,7 @@ async def test_partial_outage_blocks_stale_symbol(
     assert [(r.levelname, r.getMessage()) for r in caplog.records] == [
         (
             "WARNING",
-            "degraded: US.NVDA buy blocked "
-            "(stale inputs: US.NVDA quote received 16s ago (limit 15s))",
+            "degraded: US.NVDA blocked (stale inputs: US.NVDA quote received 16s ago (limit 15s))",
         ),
         ("INFO", "no buys blocked by stale inputs"),
     ]
@@ -935,10 +940,10 @@ def _exit(symbol: str = "US.NVDA", urgency: Urgency = Urgency.IMMEDIATE) -> Plan
 
 
 async def _held_env(
-    tmp_path: Path, clock: Clock, cfg: RiskConfig
+    tmp_path: Path, clock: Clock, cfg: RiskConfig, broker: FakeBroker | None = None
 ) -> tuple[FakeBroker, StateStore, RiskEngine, OrderExecutor, Ingestor]:
     """Hold 500 NVDA (seeded outside any plan) with AAPL and MSFT quoted for entries."""
-    broker = FakeBroker(cash=1_000_000.0, clock=clock)
+    broker = broker or FakeBroker(cash=1_000_000.0, clock=clock)
     for sym, price in (("US.NVDA", 100.0), ("US.AAPL", 200.0), ("US.MSFT", 400.0)):
         broker.set_quote(_quote(sym, price, clock.now))
     seed = await broker.place_limit_order(
@@ -1296,3 +1301,410 @@ async def test_exit_outside_collar_alerts(tmp_path: Path, clock: Clock) -> None:
 
     assert skipped.kind is ActionKind.SKIPPED_COLLAR
     assert _exit_alerts(store) == [("US.NVDA", "EXIT price falls outside the sanity collar", True)]
+
+
+class _QuoteFeed(FakeBroker):
+    """A fake broker whose quote feed can go down and which records each quote request."""
+
+    def __init__(self, clock: Clock) -> None:
+        super().__init__(cash=1_000_000.0, clock=clock)
+        self.quotes_down = False
+        self.quote_calls: list[list[str]] = []
+
+    async def get_quotes(self, symbols: Sequence[str]) -> list[Quote]:
+        self.quote_calls.append(list(symbols))
+        if self.quotes_down:
+            raise BrokerTransportError("quote_stock_quote timed out")
+        return await super().get_quotes(symbols)
+
+
+def _alerts(store: StateStore, kind: str) -> list[tuple[str, str, bool]]:
+    return [
+        (e.symbol, e.detail, e.resolved_at is None)
+        for e in store.dashboard_state().execution_events
+        if e.kind == kind
+    ]
+
+
+async def test_stale_exit_priced_from_fresh_quote(tmp_path: Path, clock: Clock) -> None:
+    """A sell is never priced from a stale stored quote; one is fetched on demand first."""
+    broker = _QuoteFeed(clock)
+    _, store, risk, executor, _ = await _held_env(tmp_path, clock, RiskConfig(), broker)
+    clock.now += timedelta(seconds=16)  # stored quotes (100.00) are now stale
+    broker.set_quote(_quote("US.NVDA", 90.0, clock.now))  # the market has moved meanwhile
+    risk.evaluate_plan(_exit(), tradable_symbols={"US.NVDA"}, at=clock.now, bypass_min_hold=True)
+    broker.quote_calls.clear()
+
+    [sell], _ = await executor.converge(at=clock.now)
+
+    assert broker.quote_calls == [["US.NVDA"]]
+    [order] = store.orders(open_only=True)
+    assert order.limit_price is not None and 89.0 < order.limit_price < 90.0
+    assert sell.kind is ActionKind.PLACED
+
+
+async def test_stale_sells_fetched_in_one_call(tmp_path: Path, clock: Clock) -> None:
+    broker = _QuoteFeed(clock)
+    symbols = ["US.AAPL", "US.MSFT", "US.NVDA"]
+    for sym in symbols:
+        broker.set_quote(_quote(sym, 100.0, clock.now))
+        seed = await broker.place_limit_order(
+            OrderRequest(symbol=sym, side=OrderSide.BUY, qty=100, limit_price=100.0, ref=f"s{sym}")
+        )
+        broker.fill(seed, 100, 100.0)
+    store = StateStore(tmp_path / "batch.db")
+    await Ingestor(broker, store, symbols, clock=clock, regime_symbols=()).rebuild()
+    risk = RiskEngine(store)
+    executor = OrderExecutor(broker, store, clock=clock)
+    for sym in symbols:
+        risk.evaluate_plan(
+            _exit(sym), tradable_symbols=set(symbols), at=clock.now, bypass_min_hold=True
+        )
+    clock.now += timedelta(seconds=16)
+    broker.quote_calls.clear()
+
+    actions, _ = await executor.converge(at=clock.now)
+
+    assert broker.quote_calls == [symbols]
+    assert [a.kind for a in actions] == [ActionKind.PLACED] * 3
+
+
+async def test_unpriceable_exit_holds_and_alerts(tmp_path: Path, clock: Clock) -> None:
+    """With no fresh quote to be had, a working exit keeps resting and nothing new is sent."""
+    broker = _QuoteFeed(clock)
+    _, store, risk, executor, _ = await _held_env(tmp_path, clock, RiskConfig(), broker)
+    risk.evaluate_plan(_exit(), tradable_symbols={"US.NVDA"}, at=clock.now, bypass_min_hold=True)
+    [placed], _ = await executor.converge(at=clock.now)
+    broker.quotes_down = True
+    clock.now += timedelta(seconds=21)  # due a reprice, but the quote is now 21s old
+
+    for _ in range(3):
+        held, _ = await executor.converge(at=clock.now)
+        assert held == []
+        clock.now += timedelta(seconds=5)
+
+    assert [o.order_id for o in store.orders(open_only=True)] == [placed.order_id]
+    assert _alerts(store, "EXIT_BLOCKED") == [
+        ("US.NVDA", "EXIT held: no fresh quote to price it", True)
+    ]
+
+    broker.quotes_down = False
+    resumed, _ = await executor.converge(at=clock.now)
+    assert [a.kind for a in resumed] == [ActionKind.CANCELLED, ActionKind.PLACED]
+
+
+async def test_exit_without_quote_alerts(tmp_path: Path, clock: Clock) -> None:
+    """An exit on a symbol with no quote at all used to do nothing silently."""
+    broker = _QuoteFeed(clock)
+    seed = await broker.place_limit_order(
+        OrderRequest(symbol="US.NVDA", side=OrderSide.BUY, qty=500, limit_price=100.0, ref="seed")
+    )
+    broker.fill(seed, 500, 100.0)
+    store = StateStore(tmp_path / "noquote.db")
+    await Ingestor(broker, store, ["US.NVDA"], clock=clock, regime_symbols=()).rebuild()
+    risk = RiskEngine(store)
+    executor = OrderExecutor(broker, store, clock=clock)
+    risk.evaluate_plan(_exit(), tradable_symbols={"US.NVDA"}, at=clock.now, bypass_min_hold=True)
+
+    nothing, _ = await executor.converge(at=clock.now)
+
+    assert nothing == []
+    assert _alerts(store, "EXIT_BLOCKED") == [
+        ("US.NVDA", "EXIT held: no fresh quote to price it", True)
+    ]
+    broker.set_quote(_quote("US.NVDA", 100.0, clock.now))
+    [sell], _ = await executor.converge(at=clock.now)
+    assert sell.kind is ActionKind.PLACED
+
+
+async def test_stale_trim_skips_quietly(tmp_path: Path, clock: Clock) -> None:
+    broker = _QuoteFeed(clock)
+    _, store, risk, executor, _ = await _held_env(tmp_path, clock, RiskConfig(), broker)
+    risk.evaluate_plan(
+        _target("US.NVDA", 0.02), tradable_symbols={"US.NVDA"}, at=clock.now, bypass_min_hold=True
+    )
+    broker.quotes_down = True
+    clock.now += timedelta(seconds=16)
+
+    actions, _ = await executor.converge(at=clock.now)
+
+    assert actions == []
+    assert store.orders(open_only=True) == []
+    assert store.dashboard_state().unresolved_execution_count == 0
+
+
+def _keep_with_stop(stop: float) -> PlanUpdate:
+    return PlanUpdate(
+        symbol="US.NVDA",
+        stance=PlanStance.KEEP,
+        stop_price=stop,
+        confidence=0.7,
+        thesis="Hold.",
+        invalidation=f"Below {stop}.",
+        reason="Keep with stop.",
+    )
+
+
+async def test_frozen_stop_caught_by_fetch(tmp_path: Path, clock: Clock) -> None:
+    """A breach the stale stored quote hides is found by fetching a fresh one."""
+    broker = _QuoteFeed(clock)
+    _, store, risk, executor, _ = await _held_env(tmp_path, clock, RiskConfig(), broker)
+    risk.evaluate_plan(_keep_with_stop(96.0), tradable_symbols={"US.NVDA"}, at=clock.now)
+    lane0 = Lane0Runner(store, risk, executor)
+    clock.now += timedelta(seconds=16)  # stored quote (100.00) is stale
+    broker.set_quote(_quote("US.NVDA", 95.0, clock.now))
+
+    outcome = await lane0.on_tick(TickUpdate(at=clock.now))
+
+    assert outcome.stop_exits == ("US.NVDA",)
+    plan = store.plan("US.NVDA")
+    assert plan is not None and plan.stance is PlanStance.EXIT
+
+
+async def test_frozen_stop_alerts_until_fresh(tmp_path: Path, clock: Clock) -> None:
+    broker = _QuoteFeed(clock)
+    _, store, risk, executor, ingestor = await _held_env(tmp_path, clock, RiskConfig(), broker)
+    risk.evaluate_plan(_keep_with_stop(96.0), tradable_symbols={"US.NVDA"}, at=clock.now)
+    lane0 = Lane0Runner(store, risk, executor)
+    broker.quotes_down = True
+    clock.now += timedelta(seconds=16)
+
+    for _ in range(3):
+        await lane0.on_tick(TickUpdate(at=clock.now))
+        clock.now += timedelta(seconds=5)
+
+    unchecked = ("US.NVDA", "stop/target not checked: no fresh quote")
+    assert _alerts(store, "STOP_UNPROTECTED") == [(*unchecked, True)]
+    assert store.dashboard_state().unresolved_execution_count == 1
+
+    broker.quotes_down = False
+    await ingestor.poll_quotes()
+    await lane0.on_tick(TickUpdate(at=clock.now))
+    assert _alerts(store, "STOP_UNPROTECTED") == [(*unchecked, False)]
+
+
+async def test_sell_rechecked_before_submit(tmp_path: Path, clock: Clock) -> None:
+    """A slow reprice cancel lets the quote expire mid-pass; the replacement sell is held."""
+
+    class SlowCancel(_QuoteFeed):
+        async def cancel_order(self, order_id: str) -> None:
+            clock.now += timedelta(seconds=16)
+            await super().cancel_order(order_id)
+
+    broker = SlowCancel(clock)
+    _, store, risk, executor, ingestor = await _held_env(tmp_path, clock, RiskConfig(), broker)
+    risk.evaluate_plan(_exit(), tradable_symbols={"US.NVDA"}, at=clock.now, bypass_min_hold=True)
+    await executor.converge(at=clock.now)
+    clock.now += timedelta(seconds=21)
+    await ingestor.poll_quotes()
+
+    actions, _ = await executor.converge(at=clock.now)
+
+    assert [a.kind for a in actions] == [ActionKind.CANCELLED, ActionKind.SKIPPED_STALE]
+    assert _alerts(store, "EXIT_BLOCKED") == [
+        ("US.NVDA", "EXIT held: no fresh quote to price it", True)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("weight", "side", "qty"),
+    [(0.10, OrderSide.BUY, 500), (0.02, OrderSide.SELL, 300)],
+)
+async def test_target_resizes_held_position(
+    tmp_path: Path, clock: Clock, weight: float, side: OrderSide, qty: int
+) -> None:
+    """Holding 500 at 100 (5% of 1M), a new target trades only the difference."""
+    _, store, risk, executor, _ = await _held_env(tmp_path, clock, RiskConfig())
+    risk.evaluate_plan(
+        _target("US.NVDA", weight), tradable_symbols={"US.NVDA"}, at=clock.now, bypass_min_hold=True
+    )
+
+    await executor.converge(at=clock.now)
+
+    [order] = store.orders(open_only=True)
+    assert (order.side, order.qty) == (side, qty)
+
+
+async def test_stale_trim_fetches_quote(tmp_path: Path, clock: Clock) -> None:
+    broker = _QuoteFeed(clock)
+    _, store, risk, executor, _ = await _held_env(tmp_path, clock, RiskConfig(), broker)
+    risk.evaluate_plan(
+        _target("US.NVDA", 0.02), tradable_symbols={"US.NVDA"}, at=clock.now, bypass_min_hold=True
+    )
+    clock.now += timedelta(seconds=16)
+    broker.quote_calls.clear()
+
+    await executor.converge(at=clock.now)
+
+    assert broker.quote_calls == [["US.NVDA"]]
+    [order] = store.orders(open_only=True)
+    assert (order.side, order.qty) == (OrderSide.SELL, 300)
+
+
+async def test_reprice_uses_quote_after_cancel(tmp_path: Path, clock: Clock) -> None:
+    """A quote that lands during a slow cancel is the one the replacement is priced from."""
+
+    class PollDuringCancel(_QuoteFeed):
+        store: StateStore
+
+        async def cancel_order(self, order_id: str) -> None:
+            clock.now += timedelta(seconds=16)
+            moved = _quote("US.NVDA", 90.0, clock.now)
+            self.set_quote(moved)
+            self.store.upsert_quotes([moved], received_at=clock.now)
+            await super().cancel_order(order_id)
+
+    broker = PollDuringCancel(clock)
+    _, store, risk, executor, ingestor = await _held_env(tmp_path, clock, RiskConfig(), broker)
+    broker.store = store
+    risk.evaluate_plan(_exit(), tradable_symbols={"US.NVDA"}, at=clock.now, bypass_min_hold=True)
+    await executor.converge(at=clock.now)
+    clock.now += timedelta(seconds=21)
+    await ingestor.poll_quotes()
+
+    actions, _ = await executor.converge(at=clock.now)
+
+    assert [a.kind for a in actions] == [ActionKind.CANCELLED, ActionKind.PLACED]
+    [order] = store.orders(open_only=True)
+    assert order.limit_price is not None and order.limit_price < 90.0
+
+
+async def test_held_sell_cancels_opposing_buy(tmp_path: Path, clock: Clock) -> None:
+    """When the plan now needs a sell it cannot price, a leftover buy is still cancelled."""
+    broker = _QuoteFeed(clock)
+    _, store, risk, executor, _ = await _environment(broker, tmp_path, clock)
+    poller = _poller(broker, store, clock)
+    risk.evaluate_plan(_target("US.NVDA", 0.10), tradable_symbols={"US.NVDA"}, at=clock.now)
+    [buy], _ = await executor.converge(at=clock.now)
+    assert buy.order_id is not None
+    broker.fill(buy.order_id, 990, 100.0)
+    broker.set_quote(_quote("US.NVDA", 101.5, clock.now))
+    await poller.poll_account()
+    await poller.poll_quotes()  # the target is now 985 shares, below the 990 held
+    broker.quotes_down = True
+    clock.now += timedelta(seconds=16)
+
+    actions, _ = await executor.converge(at=clock.now)
+
+    assert [(a.kind, a.detail) for a in actions] == [(ActionKind.CANCELLED, "opposing side")]
+    assert store.orders(open_only=True) == []
+
+
+@pytest.mark.parametrize("via_halt", [False, True])
+async def test_outage_keeps_superseded_sell(tmp_path: Path, clock: Clock, via_halt: bool) -> None:
+    """A new exit revision (agent re-issue or HALTED flatten) cannot be priced in an outage,
+    so the older working sell keeps resting instead of leaving the position uncovered."""
+    broker = _QuoteFeed(clock)
+    _, store, risk, executor, _ = await _held_env(tmp_path, clock, RiskConfig(), broker)
+    risk.evaluate_plan(
+        _exit(urgency=Urgency.NORMAL),
+        tradable_symbols={"US.NVDA"},
+        at=clock.now,
+        bypass_min_hold=True,
+    )
+    [placed], _ = await executor.converge(at=clock.now)
+    broker.quotes_down = True
+    clock.now += timedelta(seconds=16)
+
+    if via_halt:
+        risk.update_risk_mode(at=clock.now, force_halt=True)
+        await Lane0Runner(store, risk, executor).on_tick(TickUpdate(at=clock.now))
+    else:
+        risk.evaluate_plan(
+            _exit(urgency=Urgency.IMMEDIATE),
+            tradable_symbols={"US.NVDA"},
+            at=clock.now,
+            bypass_min_hold=True,
+        )
+        await executor.converge(at=clock.now)
+
+    assert [o.order_id for o in store.orders(open_only=True)] == [placed.order_id]
+    # The older sell still rests, but the exit it was meant to become is blocked: say so.
+    assert _alerts(store, "EXIT_BLOCKED") == [
+        ("US.NVDA", "EXIT held: no fresh quote to price it", True)
+    ]
+
+
+async def test_zero_price_is_no_quote(tmp_path: Path, clock: Clock) -> None:
+    """A fresh receipt with a zero price neither prices an exit nor trips a stop."""
+    broker = _QuoteFeed(clock)
+    _, store, risk, executor, ingestor = await _held_env(tmp_path, clock, RiskConfig(), broker)
+    risk.evaluate_plan(_keep_with_stop(96.0), tradable_symbols={"US.NVDA"}, at=clock.now)
+    broker.set_quote(_quote("US.NVDA", 0.0, clock.now))
+    await ingestor.poll_quotes()
+
+    outcome = await Lane0Runner(store, risk, executor).on_tick(TickUpdate(at=clock.now))
+
+    assert outcome.stop_exits == ()
+    assert _alerts(store, "STOP_UNPROTECTED") == [
+        ("US.NVDA", "stop/target not checked: no fresh quote", True)
+    ]
+    risk.evaluate_plan(_exit(), tradable_symbols={"US.NVDA"}, at=clock.now, bypass_min_hold=True)
+    assert (await executor.converge(at=clock.now))[0] == []
+    assert _alerts(store, "EXIT_BLOCKED") == [
+        ("US.NVDA", "EXIT held: no fresh quote to price it", True)
+    ]
+
+
+async def test_stale_level_not_judged(tmp_path: Path, clock: Clock) -> None:
+    """A stale stored quote below the stop does not fire it; the stop is flagged instead."""
+    broker = _QuoteFeed(clock)
+    _, store, risk, executor, _ = await _held_env(tmp_path, clock, RiskConfig(), broker)
+    risk.evaluate_plan(_keep_with_stop(96.0), tradable_symbols={"US.NVDA"}, at=clock.now)
+    store.upsert_quotes([_quote("US.NVDA", 95.0, clock.now)], received_at=clock.now)
+    broker.quotes_down = True
+    clock.now += timedelta(seconds=16)
+
+    outcome = await Lane0Runner(store, risk, executor).on_tick(TickUpdate(at=clock.now))
+
+    assert outcome.stop_exits == ()
+    plan = store.plan("US.NVDA")
+    assert plan is not None and plan.stance is PlanStance.KEEP
+    assert len(_alerts(store, "STOP_UNPROTECTED")) == 1
+
+
+@pytest.mark.parametrize("settle", ["market_closed", "halted_flat"])
+async def test_stop_alert_settles_off_hours(tmp_path: Path, clock: Clock, settle: str) -> None:
+    """Stop alerts still clear when Lane 0 is not checking stops (closed market or HALTED)."""
+    broker = _QuoteFeed(clock)
+    _, store, risk, executor, ingestor = await _held_env(tmp_path, clock, RiskConfig(), broker)
+    risk.evaluate_plan(_keep_with_stop(96.0), tradable_symbols={"US.NVDA"}, at=clock.now)
+    lane0 = Lane0Runner(store, risk, executor)
+    broker.quotes_down = True
+    clock.now += timedelta(seconds=16)
+    await lane0.on_tick(TickUpdate(at=clock.now))
+    assert len(_alerts(store, "STOP_UNPROTECTED")) == 1
+    broker.quotes_down = False
+
+    if settle == "market_closed":
+        await ingestor.poll_quotes()
+        await lane0.on_tick(TickUpdate(at=clock.now), market_open=False)
+    else:
+        risk.update_risk_mode(at=clock.now, force_halt=True)
+        await lane0.on_tick(TickUpdate(at=clock.now))  # halt flatten replaces the KEEP plan
+
+    assert [open_ for _, _, open_ in _alerts(store, "STOP_UNPROTECTED")] == [False]
+
+
+async def test_refresh_rechecks_every_symbol(tmp_path: Path, clock: Clock) -> None:
+    """A quote that was fresh before a slow fetch for another symbol can expire during it."""
+
+    class SlowFetch(_QuoteFeed):
+        async def get_quotes(self, symbols: Sequence[str]) -> list[Quote]:
+            clock.now += timedelta(seconds=2)
+            return await super().get_quotes(symbols)
+
+    broker = SlowFetch(clock)
+    _, store, _, executor, _ = await _held_env(tmp_path, clock, RiskConfig(), broker)
+    clock.now += timedelta(seconds=14)  # every stored quote is 14s old, just inside 15s
+    store.upsert_quotes(
+        [_quote("US.AAPL", 200.0, clock.now)], received_at=clock.now - timedelta(seconds=20)
+    )
+    broker.quotes_down = True
+    broker.quote_calls.clear()
+
+    stale = await executor.refresh_quotes(["US.NVDA", "US.AAPL"])
+
+    # Only AAPL was stale and fetched, but NVDA aged to 16s while that fetch ran.
+    assert broker.quote_calls == [["US.AAPL"]]
+    assert sorted(stale) == ["US.AAPL", "US.NVDA"]

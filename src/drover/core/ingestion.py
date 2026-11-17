@@ -251,7 +251,10 @@ class Ingestor:
                 raise
             except BrokerError:
                 logger.exception("poll failed; retrying on the next tick")
-                await self._flush_pending(on_tick)
+                # Tick even with nothing new: Lane 0 is what notices that quotes have gone
+                # stale and alerts on exits and stops it can no longer price or check.
+                if on_tick is not None:
+                    await on_tick(self._drain_pending(self._clock()))
             else:
                 if on_tick is not None and update.any_data:
                     await on_tick(update)
