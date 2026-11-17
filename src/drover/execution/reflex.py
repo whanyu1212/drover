@@ -9,6 +9,8 @@ from datetime import datetime
 from drover.core.ingestion import TickUpdate
 from drover.core.models import (
     Fill,
+    Order,
+    OrderSide,
     PendingTrigger,
     PlanStance,
     PlanUpdate,
@@ -19,7 +21,7 @@ from drover.core.models import (
     Urgency,
 )
 from drover.core.store import StateStore
-from drover.execution.executor import OrderAction, OrderExecutor
+from drover.execution.executor import OrderAction, OrderExecutor, parse_order_ref
 from drover.risk.engine import RiskEngine
 
 logger = logging.getLogger(__name__)
@@ -31,6 +33,26 @@ class ReflexOutcome:
     risk_mode: PortfolioRiskMode
     stop_exits: tuple[str, ...]
     order_actions: tuple[OrderAction, ...]
+
+
+async def record_fill_triggers(store: StateStore, fills: Sequence[Fill]) -> None:
+    """Persist `FILL` triggers onto the whiteboard so Lane 2 reviews position changes."""
+    for fill in fills:
+        await asyncio.to_thread(
+            store.add_trigger,
+            PendingTrigger(
+                type=TriggerType.FILL,
+                symbol=fill.symbol,
+                ts=fill.ts,
+                details={
+                    "side": fill.side.value,
+                    "qty": fill.qty,
+                    "price": fill.price,
+                    "order_id": fill.order_id,
+                    "ref": fill.ref,
+                },
+            ),
+        )
 
 
 class Lane0Runner:
@@ -46,34 +68,34 @@ class Lane0Runner:
         self._risk = risk
         self._executor = executor
 
-    async def on_tick(self, update: TickUpdate) -> ReflexOutcome:
+    async def on_tick(self, update: TickUpdate, *, market_open: bool = True) -> ReflexOutcome:
         """Process newly arrived market/account updates and step Lane 0 reflexes."""
         if update.fills:
             await self._record_fill_triggers(update.fills)
 
-        prior_risk = await asyncio.to_thread(self._store.risk_state)
-        prior_mode = prior_risk.mode if prior_risk is not None else PortfolioRiskMode.NORMAL
         risk_state, _ = await asyncio.to_thread(self._risk.update_risk_mode, at=update.at)
 
         actions: list[OrderAction] = []
         extra_fills: list[Fill] = []
 
         if risk_state.mode is PortfolioRiskMode.HALTED:
-            if prior_mode is not PortfolioRiskMode.HALTED:
-                c_actions, c_fills = await self._executor.cancel_all_open(at=update.at)
+            if market_open:
+                halt_plans = await self._active_halt_plan_ids(halted_at=risk_state.halted_at)
+                c_actions, c_fills = await self._cancel_non_halt_orders(halt_plans, at=update.at)
                 actions.extend(c_actions)
                 extra_fills.extend(c_fills)
             await self._schedule_halt_flattens(at=update.at, halted_at=risk_state.halted_at)
 
         stop_exits: list[str] = []
-        if risk_state.mode is not PortfolioRiskMode.HALTED:
+        if market_open and risk_state.mode is not PortfolioRiskMode.HALTED:
             stop_exits = await self._check_stops_and_targets(at=update.at)
 
-        conv_actions, conv_fills = await self._executor.converge(
-            at=update.at, risk_mode=risk_state.mode
-        )
-        actions.extend(conv_actions)
-        extra_fills.extend(conv_fills)
+        if market_open:
+            conv_actions, conv_fills = await self._executor.converge(
+                at=update.at, risk_mode=risk_state.mode
+            )
+            actions.extend(conv_actions)
+            extra_fills.extend(conv_fills)
         if extra_fills:
             await self._record_fill_triggers(extra_fills)
 
@@ -84,22 +106,20 @@ class Lane0Runner:
         )
 
     async def _record_fill_triggers(self, fills: Sequence[Fill]) -> None:
-        for fill in fills:
-            await asyncio.to_thread(
-                self._store.add_trigger,
-                PendingTrigger(
-                    type=TriggerType.FILL,
-                    symbol=fill.symbol,
-                    ts=fill.ts,
-                    details={
-                        "side": fill.side.value,
-                        "qty": fill.qty,
-                        "price": fill.price,
-                        "order_id": fill.order_id,
-                        "ref": fill.ref,
-                    },
-                ),
-            )
+        await record_fill_triggers(self._store, fills)
+
+    async def _active_halt_plan_ids(self, *, halted_at: datetime | None) -> dict[str, int]:
+        plans = await asyncio.to_thread(self._store.plans)
+        return {plan.symbol: plan.plan_id for plan in plans if _is_halt_exit_plan(plan, halted_at)}
+
+    async def _cancel_non_halt_orders(
+        self, halt_plans: dict[str, int], *, at: datetime
+    ) -> tuple[list[OrderAction], list[Fill]]:
+        open_orders = await asyncio.to_thread(self._store.orders, open_only=True)
+        stale = [order for order in open_orders if not _is_halt_flatten_order(order, halt_plans)]
+        if not stale:
+            return [], []
+        return await self._executor.cancel_orders(stale, reason="cancelled open order", at=at)
 
     async def _schedule_halt_flattens(self, *, at: datetime, halted_at: datetime | None) -> None:
         positions = await asyncio.to_thread(self._store.positions)
@@ -110,14 +130,7 @@ class Lane0Runner:
             prior = await asyncio.to_thread(self._store.plan, pos.symbol)
             # Reuse only an emergency revision from this halt, including after a crash
             # between persisting the risk transition and scheduling the exits.
-            if (
-                prior is not None
-                and prior.stance is PlanStance.EXIT
-                and prior.urgency is Urgency.IMMEDIATE
-                and prior.reason == _HALT_EXIT_REASON
-                and halted_at is not None
-                and prior.updated_at >= halted_at
-            ):
+            if _is_halt_exit_plan(prior, halted_at):
                 continue
             flatten = PlanUpdate(
                 symbol=pos.symbol,
@@ -193,6 +206,27 @@ class Lane0Runner:
                 level,
             )
         return triggered
+
+
+def _is_halt_exit_plan(plan: SymbolPlan | None, halted_at: datetime | None) -> bool:
+    return (
+        plan is not None
+        and plan.stance is PlanStance.EXIT
+        and plan.urgency is Urgency.IMMEDIATE
+        and plan.reason == _HALT_EXIT_REASON
+        and halted_at is not None
+        and plan.updated_at >= halted_at
+    )
+
+
+def _is_halt_flatten_order(order: Order, halt_plans: dict[str, int]) -> bool:
+    if order.side is not OrderSide.SELL:
+        return False
+    parsed = parse_order_ref(order.ref)
+    if parsed is None:
+        return False
+    plan_id, _ = parsed
+    return halt_plans.get(order.symbol) == plan_id
 
 
 def _level_breach(plan: SymbolPlan, quote: Quote) -> tuple[str, float] | None:

@@ -58,6 +58,7 @@ class IngestionConfig:
     bar_interval: BarInterval = BarInterval.M15
     bar_delay_s: float = 5.0  # wait after a boundary so the closed bar is published
     backfill_bars: int = 52  # two sessions of 15-minute bars
+    daily_backfill_bars: int = 65  # ~3 months of daily bars for 20d/60d return context
     bar_poll_count: int = 3
     order_lookback: timedelta = timedelta(days=1)
 
@@ -91,6 +92,7 @@ class Ingestor:
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         *,
         regime_symbols: Collection[str] = DEFAULT_REGIME_SYMBOLS,
+        account_lock: asyncio.Lock | None = None,
     ) -> None:
         if config.bar_interval not in _INTERVAL_LENGTH:
             raise ValueError(f"bar_interval must be intraday, got {config.bar_interval}")
@@ -100,6 +102,7 @@ class Ingestor:
         self._regime_symbols = frozenset(regime_symbols)
         self._config = config
         self._clock = clock
+        self._account_lock = account_lock
         self._next_quotes = datetime.min.replace(tzinfo=UTC)
         self._next_account = datetime.min.replace(tzinfo=UTC)
         self._next_bars = datetime.min.replace(tzinfo=UTC)
@@ -109,6 +112,10 @@ class Ingestor:
 
     def set_watchlist(self, symbols: Collection[str]) -> None:
         self._watchlist = frozenset(symbols)
+
+    def set_account_lock(self, lock: asyncio.Lock | None) -> None:
+        """Serialize account polls with order placement and cancellation reconciliation."""
+        self._account_lock = lock
 
     def regime_symbols(self) -> list[str]:
         """Benchmarks and sector ETFs polled for market context."""
@@ -136,9 +143,20 @@ class Ingestor:
                 symbol, self._config.bar_interval, self._config.backfill_bars
             )
             await asyncio.to_thread(self._store.upsert_bars, bars, self._clock())
+        await self.poll_daily_bars()
         await self.poll_quotes()
         logger.info("rebuilt state: %d symbols, %d new fills", len(self.symbols()), len(fills))
         return fills
+
+    async def poll_daily_bars(self) -> None:
+        """Backfill or refresh daily bars for all tracked symbols."""
+        if self._config.daily_backfill_bars <= 0:
+            return
+        for symbol in self.symbols():
+            daily = await self._broker.get_bars(
+                symbol, BarInterval.DAY, self._config.daily_backfill_bars
+            )
+            await asyncio.to_thread(self._store.upsert_bars, daily, self._clock())
 
     async def poll_quotes(self) -> list[Quote]:
         tracked = self.symbols()
@@ -162,30 +180,39 @@ class Ingestor:
 
     async def poll_account(self, lookback: timedelta = timedelta(hours=1)) -> list[Fill]:
         """Refresh cash, positions and orders; return fills not recorded before."""
-        now = self._clock()
-        since = now - lookback
-        # list_orders filters on creation time, so reach back to every open order, and
-        # to the last sync so that orders created during an outage are not missed.
-        last_sync = await asyncio.to_thread(self._store.last_order_sync)
-        oldest_open = await asyncio.to_thread(self._store.oldest_open_order_time)
-        reach_back = last_sync - _CLOCK_SKEW if last_sync else None
-        for bound in (oldest_open, reach_back):
-            if bound is not None and bound < since:
-                since = bound
-        orders = await self._broker.list_orders(since)
-        positions = await self._broker.get_positions()
-        cash = await self._broker.get_cash()
-        fills = await asyncio.to_thread(self._store.apply_orders, orders, synced_at=now)
-        await asyncio.to_thread(self._store.replace_positions, positions)
-        last_point = await asyncio.to_thread(self._store.last_equity_time)
-        # The equity curve gets a point every minute and on every fill (spec section 12).
-        snapshot = bool(fills) or last_point is None or now - last_point >= _EQUITY_EVERY
-        await asyncio.to_thread(self._store.save_cash, cash, now, snapshot=snapshot)
-        for fill in fills:
-            logger.info(
-                "fill: %s %s %s @ %s (%s)", fill.side, fill.qty, fill.symbol, fill.price, fill.ref
-            )
-        return fills
+        lock_ctx = (
+            self._account_lock if self._account_lock is not None else contextlib.nullcontext()
+        )
+        async with lock_ctx:
+            now = self._clock()
+            since = now - lookback
+            # list_orders filters on creation time, so reach back to every open order, and
+            # to the last sync so that orders created during an outage are not missed.
+            last_sync = await asyncio.to_thread(self._store.last_order_sync)
+            oldest_open = await asyncio.to_thread(self._store.oldest_open_order_time)
+            reach_back = last_sync - _CLOCK_SKEW if last_sync else None
+            for bound in (oldest_open, reach_back):
+                if bound is not None and bound < since:
+                    since = bound
+            orders = await self._broker.list_orders(since)
+            positions = await self._broker.get_positions()
+            cash = await self._broker.get_cash()
+            fills = await asyncio.to_thread(self._store.apply_orders, orders, synced_at=now)
+            await asyncio.to_thread(self._store.replace_positions, positions)
+            last_point = await asyncio.to_thread(self._store.last_equity_time)
+            # The equity curve gets a point every minute and on every fill (spec section 12).
+            snapshot = bool(fills) or last_point is None or now - last_point >= _EQUITY_EVERY
+            await asyncio.to_thread(self._store.save_cash, cash, now, snapshot=snapshot)
+            for fill in fills:
+                logger.info(
+                    "fill: %s %s %s @ %s (%s)",
+                    fill.side,
+                    fill.qty,
+                    fill.symbol,
+                    fill.price,
+                    fill.ref,
+                )
+            return fills
 
     async def tick(self) -> TickUpdate:
         """Run every poll that is due now and return what arrived.

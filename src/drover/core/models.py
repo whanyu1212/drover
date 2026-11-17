@@ -63,9 +63,20 @@ def _require_positive_levels(levels: tuple[float, ...]) -> tuple[float, ...]:
 class PlanUpdate(_Model):
     """Intent submitted by an agent for one symbol; the risk engine clamps and approves it."""
 
-    symbol: str = Field(min_length=1)
+    symbol: str = Field(
+        min_length=1,
+        description="Tradable symbol with 'US.' prefix, e.g. 'US.NVDA'.",
+    )
     stance: PlanStance
-    target_weight: float | None = Field(default=None, ge=0.0, le=1.0)
+    target_weight: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "Target portfolio weight in (0, 1] when stance='TARGET'. "
+            "Must be null/omitted when stance='KEEP'."
+        ),
+    )
     urgency: Urgency = Urgency.NORMAL
     limit_band: tuple[float, float] | None = None
     stop_price: float | None = Field(default=None, gt=0)

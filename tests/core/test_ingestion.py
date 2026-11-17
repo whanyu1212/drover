@@ -123,6 +123,46 @@ async def test_rebuild_tracks_held_symbols(
     assert store.cash() is not None
 
 
+async def test_rebuild_backfills_daily_bars_when_enabled(
+    broker: CountingBroker, tmp_path: Path, clock: Clock
+) -> None:
+    daily = [
+        Bar(
+            symbol="US.AAPL",
+            interval=BarInterval.DAY,
+            end=T0 - timedelta(days=65 - i),
+            open=100.0,
+            high=101.0,
+            low=99.0,
+            close=100.0 + i,
+            volume=500_000,
+        )
+        for i in range(65)
+    ]
+    broker.set_bars("US.AAPL", BarInterval.DAY, daily)
+    broker.set_bars("US.AAPL", BarInterval.M15, _bars("US.AAPL", [T0 - timedelta(minutes=7)]))
+
+    default_store = StateStore(tmp_path / "with_daily.db")
+    await _ingestor(broker, default_store, clock).rebuild()
+    assert len(default_store.bars("US.AAPL", BarInterval.M15, 10)) == 1
+    assert len(default_store.bars("US.AAPL", BarInterval.DAY, 100)) == 65
+    default_store.close()
+
+    no_daily_store = StateStore(tmp_path / "no_daily.db")
+    ingestor = Ingestor(
+        broker,
+        no_daily_store,
+        ["US.AAPL"],
+        IngestionConfig(daily_backfill_bars=0),
+        clock=clock,
+        regime_symbols=(),
+    )
+    await ingestor.rebuild()
+    assert len(no_daily_store.bars("US.AAPL", BarInterval.M15, 10)) == 1
+    assert no_daily_store.bars("US.AAPL", BarInterval.DAY, 10) == []
+    no_daily_store.close()
+
+
 async def test_regime_polled_not_tradable(
     broker: CountingBroker, store: StateStore, clock: Clock
 ) -> None:
