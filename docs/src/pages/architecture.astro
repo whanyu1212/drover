@@ -35,16 +35,16 @@ const toc = [
 
   <section id="status" class="ed-section">
     <h2 class="ed-h2">Implementation Baseline · 17 Nov 2026</h2>
-    <p class="ed-p">The paper-trading core, two-pass stock discovery, and read-only FastAPI SSE dashboard backend are implemented: ingestion, SQLite state, two-pass screening &amp; Shortlist role, Decision-agent mediation, portfolio reviews, risk controls, order convergence, and live telemetry. Historical replay/backtesting and managed core deployment remain planned.</p>
+    <p class="ed-p">The paper-trading core, dynamic stock discovery, read-only polling diagnostics, and chart-first FastAPI SSE dashboard are implemented: ingestion, SQLite state, two-pass screening &amp; Shortlist role, Decision-agent mediation, portfolio reviews, risk controls, order convergence, live telemetry, and sanitized polling measurements. Trading-side freshness gates, historical replay/backtesting, and managed core deployment remain planned.</p>
     <div class="ed-card">
       <ul style="padding-left: 18px; display: flex; flex-direction: column; gap: 10px;">
         <li><strong>Implemented:</strong> source exists and is wired into the shipped entrypoint; this does not imply operational validation.</li>
-        <li><strong>Locally tested:</strong> automated behavior checks pass with fakes/recorded payloads. No live full-session paper run was executed for this review.</li>
+        <li><strong>Locally tested:</strong> automated behavior checks pass (325 Python tests, 18 frontend tests) with fakes and recorded payloads. No live full-session paper run was executed for this review.</li>
         <li><strong>Planned:</strong> requirement or extension point only; not available in the shipped runtime.</li>
         <li><strong>Paper-session validated:</strong> reserved for dated, retained end-to-end session evidence. No full-session readiness claim is made here; individual historical probes are listed separately.</li>
       </ul>
     </div>
-    <p class="ed-p">Evidence: <span class="ed-mono">scripts/run_core.py</span> wires the core with <span class="ed-mono">DiscoveryService</span> enabled by default (<span class="ed-mono">--fixed-watchlist</span> opts out); <span class="ed-mono">tests/core/test_scheduler.py</span> covers <span class="ed-mono">pre_open</span>/<span class="ed-mono">post_open</span> screening, entry → fill → KEEP → stop exit, rotation, and recovery. Module status and release gates appear in Chapter 03.</p>
+    <p class="ed-p">Evidence: <span class="ed-mono">scripts/run_core.py</span> wires the core with <span class="ed-mono">DiscoveryService</span> enabled by default (<span class="ed-mono">--fixed-watchlist</span> opts out), alongside <span class="ed-mono">scripts/screen_dry_run.py</span>, <span class="ed-mono">scripts/measure_polling.py</span>, and <span class="ed-mono">scripts/run_dashboard.py</span>; <span class="ed-mono">tests/core/test_scheduler.py</span> covers <span class="ed-mono">pre_open</span>/<span class="ed-mono">post_open</span> screening, mid-session cash-metric bootstrap, entry → fill → KEEP → stop exit, rotation, and recovery. Module status and release gates appear in Chapter 03.</p>
   </section>
 
   <section id="invariants" class="ed-section">
@@ -93,7 +93,7 @@ const toc = [
         <text x="134" y="218" text-anchor="middle" fill="var(--ed-muted)" font-size="12">• Mediated drover MCP</text>
         <text x="134" y="236" text-anchor="middle" fill="var(--ed-muted)" font-size="12">• Zero broker creds</text>
         <rect x="38" y="246" width="192" height="22" rx="4" fill="var(--ed-surface)" stroke="var(--ed-accent)"></rect>
-        <text x="134" y="261" text-anchor="middle" fill="var(--ed-accent)" font-size="12" font-weight="600" class="ed-mono">submit_plan(PlanUpdate)</text>
+        <text x="134" y="261" text-anchor="middle" fill="var(--ed-accent)" font-size="11" font-weight="600" class="ed-mono">submit_plan · submit_watchlist</text>
 
         <rect x="300" y="140" width="240" height="56" rx="8" fill="var(--ed-surface)" stroke="var(--ed-border)" stroke-width="1.4"></rect>
         <text x="420" y="164" text-anchor="middle" fill="var(--ed-fg)" font-size="13" font-weight="600" class="ed-serif">Graduated Risk Engine</text>
@@ -186,7 +186,7 @@ const toc = [
   <section id="cadence" class="ed-section">
     <h2 class="ed-h2">Session Cadence &amp; Two-Pass Discovery</h2>
     <p class="ed-p">
-      Two-pass discovery: running the morning <span class="ed-mono">SCREEN</span> at <strong>08:45 ET</strong> instead of 08:30 ET lets pre-market quotes absorb 08:30 macro prints (CPI, Nonfarm Payrolls, Jobless Claims). A second pass at <strong>10:05 ET</strong> swaps up to 4 flat morning picks for genuine opening-range volume leaders.
+      Two-pass discovery: running the morning <span class="ed-mono">SCREEN</span> at <strong>08:45 ET</strong> instead of 08:30 ET lets pre-market quotes absorb 08:30 macro prints (CPI, Nonfarm Payrolls, Jobless Claims). A second pass at <strong>10:05 ET</strong> swaps up to 4 flat morning picks for genuine opening-range volume leaders. If the core starts between <strong>10:45 and 15:45 ET</strong> without a fresh same-day watchlist, a mid-session bootstrap <span class="ed-mono">SCREEN</span> scores current cash-session metrics while allowing unrestricted flat-slot replacement alongside pinned holdings.
     </p>
     <div class="ed-ledger">
       <div class="ed-table-wrap">

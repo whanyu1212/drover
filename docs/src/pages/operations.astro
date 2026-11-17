@@ -54,8 +54,8 @@ const toc = [
   </section>
 
   <section id="probes" class="ed-section">
-    <h2 class="ed-h2">Empirical Findings (15 Nov 2026 Live Probes)</h2>
-    <p class="ed-p">Historical observations reported from the 15 Nov probes, not repeated for this review. They establish individual interface behavior, not sustained full-session reliability or guaranteed service limits.</p>
+    <h2 class="ed-h2">Empirical Findings (15–17 Nov 2026 Live Probes)</h2>
+    <p class="ed-p">Historical observations from the 15–17 Nov read-only probes, not repeated for full sessions. They establish individual interface behavior, not sustained full-session reliability or guaranteed service limits.</p>
     <div class="ed-ledger">
       <div class="ed-table-wrap">
         <table class="ed-table">
@@ -78,7 +78,7 @@ const toc = [
 
   <section id="production" class="ed-section">
     <h2 class="ed-h2">Deployment &amp; Recovery</h2>
-    <p class="ed-p"><strong>Implemented:</strong> a local core runner, read-only FastAPI SSE dashboard API (<span class="ed-mono">scripts/run_dashboard.py</span>), static terminal frontend and GitHub Pages docs deployment workflow. <strong>Planned:</strong> a GCP VM running core and dashboard, systemd supervision, TLS access, and SQLite replication to GCS. No deployed-service health or backup/restore claim is made by this repository review.</p>
+    <p class="ed-p"><strong>Implemented:</strong> a local core runner, discovery dry-run CLI (<span class="ed-mono">scripts/screen_dry_run.py</span>), read-only polling probe (<span class="ed-mono">scripts/measure_polling.py</span>), read-only FastAPI SSE dashboard API (<span class="ed-mono">scripts/run_dashboard.py</span>), static terminal frontend and GitHub Pages docs deployment workflow. <strong>Planned:</strong> a GCP VM running core and dashboard, systemd supervision, TLS access, and SQLite replication to GCS. No deployed-service health or backup/restore claim is made by this repository review.</p>
     <div class="ed-card">
       <ul style="padding-left: 18px; display: flex; flex-direction: column; gap: 10px;">
         <li>Keep the core as the trading-state writer. Serve dashboard reads through a read-only database connection; define authenticated access and explicit CORS origins before exposing account telemetry.</li>
@@ -98,8 +98,9 @@ const toc = [
         <tr><td>Triggers</td><td>Type, symbol, time, details and consuming run ID</td><td>Input provenance and availability/receipt timestamps sufficient for replay</td></tr>
         <tr><td>Agent runs</td><td>Prompt, tool names/arguments/denials, accepted count, rejection text, turns, credits, duration and timeout flag</td><td>Sanitized tool results and per-call timing; model/prompt versions; complete submitted plans and decision outcomes</td></tr>
         <tr><td>Plans</td><td>Version history, requested/approved weight, thesis, invalidation and config hash</td><td>Explicit originating run ID, risk-adjustment reasons and session-scoped overnight approval</td></tr>
-        <tr><td>Orders &amp; fills</td><td>Broker refs and reconstructed incremental fills</td><td>Persist order-action failures and timing; reference prices and measured implementation shortfall</td></tr>
+        <tr><td>Orders &amp; fills</td><td>Broker refs, reconstructed incremental fills, and persisted <span class="ed-mono">execution_events</span> failure/resolution records</td><td>Per-action latency timing, reference prices, and measured implementation shortfall</td></tr>
         <tr><td>Equity snapshots</td><td>Timestamp, total assets, cash and market value</td><td>Aligned benchmark value, risk mode and data-quality status for attribution</td></tr>
+        <tr><td>Watchlist &amp; runtime</td><td>Active watchlist with <span class="ed-mono">updated_at</span>, <span class="ed-mono">core_runtime</span> status/heartbeat, <span class="ed-mono">lane_activity</span>, and per-symbol <span class="ed-mono">quote_receipts</span></td><td>Point-in-time watchlist history and market-session classification</td></tr>
       </tbody>
     </table></div></div>
     <p class="ed-p"><strong>Dashboard contract — live SSE implemented; replay planned:</strong> <span class="ed-mono">drover.dashboard</span> serves versioned <span class="ed-mono">TerminalSnapshot</span> payloads with sequence/session IDs, generated-at time, quote/account sync times, <span class="ed-mono">/healthz</span> and <span class="ed-mono">/readyz</span>. The terminal handles LIVE, MOCK and STALE states with reconnect/backoff; recorded-session REPLAY remains planned.</p>
@@ -129,10 +130,10 @@ const toc = [
   </section>
   <section id="release-gates" class="ed-section">
     <h2 class="ed-h2">Delivery Order &amp; Acceptance Gates</h2>
-    <p class="ed-p">All gates below are outstanding. Passing local tests is necessary but does not establish live reliability or profitable behavior.</p>
+    <p class="ed-p">All operational acceptance gates below remain open until live session evidence is retained. Passing local tests is necessary but does not establish live reliability or profitable behavior.</p>
     <ol class="ed-steps">
-      <li><strong>1 · Supervised fixed-watchlist paper release.</strong> Implement the Chapter 02 freshness, emergency-exit and session contracts; connect minimum live telemetry. Retain three complete supervised sessions plus controlled disconnect/restart and ambiguous-order drills. Require no duplicate orders, no new exposure from stale inputs, reconciled broker/local state, and visible resolution or escalation of every remaining order/position. This is an engineering gate, not a profitability claim.</li>
-      <li><strong>2 · Discovery integration (implemented · locally tested; live acceptance pending).</strong> The quant ranker (<span class="ed-mono">drover.screener</span>), Shortlist role, submission tools, and <span class="ed-mono">run_core.py</span> wiring are implemented and locally tested for both scheduled screens, preserved holdings, watchlist-size limits, post-screen priming, and the maximum four flat-symbol replacements at the second screen. Live regular-session screen evidence remains outstanding alongside Gate 1.</li>
+      <li><strong>1 · Supervised fixed-watchlist paper release (live telemetry &amp; polling probe built; trading gates &amp; live sessions pending).</strong> Minimum live SSE telemetry (<span class="ed-mono">drover.dashboard</span>, <span class="ed-mono">web/</span>) and the read-only polling measurement CLI (<span class="ed-mono">scripts/measure_polling.py</span>) are implemented. Collect regular-session polling samples, implement calibrated Chapter 02 trading-side freshness, emergency-exit, and session contracts, and retain three complete supervised sessions plus controlled disconnect/restart and ambiguous-order drills. Require no duplicate orders, no new exposure from stale inputs, reconciled broker/local state, and visible resolution or escalation of every remaining order/position. This is an engineering gate, not a profitability claim.</li>
+      <li><strong>2 · Discovery integration (implemented · locally tested; live acceptance pending).</strong> The quant ranker (<span class="ed-mono">drover.screener</span>), Shortlist role, submission tools, mid-session cash-metric bootstrap (<span class="ed-mono">10:45–15:45 ET</span>), and <span class="ed-mono">run_core.py</span> / <span class="ed-mono">screen_dry_run.py</span> wiring are implemented and locally tested for scheduled and bootstrap screens, preserved holdings, watchlist-size limits, post-screen priming, and the maximum four flat-symbol replacements at regular post-open screens. Live regular-session screen evidence remains outstanding alongside Gate 1.</li>
       <li><strong>3 · Replay and research evidence.</strong> Implement point-in-time recording, deterministic recorded-decision replay and the historical fill model. Pass future-data rejection tests and publish frozen holdout/baseline results, agent-cost accounting and daily attribution.</li>
       <li><strong>4 · Unattended operations.</strong> Supply deployment artifacts, alerts, access controls, a restore drill meeting declared RPO/RTO, and an operator runbook. Retain paper-session evidence showing these controls working before marking the release operationally validated.</li>
     </ol>

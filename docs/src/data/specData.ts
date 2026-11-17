@@ -1,4 +1,4 @@
-/** Design specification v1.1: implementation status updated for Gate 2 discovery and live dashboard telemetry. Planned requirements are not implementation claims. */
+/** Design specification v1.1: implementation status updated through Gate 2 discovery, live dashboard telemetry, and read-only polling diagnostics. Planned requirements are not implementation claims. */
 
 export interface InvariantCard {
   num: string;
@@ -93,14 +93,14 @@ export const THREE_LANES: readonly LaneSpec[] = [
   {
     lane: 'Lane 0 · Fast Reflexes',
     runs: 'Pure Python on every quote (5s) and account poll (15s)',
-    budget: '0 LLM credits · latency unmeasured',
+    budget: '0 LLM credits · probe harness built',
     responsibility: 'Reconciles fills, evaluates NORMAL / DEFENSIVE / HALTED state machine, fires stop_price & take_profit exits, steps limit order convergence.',
   },
   {
     lane: 'Lane 1 · Portfolio Runs',
     runs: 'Qoder SDK (scheduled or risk-escalated)',
     budget: '75s timeout · 12 turns',
-    responsibility: 'Implemented: 08:45 & 10:05 ET SCREEN (Shortlist), 09:35 & 15:45 ET PORTFOLIO_REVIEW, and DEFENSIVE RISK_REVIEW.',
+    responsibility: 'Implemented: 08:45 & 10:05 ET SCREEN (+ 10:45–15:45 ET bootstrap), 09:35 & 15:45 ET PORTFOLIO_REVIEW, and DEFENSIVE RISK_REVIEW.',
   },
   {
     lane: 'Lane 2 · Symbol Mailbox',
@@ -117,7 +117,7 @@ export const TRIGGER_CATALOGUE: readonly TriggerSpec[] = [
   { trigger: 'NEWS', lane: 'Lane 2 (med)', condition: 'Unseen headline on held or watched symbol', purpose: 'Assess catalyst impact before or during a move' },
   { trigger: 'VOL_SPIKE', lane: 'Lane 2 (med)', condition: 'Bar volume/range exceeds k× rolling 20-bar baseline', purpose: 'Catch unscheduled momentum or institutional flow' },
   { trigger: 'BAR_CLOSE', lane: 'Lane 2 (low)', condition: '15m bar closes outside quiet dead-band', purpose: 'Routine check; quiet bars skip wake-up to save credits' },
-  { trigger: 'SCREEN', lane: 'Lane 1', condition: '08:45 ET (pre-open) and 10:05 ET (post-open)', purpose: 'Rank universe after macro prints and opening rotation' },
+  { trigger: 'SCREEN', lane: 'Lane 1', condition: '08:45 ET (pre-open), 10:05 ET (post-open), or 10:45–15:45 ET bootstrap', purpose: 'Rank universe after macro prints, opening rotation, or cold/stale mid-session start' },
   { trigger: 'PORTFOLIO_REVIEW', lane: 'Lane 1', condition: '09:35 ET (open) and 15:45 ET (pre-close gate)', purpose: 'Review full book; enforce mandatory overnight hold gate' },
   { trigger: 'RISK_REVIEW', lane: 'Lane 1', condition: 'Portfolio transitions into DEFENSIVE mode', purpose: 'Selectively trim weakest theses before hard halt' },
 ];
@@ -261,8 +261,8 @@ export const EMPIRICAL_PROBES: readonly EmpiricalProbe[] = [
   },
   {
     area: 'News & screening',
-    tools: 'quote_stock_screen · news_search',
-    finding: 'Server-side screening returns ~1,036 liquid US equities in one call. news_search includes raw HTML and occasional non-English items—cleaned in Python inside get_news_digest.',
+    tools: 'quote_stock_screen · quote_market_snapshot · quote_plate_list · news_search',
+    finding: 'Server-side screening returns ~1,036 liquid US equities (×1000 integer scaling; 20d turnover reported cumulatively). US plate lists + snapshots enrich sector movers; news_search HTML is stripped in Python.',
   },
   {
     area: 'Sandbox & OAuth',
@@ -277,7 +277,8 @@ export const MODULE_MAP: readonly ModuleStatusRow[] = [
   { pkg: 'drover.agent', role: 'Qoder SDK runtime sandbox, mediated drover MCP tools, Decision & Shortlist roles', status: 'decision & shortlist implemented', tone: 'up' },
   { pkg: 'drover.risk', role: 'Graduated NORMAL / DEFENSIVE / HALTED machine, weight clamping, hysteresis', status: 'implemented · local tests', tone: 'up' },
   { pkg: 'drover.execution', role: 'Urgency-aware limit convergence, ref-idempotent retries, Lane 0 virtual stops', status: 'implemented · local tests', tone: 'up' },
-  { pkg: 'drover.screener', role: 'Two-pass US universe filter, quantitative factor ranker, shortlist reconciliation', status: 'implemented · local tests', tone: 'up' },
+  { pkg: 'drover.screener', role: 'Two-pass US universe filter, phase-aware quant ranker, DiscoveryService & rotation reconciler', status: 'implemented · local tests', tone: 'up' },
+  { pkg: 'drover.diagnostics', role: 'Sanitized read-only Moomoo polling latency, receipt-gap, and quote-age measurement harness', status: 'implemented · local tests', tone: 'up' },
   { pkg: 'drover.research', role: 'Historical 15m/1d bar backtest harness, ReplayBroker, nightly drift report', status: 'planned', tone: 'muted' },
-  { pkg: 'drover.dashboard', role: 'Read-only FastAPI SSE backend and Quant Terminal frontend; recorded-session replay planned', status: 'live SSE built · replay planned', tone: 'accent' },
+  { pkg: 'drover.dashboard', role: 'Read-only FastAPI SSE backend, freshness/readiness probes, and chart-first Quant Terminal; replay planned', status: 'implemented · replay planned', tone: 'accent' },
 ];
