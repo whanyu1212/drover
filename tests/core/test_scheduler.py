@@ -1459,7 +1459,7 @@ async def test_execution_lock_serializes_apply_with_lane0_stop_exit(tmp_path: Pa
 
     risk = RiskEngine(store, DEFAULT_RISK_CONFIG)
     risk.update_risk_mode(at=clock.now)
-    executor = OrderExecutor(broker, store, DEFAULT_RISK_CONFIG)
+    executor = OrderExecutor(broker, store, DEFAULT_RISK_CONFIG, clock=clock)
     lane0 = Lane0Runner(store, risk, executor)
     lock = asyncio.Lock()
     scheduler = ThreeLaneScheduler(
@@ -1708,7 +1708,7 @@ async def test_core_run_contains_runner_error_while_lane0_keeps_running(tmp_path
         regime_symbols=("US.SPY",),
     )
     risk = RiskEngine(store, DEFAULT_RISK_CONFIG)
-    executor = OrderExecutor(broker, store, DEFAULT_RISK_CONFIG)
+    executor = OrderExecutor(broker, store, DEFAULT_RISK_CONFIG, clock=clock)
     execution_lock = asyncio.Lock()
     scheduler = ThreeLaneScheduler(
         store,

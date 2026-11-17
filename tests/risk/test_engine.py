@@ -301,8 +301,10 @@ def test_defensive_blocks_adds_but_allows_trims_and_keep_carries_stop(store: Sta
     ("symbol", "quote_age_s", "account_age_s", "reason"),
     [
         ("US.NVDA", 15, 45, None),
+        ("US.NVDA", -5, 0, None),
         ("US.NVDA", 16, 0, "stale inputs: US.NVDA quote received 16s ago (limit 15s)"),
-        ("US.NVDA", 0, 46, "stale inputs: account refreshed 46s ago (limit 45s)"),
+        ("US.NVDA", -6, 0, "stale inputs: US.NVDA quote is timestamped 6s in the future"),
+        ("US.NVDA", 0, 46, "stale inputs: account received 46s ago (limit 45s)"),
         ("US.MSFT", None, 0, "stale inputs: no quote received for US.MSFT"),
     ],
 )
@@ -313,7 +315,8 @@ def test_stale_inputs_block_risk_increase(
     account_age_s: int,
     reason: str | None,
 ) -> None:
-    """Limits are inclusive; a quote stored without a receipt time counts as never received."""
+    """Limits are inclusive, receipts over 5s in the future (a clock step back) count as stale,
+    and a quote stored without a receipt time counts as never received."""
     at = T0 + timedelta(minutes=1)
     received_at = None if quote_age_s is None else at - timedelta(seconds=quote_age_s)
     store.upsert_quotes([_quote(symbol, 100.0, at)], received_at=received_at)

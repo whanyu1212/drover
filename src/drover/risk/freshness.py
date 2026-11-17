@@ -4,9 +4,10 @@ Ages are measured from when Drover received data, not from the exchange time of 
 trade: a thinly traded symbol can show an old trade while polling is healthy, and the gate
 exists to stop new exposure when Drover's own view of the market or account has gone quiet.
 
-The verdict is derived from stored receipt times rather than a persisted latch. Every account
-refresh publishes orders, positions and cash in one transaction with one timestamp, so an
-account that is fresh again has necessarily been completely reconciled since it went stale.
+The verdict is derived from stored receipt times rather than a persisted latch. Only the
+ingestor's full account refresh (every order since the last sync, positions and cash in one
+transaction) stamps the account time, so an account that is fresh again has been completely
+reconciled since it went stale.
 """
 
 from collections.abc import Mapping
@@ -16,6 +17,11 @@ from typing import Self
 
 from drover.core.store import StateStore
 from drover.risk.config import RiskConfig
+
+STALE_INPUTS_PREFIX = "stale inputs: "
+# Receipts stamped further ahead than this mean the host clock stepped back; ages measured
+# against them would read as fresh until the clock caught up, so they count as stale.
+_FUTURE_TOLERANCE_S = 5.0
 
 
 @dataclass(frozen=True)
@@ -43,26 +49,24 @@ class InputFreshness:
         """Why the whole portfolio is degraded, or None when the account is fresh."""
         if self.account_updated_at is None:
             return "account has not been refreshed"
-        age = _age_s(self.at, self.account_updated_at)
-        if age > self.max_account_age_s:
-            return f"account refreshed {age:.0f}s ago (limit {self.max_account_age_s:.0f}s)"
-        return None
+        return _age_problem("account", self.at, self.account_updated_at, self.max_account_age_s)
 
     def quote_stale_reason(self, symbol: str) -> str | None:
         received = self.quote_received_at.get(symbol)
         if received is None:
             return f"no quote received for {symbol}"
-        age = _age_s(self.at, received)
-        if age > self.max_quote_age_s:
-            return f"{symbol} quote received {age:.0f}s ago (limit {self.max_quote_age_s:.0f}s)"
-        return None
+        return _age_problem(f"{symbol} quote", self.at, received, self.max_quote_age_s)
 
     def risk_increase_block(self, symbol: str) -> str | None:
         """Why adding exposure to `symbol` is blocked, or None when inputs are fresh."""
         reason = self.account_stale_reason or self.quote_stale_reason(symbol)
-        return f"stale inputs: {reason}" if reason is not None else None
+        return f"{STALE_INPUTS_PREFIX}{reason}" if reason is not None else None
 
 
-def _age_s(at: datetime, received: datetime) -> float:
-    # The core stamps and reads receipts with one clock, so a negative age is only rounding.
-    return max(0.0, (at - received).total_seconds())
+def _age_problem(label: str, at: datetime, received: datetime, limit_s: float) -> str | None:
+    age = (at - received).total_seconds()
+    if age < -_FUTURE_TOLERANCE_S:
+        return f"{label} is timestamped {-age:.0f}s in the future"
+    if age > limit_s:
+        return f"{label} received {age:.0f}s ago (limit {limit_s:.0f}s)"
+    return None

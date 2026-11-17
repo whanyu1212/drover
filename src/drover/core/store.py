@@ -402,15 +402,21 @@ class StateStore:
         at: datetime,
         snapshot: bool = False,
         equity_every: timedelta | None = None,
+        complete: bool = True,
     ) -> list[Fill]:
-        """Publish one complete broker refresh and its successful receipt time atomically."""
+        """Publish a broker refresh and its successful receipt time atomically.
+
+        Pass `complete=False` when `orders` covers only a recent window: the refresh is still
+        applied, but it does not count as a full account sync for freshness checks.
+        """
         with self._transaction():
             fills = self.apply_orders(orders, synced_at=at)
             self.replace_positions(positions)
             last = self.last_equity_time()
             due = equity_every is not None and (last is None or at - last >= equity_every)
             self.save_cash(cash, at, snapshot=snapshot or bool(fills) or due)
-            self._save_sync_time(_ACCOUNT_SYNC_KEY, at)
+            if complete:
+                self._save_sync_time(_ACCOUNT_SYNC_KEY, at)
             for order in orders:
                 self._db.execute(
                     "UPDATE execution_events SET resolved_us=? WHERE kind='OUTCOME_UNKNOWN' "
@@ -963,6 +969,16 @@ class StateStore:
                 "INSERT OR REPLACE INTO lane_activity VALUES (?,?,?,?,?)",
                 (lane, operation, status, _us(at), row[0] if row else None),
             )
+
+    def count_cancellations(self, *, ref_prefix: str, reason_prefix: str) -> int:
+        """Count orders cancelled with a reason starting `reason_prefix`, by ref prefix."""
+        with self._lock:
+            row = self._db.execute(
+                "SELECT COUNT(*) FROM execution_events WHERE kind='CANCELLED' "
+                "AND substr(ref, 1, ?) = ? AND substr(detail, 1, ?) = ?",
+                (len(ref_prefix), ref_prefix, len(reason_prefix), reason_prefix),
+            ).fetchone()
+        return int(row[0])
 
     def record_execution_event(self, event: ExecutionEvent) -> None:
         """Persist fixed execution descriptions; callers must never pass broker exception text."""

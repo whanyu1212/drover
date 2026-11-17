@@ -3,9 +3,9 @@
 import asyncio
 import logging
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from zoneinfo import ZoneInfo
 
@@ -32,7 +32,7 @@ from drover.core.models import (
 from drover.core.store import StateStore
 from drover.risk.config import DEFAULT_RISK_CONFIG, RiskConfig
 from drover.risk.engine import mark_equity
-from drover.risk.freshness import InputFreshness
+from drover.risk.freshness import STALE_INPUTS_PREFIX, InputFreshness
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +40,9 @@ NEW_YORK = ZoneInfo("America/New_York")
 _PLAN_REF_PREFIX = "plan-"
 _SYNC_MARGIN = timedelta(minutes=5)
 _MAX_EXIT_ATTEMPTS = 5
+# Stale-input cancels refund their attempt at most this often per plan, so a flapping feed
+# cannot spend the shared order-rate caps that exits also depend on.
+_MAX_STALE_PAUSES = 2
 _OPEN = (OrderStatus.SUBMITTED, OrderStatus.PARTIALLY_FILLED)
 
 
@@ -85,13 +88,18 @@ class OrderExecutor:
         broker: BrokerAdapter,
         store: StateStore,
         config: RiskConfig = DEFAULT_RISK_CONFIG,
+        *,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._broker = broker
         self._store = store
         self._config = config
+        # Freshness is judged at the moment of converging, not at the caller's `at`: Lane 0
+        # passes its tick start, which precedes receipts stamped later in the same tick.
+        self._clock = clock
         self._unknown_since: dict[str, datetime] = {}
         self._attempt_floor: dict[int, int] = {}
-        self._stale_symbols: frozenset[str] = frozenset()
+        self._stale_blocked: frozenset[str] = frozenset()
 
     async def cancel_all_open(self, *, at: datetime) -> tuple[list[OrderAction], list[Fill]]:
         open_orders = await asyncio.to_thread(self._store.orders, open_only=True)
@@ -119,18 +127,23 @@ class OrderExecutor:
             plans, key=lambda p: _plan_priority(p, positions.get(p.symbol), quotes, equity)
         )
         freshness = await asyncio.to_thread(
-            InputFreshness.from_store, self._store, self._config, at=at
+            InputFreshness.from_store, self._store, self._config, at=self._clock()
         )
-        self._log_freshness_change(freshness, [p.symbol for p in plans])
 
         actions: list[OrderAction] = []
         discovered_fills: list[Fill] = []
+        stale_blocked: dict[str, str] = {}
         for plan in ordered:
             sym_actions, sym_fills = await self._step_symbol(
-                plan, at=at, risk_mode=risk_mode, freshness=freshness
+                plan,
+                at=at,
+                risk_mode=risk_mode,
+                freshness=freshness,
+                stale_blocked=stale_blocked,
             )
             actions.extend(sym_actions)
             discovered_fills.extend(sym_fills)
+        self._log_stale_blocked_change(stale_blocked)
         return actions, discovered_fills
 
     async def _step_symbol(
@@ -140,6 +153,7 @@ class OrderExecutor:
         at: datetime,
         risk_mode: PortfolioRiskMode,
         freshness: InputFreshness,
+        stale_blocked: dict[str, str],
     ) -> tuple[list[OrderAction], list[Fill]]:
         if await self._awaiting_unknown_sync(plan.symbol):
             return [], []
@@ -162,6 +176,8 @@ class OrderExecutor:
 
         sym_open = await self._open_orders_for(plan.symbol)
         if (buy_block := _buy_block_reason(delta, plan.symbol, risk_mode, freshness)) is not None:
+            if buy_block.startswith(STALE_INPUTS_PREFIX):
+                stale_blocked[plan.symbol] = buy_block
             c_act, c_fills = await self._cancel_orders(
                 [o for o in sym_open if o.side is OrderSide.BUY], reason=buy_block, at=at
             )
@@ -174,16 +190,13 @@ class OrderExecutor:
         side = OrderSide.BUY if delta > 0 else OrderSide.SELL
         all_orders = await asyncio.to_thread(self._store.orders)
         if sym_open:
-            used = max(
-                _attempts_used(all_orders, plan.plan_id),
-                self._attempt_floor.get(plan.plan_id, 0),
-            )
+            _, counted = await self._attempt_counts(plan.plan_id, all_orders)
             cancel_why = _working_cancel_reason(
                 sym_open[0],
                 desired_side=side,
                 plan=plan,
                 quote=quote,
-                used_attempts=used,
+                used_attempts=counted,
                 config=self._config,
                 at=at,
             )
@@ -208,18 +221,35 @@ class OrderExecutor:
             actions.append(placed)
         return actions, fills
 
-    def _log_freshness_change(self, freshness: InputFreshness, symbols: list[str]) -> None:
-        stale = frozenset(s for s in symbols if freshness.risk_increase_block(s) is not None)
-        if stale == self._stale_symbols:
+    async def _attempt_counts(self, plan_id: int, all_orders: list[Order]) -> tuple[int, int]:
+        """Return the highest attempt number used and the attempts counted against the cap.
+
+        A buy cancelled because inputs went stale was paused, not spent, so up to
+        `_MAX_STALE_PAUSES` of them do not count; refs still advance past them because each
+        attempt number is used only once.
+        """
+        used = max(_attempts_used(all_orders, plan_id), self._attempt_floor.get(plan_id, 0))
+        paused = await asyncio.to_thread(
+            self._store.count_cancellations,
+            ref_prefix=f"{_PLAN_REF_PREFIX}{plan_id}:",
+            reason_prefix=STALE_INPUTS_PREFIX,
+        )
+        return used, used - min(paused, _MAX_STALE_PAUSES)
+
+    def _log_stale_blocked_change(self, stale_blocked: dict[str, str]) -> None:
+        blocked = frozenset(stale_blocked)
+        if blocked == self._stale_blocked:
             return
-        if stale:
-            reason = freshness.account_stale_reason or "quotes stale"
+        if blocked:
             logger.warning(
-                "degraded: risk increases blocked for %s (%s)", ", ".join(sorted(stale)), reason
+                "degraded: %s",
+                "; ".join(
+                    f"{symbol} buy blocked ({stale_blocked[symbol]})" for symbol in sorted(blocked)
+                ),
             )
         else:
-            logger.info("inputs fresh again; risk increases resumed")
-        self._stale_symbols = stale
+            logger.info("no buys blocked by stale inputs")
+        self._stale_blocked = blocked
 
     async def _clear_superseded_orders(
         self, plan: SymbolPlan, *, at: datetime
@@ -261,10 +291,8 @@ class OrderExecutor:
         all_orders: list[Order],
         at: datetime,
     ) -> OrderAction | None:
-        used = max(
-            _attempts_used(all_orders, plan.plan_id), self._attempt_floor.get(plan.plan_id, 0)
-        )
-        if used >= _max_attempts(plan):
+        used, counted = await self._attempt_counts(plan.plan_id, all_orders)
+        if counted >= _max_attempts(plan):
             return None
         if _chased_past_band(plan, side, quote.last_price):
             return OrderAction(
@@ -413,12 +441,14 @@ class OrderExecutor:
         orders = await self._broker.list_orders(since)
         positions = await self._broker.get_positions()
         cash = await self._broker.get_cash()
+        # Only orders since `since` are listed, so this is not a full account sync.
         fills = await asyncio.to_thread(
             self._store.publish_account,
             orders,
             positions,
             cash,
             at=at,
+            complete=False,
         )
         self._unknown_since.clear()
         return fills

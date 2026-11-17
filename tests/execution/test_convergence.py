@@ -86,7 +86,7 @@ async def _environment(
     await ingestor.rebuild()
     cfg = RiskConfig(kill_switch_path=tmp_path / "KILL")
     risk = RiskEngine(store, cfg)
-    executor = OrderExecutor(broker, store, cfg)
+    executor = OrderExecutor(broker, store, cfg, clock=clock)
     lane0 = Lane0Runner(store, risk, executor)
     return broker, store, risk, executor, lane0
 
@@ -145,7 +145,7 @@ async def test_waits_for_cancel_confirmation(
         assert len(failed) == 1 and failed[0].resolved_at is None
 
     # The gate must also survive an executor restart while cancellation is still pending.
-    executor = OrderExecutor(broker, store, risk.config)
+    executor = OrderExecutor(broker, store, risk.config, clock=clock)
     still_blocked, _ = await executor.converge(at=clock.now)
     assert all(action.kind is not ActionKind.PLACED for action in still_blocked)
     broker.blocked = False
@@ -238,7 +238,7 @@ async def test_rehalt_replaces_exhausted_emergency(tmp_path: Path, clock: Clock)
     clock.now += timedelta(minutes=2)
     risk.config.kill_switch_path.touch()
     risk.update_risk_mode(at=clock.now)  # Crash after risk persistence, before scheduling exits.
-    restarted = Lane0Runner(store, risk, OrderExecutor(broker, store, risk.config))
+    restarted = Lane0Runner(store, risk, OrderExecutor(broker, store, risk.config, clock=clock))
 
     await restarted.on_tick(TickUpdate(at=clock.now))
 
@@ -311,7 +311,7 @@ async def test_halt_revises_existing_exit(
         f"plan-{emergency.plan_id}:1",
     )
     clock.now += timedelta(seconds=5)
-    restarted = Lane0Runner(store, risk, OrderExecutor(broker, store, risk.config))
+    restarted = Lane0Runner(store, risk, OrderExecutor(broker, store, risk.config, clock=clock))
     await restarted.on_tick(TickUpdate(at=clock.now))
     assert store.plan("US.NVDA") == emergency
     assert [order.order_id for order in store.orders(open_only=True)] == [working.order_id]
@@ -449,7 +449,7 @@ async def test_unknown_order_outcome_pauses_until_account_sync(
     ingestor = Ingestor(broker, store, ["US.NVDA"], clock=clock, regime_symbols=())
     await ingestor.rebuild()
     risk = RiskEngine(store)
-    executor = OrderExecutor(broker, store)
+    executor = OrderExecutor(broker, store, clock=clock)
 
     clock.now += timedelta(seconds=5)
     risk.evaluate_plan(_target("US.NVDA", 0.10), tradable_symbols={"US.NVDA"}, at=clock.now)
@@ -555,7 +555,7 @@ async def test_rate_limit_prioritises_exit_ahead_of_new_buy(tmp_path: Path, cloc
     await Ingestor(broker, store, ["US.AAPL", "US.NVDA"], clock=clock, regime_symbols=()).rebuild()
     cfg = RiskConfig(max_orders_per_min=1)
     risk = RiskEngine(store, cfg)
-    executor = OrderExecutor(broker, store, cfg)
+    executor = OrderExecutor(broker, store, cfg, clock=clock)
 
     # AAPL sorts before NVDA, so without priority sorting AAPL BUY would take the 1 slot.
     risk.evaluate_plan(
@@ -745,7 +745,7 @@ async def test_off_hours_halt_cancels_preexisting_orders_on_open_only(
     ]
 
 
-async def test_partial_quote_outage_blocks_only_stale_symbol(
+async def test_partial_outage_blocks_stale_symbol(
     env: tuple[FakeBroker, StateStore, RiskEngine, OrderExecutor, Lane0Runner],
     clock: Clock,
     caplog: pytest.LogCaptureFixture,
@@ -767,15 +767,18 @@ async def test_partial_quote_outage_blocks_only_stale_symbol(
     assert [(a.symbol, a.kind) for a in recovered] == [("US.NVDA", ActionKind.PLACED)]
     # Degraded operation is flagged once on entry and once on recovery.
     assert [(r.levelname, r.getMessage()) for r in caplog.records] == [
-        ("WARNING", "degraded: risk increases blocked for US.NVDA (quotes stale)"),
-        ("INFO", "inputs fresh again; risk increases resumed"),
+        (
+            "WARNING",
+            "degraded: US.NVDA buy blocked "
+            "(stale inputs: US.NVDA quote received 16s ago (limit 15s))",
+        ),
+        ("INFO", "no buys blocked by stale inputs"),
     ]
 
 
-async def test_stale_account_cancels_buys_until_account_refresh(
+async def test_stale_account_cancels_buys(
     env: tuple[FakeBroker, StateStore, RiskEngine, OrderExecutor, Lane0Runner],
     clock: Clock,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
     broker, store, risk, executor, _ = env
     risk.evaluate_plan(_target("US.NVDA"), tradable_symbols={"US.NVDA"}, at=clock.now)
@@ -785,16 +788,79 @@ async def test_stale_account_cancels_buys_until_account_refresh(
     await poller.poll_quotes()
 
     stale, _ = await executor.converge(at=clock.now)
-    # The cancellation reconciles the account, but nothing may be placed in the same pass.
     assert [(a.kind, a.order_id) for a in stale] == [(ActionKind.CANCELLED, placed.order_id)]
-    assert stale[0].detail == "stale inputs: account refreshed 46s ago (limit 45s)"
-    assert "blocked for US.NVDA (account refreshed 46s ago (limit 45s))" in caplog.text
+    assert stale[0].detail == "stale inputs: account received 46s ago (limit 45s)"
     assert store.orders(open_only=True) == []
 
-    # The stale cancel used attempt 1 of the plan's two, so the resumed order is attempt 2.
+    # The cancel's windowed reconcile is not a full account sync, so buys stay blocked.
+    still_stale, _ = await executor.converge(at=clock.now)
+    assert still_stale == []
+
     await poller.poll_account()
     resumed, _ = await executor.converge(at=clock.now)
     assert [(a.kind, a.ref) for a in resumed] == [(ActionKind.PLACED, "plan-1:2")]
+
+
+async def test_stale_cancel_keeps_attempt_budget(
+    env: tuple[FakeBroker, StateStore, RiskEngine, OrderExecutor, Lane0Runner],
+    clock: Clock,
+) -> None:
+    """A PASSIVE plan has one attempt; a polling gap pauses it rather than spending it."""
+    broker, store, risk, executor, _ = env
+    risk.evaluate_plan(
+        _target("US.NVDA", urgency=Urgency.PASSIVE), tradable_symbols={"US.NVDA"}, at=clock.now
+    )
+    [placed], _ = await executor.converge(at=clock.now)
+    clock.now += timedelta(seconds=16)
+    paused, _ = await executor.converge(at=clock.now)
+    poller = _poller(broker, store, clock)
+    await poller.poll_quotes()
+    await poller.poll_account()
+
+    # A restarted executor reads the paused attempt back from the store.
+    restarted = OrderExecutor(broker, store, risk.config, clock=clock)
+    resumed, _ = await restarted.converge(at=clock.now)
+
+    assert [(a.kind, a.order_id) for a in paused] == [(ActionKind.CANCELLED, placed.order_id)]
+    assert [(a.kind, a.ref) for a in resumed] == [(ActionKind.PLACED, "plan-1:2")]
+
+
+async def test_stale_pauses_are_capped(
+    env: tuple[FakeBroker, StateStore, RiskEngine, OrderExecutor, Lane0Runner],
+    clock: Clock,
+) -> None:
+    """A flapping feed re-places a PASSIVE entry twice, then the attempt budget applies."""
+    broker, store, risk, executor, _ = env
+    risk.evaluate_plan(
+        _target("US.NVDA", urgency=Urgency.PASSIVE), tradable_symbols={"US.NVDA"}, at=clock.now
+    )
+    poller = _poller(broker, store, clock)
+    refs: list[str | None] = []
+    for _ in range(4):
+        placed, _ = await executor.converge(at=clock.now)
+        refs.extend(a.ref for a in placed if a.kind is ActionKind.PLACED)
+        clock.now += timedelta(seconds=16)
+        await executor.converge(at=clock.now)  # stale: cancels any resting buy
+        await poller.poll_quotes()
+        await poller.poll_account()
+
+    assert refs == ["plan-1:1", "plan-1:2", "plan-1:3"]
+
+
+async def test_freshness_uses_current_clock(
+    env: tuple[FakeBroker, StateStore, RiskEngine, OrderExecutor, Lane0Runner],
+    clock: Clock,
+) -> None:
+    """Lane 0 converges with its tick start time; quote ages are judged at the current time."""
+    _, store, risk, executor, _ = env
+    tick_start = clock.now
+    risk.evaluate_plan(_target("US.NVDA"), tradable_symbols={"US.NVDA"}, at=tick_start)
+    clock.now += timedelta(seconds=16)
+
+    actions, _ = await executor.converge(at=tick_start)
+
+    assert actions == []
+    assert store.orders(open_only=True) == []
 
 
 async def test_stale_inputs_still_place_exits(
