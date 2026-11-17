@@ -81,6 +81,37 @@ uv run python scripts/broker_smoke.py --account <PAPER_ACCOUNT_ID>
 uv run python scripts/run_ingestion.py --account <PAPER_ACCOUNT_ID> --seconds 60
 ```
 
+### Read-only polling measurements
+
+Measure the current ingestion schedule before choosing execution freshness thresholds:
+
+```bash
+uv run python scripts/measure_polling.py --account <PAPER_ACCOUNT_ID> \
+  --seconds 1800 --symbols US.AAPL,US.SPY --output reports/polling-market-hours
+
+# Rebuild the summary from retained measurements without contacting the broker
+uv run python scripts/measure_polling.py --summarize --output reports/polling-market-hours
+```
+
+The probe uses the existing 5-second quote and 15-second account polling schedule,
+including bar polling and regime benchmarks. It uses a temporary database and a
+read-only tool allowlist; it never starts the trading core or dashboard servers.
+Reports contain timing metrics rather than account balances, order details, credentials,
+or raw broker responses. Use a new output directory for each run.
+
+Collect a 30-minute regular-session sample, including the open and a bar boundary, then
+repeat in a quieter trading window. An off-hours run is a connection baseline only.
+Compare per-tool latency, complete account-refresh latency, successful receipt gaps,
+per-symbol quote timestamp age, missing quotes, and failures. The broker's `data_time`
+age is not proven exchange-to-client latency; repeated timestamps can reflect inactive
+trading or feed behavior. Receipt gaps also expose contention in the sequential scheduler.
+
+Do not choose a cutoff from request latency alone: account for polling gaps, source age,
+failures, and sample size. Keep the proposed 15-second quote / 45-second account execution
+thresholds unimplemented until market-hours measurements support them. This probe does
+not include strategy execution or order-submission load, so validate again during the
+supervised paper session before treating the thresholds as operational guarantees.
+
 ### Quant Terminal dashboard (`web/`, Vercel)
 
 For a supervised local session, run the read-only API alongside the core:
