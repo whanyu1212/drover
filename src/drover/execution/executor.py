@@ -167,8 +167,9 @@ class OrderExecutor:
     async def refresh_quotes(self, symbols: Collection[str]) -> dict[str, str]:
         """Fetch fresh quotes for any of `symbols` whose stored quote is stale or missing.
 
-        One batched broker call covers every stale symbol. Returns the symbols that are still
-        stale afterwards, with the reason, so callers never act on them as if priced.
+        One batched broker call covers every stale symbol. Returns every requested symbol that
+        is stale afterwards, with the reason, so callers never act on them as if priced. All of
+        `symbols` are rechecked, since a quote that was fresh can expire while the fetch runs.
         """
         stale = await self.stale_quotes(symbols)
         if not stale:
@@ -177,10 +178,10 @@ class OrderExecutor:
             quotes = await self._broker.get_quotes(sorted(stale))
         except (BrokerTransportError, BrokerApiError, BrokerResponseError) as err:
             logger.warning("on-demand quote fetch failed for %s: %s", ", ".join(sorted(stale)), err)
-            return stale
+            quotes = []
         if quotes:
             await asyncio.to_thread(self._store.upsert_quotes, quotes, received_at=self._clock())
-        return await self.stale_quotes(stale)
+        return await self.stale_quotes(symbols)
 
     async def stale_quotes(self, symbols: Collection[str]) -> dict[str, str]:
         """Which of `symbols` lack a fresh, usable quote now, with the reason; no fetching."""
@@ -473,7 +474,10 @@ class OrderExecutor:
             and await self._sell_quote_block(plan.symbol) is not None
         ):
             # Without a fresh quote nothing could replace them, so older sells keep resting.
+            # They may cover less than the new exit needs, so a blocked exit still alerts.
             superseded = [o for o in superseded if o.side is not OrderSide.SELL]
+            if plan.stance is PlanStance.EXIT or plan.approved_weight == 0:
+                await self._flag_exit_blocked(plan.symbol, _EXIT_UNPRICEABLE, at=at)
         return await self._cancel_orders(superseded, reason="superseded plan revision", at=at)
 
     async def _open_orders_for(self, symbol: str) -> list[Order]:

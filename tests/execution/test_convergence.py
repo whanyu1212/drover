@@ -1619,6 +1619,10 @@ async def test_outage_keeps_superseded_sell(tmp_path: Path, clock: Clock, via_ha
         await executor.converge(at=clock.now)
 
     assert [o.order_id for o in store.orders(open_only=True)] == [placed.order_id]
+    # The older sell still rests, but the exit it was meant to become is blocked: say so.
+    assert _alerts(store, "EXIT_BLOCKED") == [
+        ("US.NVDA", "EXIT held: no fresh quote to price it", True)
+    ]
 
 
 async def test_zero_price_is_no_quote(tmp_path: Path, clock: Clock) -> None:
@@ -1680,3 +1684,27 @@ async def test_stop_alert_settles_off_hours(tmp_path: Path, clock: Clock, settle
         await lane0.on_tick(TickUpdate(at=clock.now))  # halt flatten replaces the KEEP plan
 
     assert [open_ for _, _, open_ in _alerts(store, "STOP_UNPROTECTED")] == [False]
+
+
+async def test_refresh_rechecks_every_symbol(tmp_path: Path, clock: Clock) -> None:
+    """A quote that was fresh before a slow fetch for another symbol can expire during it."""
+
+    class SlowFetch(_QuoteFeed):
+        async def get_quotes(self, symbols: Sequence[str]) -> list[Quote]:
+            clock.now += timedelta(seconds=2)
+            return await super().get_quotes(symbols)
+
+    broker = SlowFetch(clock)
+    _, store, _, executor, _ = await _held_env(tmp_path, clock, RiskConfig(), broker)
+    clock.now += timedelta(seconds=14)  # every stored quote is 14s old, just inside 15s
+    store.upsert_quotes(
+        [_quote("US.AAPL", 200.0, clock.now)], received_at=clock.now - timedelta(seconds=20)
+    )
+    broker.quotes_down = True
+    broker.quote_calls.clear()
+
+    stale = await executor.refresh_quotes(["US.NVDA", "US.AAPL"])
+
+    # Only AAPL was stale and fetched, but NVDA aged to 16s while that fetch ran.
+    assert broker.quote_calls == [["US.AAPL"]]
+    assert sorted(stale) == ["US.AAPL", "US.NVDA"]
