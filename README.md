@@ -83,6 +83,49 @@ uv run python scripts/run_ingestion.py --account <PAPER_ACCOUNT_ID> --seconds 60
 
 ### Quant Terminal dashboard (`web/`, Vercel)
 
+For a supervised local session, run the read-only API alongside the core:
+
+```bash
+# In one terminal; reads the same SQLite file as scripts/run_core.py
+uv run python scripts/run_dashboard.py --db data/drover.db
+
+# In another terminal
+cd web
+PUBLIC_API_URL=http://127.0.0.1:8000 npx astro dev --background
+```
+
+The API binds to loopback and never calls the broker or writes to the database. Start the
+matching core to create or migrate its database. A missing database or schema mismatch is
+shown as unavailable. The API can start first and picks up the database on its next poll.
+Use `--origin` to allow a specific frontend origin; CORS is not authentication. Remote
+access needs an authenticated HTTPS proxy and is outside this local-session setup.
+
+`GET /api/snapshot` and `GET /api/stream` serve the same versioned full snapshot every two
+seconds by default. `/healthz` checks the API; `/readyz` returns 503 unless core telemetry
+is fresh. Default age limits are 30 seconds for quote receipts, 60 seconds for account
+refreshes, and 150 seconds for the core heartbeat (written every 60 seconds). These are
+dashboard indicators, not trading safety gates. A fresh receipt does not prove a recent
+exchange trade; market-session classification currently remains unknown.
+
+The terminal keeps last-known values on disconnection, marks them stale, and reconnects
+with bounded backoff. Live views show recorded equity/exposure, plans, working orders,
+run summaries, and unresolved execution issues. Missing values stay unavailable. SPY
+comparison, full causal traces, per-tool timing, and recorded-session replay remain planned.
+Histories are bounded (100 audit records, 2,500 equity points); current orders and unresolved
+execution issues take priority, with a warning when they exceed the display limit.
+
+Before the first paper session, confirm the account and core are running, check freshness
+and outstanding issues, and compare the displayed account state to the broker. This
+dashboard does not establish session reliability or authorize unattended operation.
+
+Frontend contract and reconnect tests:
+
+```bash
+node --experimental-strip-types --test web/src/lib/*.test.mjs
+```
+
+For standalone demo mode:
+
 ```bash
 cd web
 npm install

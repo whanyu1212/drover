@@ -2,10 +2,10 @@
 
 import { CHART_SERIES, type ChartSeries } from '../data/terminalData';
 import { escapeHtml } from './htmlEscape';
-import { projectEquitySeries, type ProjectedPoint } from './svgGeometry';
+import { formatEquityAxisLabel, projectEquitySeries, type ProjectedPoint } from './svgGeometry';
 
 export interface EquityChartHandle {
-  updateSeries: (series5d?: ChartSeries, series1d?: ChartSeries) => void;
+  updateSeries: (series5d: ChartSeries | null, series1d: ChartSeries | null) => void;
 }
 
 function setAttr(id: string, attr: string, value: string): void {
@@ -16,10 +16,10 @@ function fmtMoney(v: number): string {
   return '$' + Math.round(v).toLocaleString('en-US');
 }
 
-function formatReadout(pt: ProjectedPoint): string {
-  const alphaBps = Math.round((pt.eqRet - pt.spyRet) * 100);
+function formatReadout(pt: ProjectedPoint, benchmarkAvailable = true): string {
+  const alphaBps = Math.round((pt.eqRet - (pt.spyRet ?? 0)) * 100);
   const eqSign = pt.eqRet >= 0 ? '+' : '−';
-  const spySign = pt.spyRet >= 0 ? '+' : '−';
+  const spySign = (pt.spyRet ?? 0) >= 0 ? '+' : '−';
   const aSign = alphaBps >= 0 ? '+' : '−';
   const eqColor = pt.eqRet >= 0 ? 'var(--qt-emerald)' : 'var(--qt-crimson)';
   const fillPill = pt.fill
@@ -29,23 +29,23 @@ function formatReadout(pt: ProjectedPoint): string {
     `<span>${escapeHtml(pt.t)}</span>`,
     `<span class="text-fg" style="font-weight: 700;">${fmtMoney(pt.eq)}</span>`,
     `<span style="color: ${eqColor};">Drover ${eqSign}${Math.abs(pt.eqRet).toFixed(2)}%</span>`,
-    `<span>SPY ${spySign}${Math.abs(pt.spyRet).toFixed(2)}%</span>`,
-    `<span class="ws-readout-alpha">Alpha ${aSign}${Math.abs(alphaBps)} bps</span>`,
-    `<span>Exposure ${pt.exp.toFixed(1)}%</span>`,
+    benchmarkAvailable && pt.spyRet !== null ? `<span>SPY ${spySign}${Math.abs(pt.spyRet).toFixed(2)}%</span>` : '<span>Benchmark unavailable</span>',
+    benchmarkAvailable && pt.spyRet !== null ? `<span class="ws-readout-alpha">Alpha ${aSign}${Math.abs(alphaBps)} bps</span>` : '',
+    `<span>Exposure ${pt.exp === null ? '—' : pt.exp.toFixed(1)}%</span>`,
     fillPill,
   ].join('');
 }
 
-function buildGridSvg(labels: readonly number[], yMin: number, yMax: number, isFiveDay: boolean): string {
+function buildGridSvg(labels: readonly number[], yMin: number, yMax: number): string {
   const y0 = 10;
   const y1 = 186;
   const span = yMax - yMin || 1;
   return labels
     .map((val) => {
       const y = y1 - ((val - yMin) / span) * (y1 - y0);
-      const lbl = isFiveDay ? `${(val / 1_000_000).toFixed(2)}M` : `$${(val / 1000).toFixed(0)}k`;
+      const lbl = formatEquityAxisLabel(val);
       return `<line x1="56" y1="${y.toFixed(1)}" x2="746" y2="${y.toFixed(1)}" stroke="var(--qt-border)" stroke-width="1"></line>
-              <text x="4" y="${(y + 4).toFixed(1)}" fill="var(--qt-muted)" font-size="12" class="qt-mono">${lbl}</text>`;
+              <text x="52" text-anchor="end" y="${(y + 4).toFixed(1)}" fill="var(--qt-muted)" font-size="9" class="qt-mono">${lbl}</text>`;
     })
     .join('');
 }
@@ -147,7 +147,7 @@ export function mountEquityChart(): EquityChartHandle {
     return { updateSeries: () => {} };
   }
 
-  let seriesMap: Record<'5D' | '1D', ChartSeries> = {
+  let seriesMap: Record<'5D' | '1D', ChartSeries | null> = {
     '5D': CHART_SERIES['5D'],
     '1D': CHART_SERIES['1D'],
   };
@@ -158,11 +158,25 @@ export function mountEquityChart(): EquityChartHandle {
     activeRange = range;
     styleRangeButtons(range);
     const cfg = seriesMap[range];
+    hoverGroup.setAttribute('opacity', '0');
+    const benchmark = document.getElementById('benchmark-legend');
+    if (benchmark) benchmark.textContent = cfg && cfg.benchmarkAvailable !== false ? 'SPY · normalized' : 'Benchmark unavailable';
+    if (!cfg || cfg.points.length === 0) {
+      projected = [];
+      for (const id of ['qt-eq-line', 'qt-eq-area', 'qt-spy-line', 'qt-exp-line', 'qt-exp-area']) setAttr(id, 'd', '');
+      for (const id of ['qt-eq-grid', 'qt-exp-grid', 'qt-eq-markers', 'qt-xaxis']) { const el = document.getElementById(id); if (el) el.innerHTML = ''; }
+      readout.textContent = 'No equity history available';
+      return;
+    }
     projected = projectEquitySeries(cfg);
-    eqGrid.innerHTML = buildGridSvg(cfg.yLabels, cfg.yMin, cfg.yMax, range === '5D');
+    eqGrid.innerHTML = buildGridSvg(cfg.yLabels, cfg.yMin, cfg.yMax);
     expGrid.innerHTML = buildExposureGridSvg();
     updateChartPaths(projected, cfg.xTicks);
-    if (projected.length > 0) readout.innerHTML = formatReadout(projected[projected.length - 1]);
+    if (cfg.benchmarkAvailable === false || cfg.points.some((point) => point.spyRet === null)) setAttr('qt-spy-line', 'd', '');
+    if (cfg.points.some((point) => point.exp === null)) { setAttr('qt-exp-line', 'd', ''); setAttr('qt-exp-area', 'd', ''); }
+    setAttr('qt-hspy', 'visibility', cfg.benchmarkAvailable === false || cfg.points.some((point) => point.spyRet === null) ? 'hidden' : 'visible');
+    setAttr('qt-hexp', 'visibility', cfg.points.some((point) => point.exp === null) ? 'hidden' : 'visible');
+    if (projected.length > 0) readout.innerHTML = formatReadout(projected[projected.length - 1], seriesMap[activeRange]?.benchmarkAvailable !== false);
   };
 
   hit.addEventListener('mousemove', (e) => {
@@ -171,12 +185,12 @@ export function mountEquityChart(): EquityChartHandle {
     const nearest = findNearestPoint(projected, ((e.clientX - rect.left) / rect.width) * 760);
     hoverGroup.setAttribute('opacity', '1');
     updateCrosshair(nearest);
-    readout.innerHTML = formatReadout(nearest);
+    readout.innerHTML = formatReadout(nearest, seriesMap[activeRange]?.benchmarkAvailable !== false);
   });
 
   hit.addEventListener('mouseleave', () => {
     hoverGroup.setAttribute('opacity', '0');
-    if (projected.length > 0) readout.innerHTML = formatReadout(projected[projected.length - 1]);
+    if (projected.length > 0) readout.innerHTML = formatReadout(projected[projected.length - 1], seriesMap[activeRange]?.benchmarkAvailable !== false);
   });
 
   document.querySelectorAll<HTMLButtonElement>('[data-range]').forEach((btn) => {
@@ -187,8 +201,8 @@ export function mountEquityChart(): EquityChartHandle {
   return {
     updateSeries: (series5d, series1d) => {
       seriesMap = {
-        '5D': series5d ?? seriesMap['5D'],
-        '1D': series1d ?? seriesMap['1D'],
+        '5D': series5d,
+        '1D': series1d,
       };
       renderRange(activeRange);
     },

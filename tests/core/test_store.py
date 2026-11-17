@@ -26,7 +26,7 @@ from drover.core.models import (
     Urgency,
     WatchlistEntry,
 )
-from drover.core.store import StateStore
+from drover.core.store import STATE_SCHEMA_VERSION, StateStore
 
 T0 = datetime(2026, 11, 16, 15, 0, tzinfo=UTC)
 
@@ -100,7 +100,7 @@ def test_schema_created_once(db_path: Path) -> None:
 
     second = StateStore(db_path)
 
-    assert second.schema_version == 4
+    assert second.schema_version == STATE_SCHEMA_VERSION
     assert [p.symbol for p in second.positions()] == ["US.AAPL"]
 
 
@@ -223,6 +223,10 @@ def test_upgrades_older_schema(db_path: Path) -> None:
     raw = sqlite3.connect(db_path)
     raw.executescript(
         """
+        DROP TABLE core_runtime;
+        DROP TABLE lane_activity;
+        DROP TABLE execution_events;
+        DROP TABLE quote_receipts;
         DROP TABLE sync_state;
         DROP TABLE watchlist;
         DROP TABLE symbol_plans;
@@ -237,7 +241,7 @@ def test_upgrades_older_schema(db_path: Path) -> None:
 
     upgraded = StateStore(db_path)
 
-    assert upgraded.schema_version == 4
+    assert upgraded.schema_version == STATE_SCHEMA_VERSION
     assert upgraded.last_order_sync() is None
     assert upgraded.plans() == []
     assert [p.symbol for p in upgraded.positions()] == ["US.AAPL"]
@@ -261,11 +265,15 @@ def test_upgrades_halt_timestamp(db_path: Path, mode: PortfolioRiskMode) -> None
     )
     store.close()
     with sqlite3.connect(db_path) as raw:
-        raw.executescript("ALTER TABLE risk_state DROP COLUMN halted_us; PRAGMA user_version = 3;")
+        raw.executescript(
+            "DROP TABLE core_runtime; DROP TABLE lane_activity; DROP TABLE execution_events; "
+            "DROP TABLE quote_receipts; ALTER TABLE risk_state DROP COLUMN halted_us; "
+            "PRAGMA user_version = 3;"
+        )
 
     upgraded = StateStore(db_path)
     snapshot = upgraded.risk_state()
-    assert upgraded.schema_version == 4
+    assert upgraded.schema_version == STATE_SCHEMA_VERSION
     assert snapshot is not None and snapshot.mode is mode
     assert snapshot.day_start_equity == 1_000_000
     assert snapshot.session_peak_equity == 1_010_000
@@ -273,7 +281,7 @@ def test_upgrades_halt_timestamp(db_path: Path, mode: PortfolioRiskMode) -> None
     assert snapshot.halted_at == (T0 if mode is PortfolioRiskMode.HALTED else None)
     upgraded.close()
     reopened = StateStore(db_path)
-    assert reopened.schema_version == 4
+    assert reopened.schema_version == STATE_SCHEMA_VERSION
     assert reopened.risk_state() == snapshot
 
 
@@ -515,3 +523,186 @@ async def test_concurrent_to_thread_reads_and_writes(store: StateStore) -> None:
     q = store.quote("US.NVDA")
     assert q is not None and 140.0 <= q.last_price <= 149.0
     assert store.last_heartbeat() is not None
+
+
+def test_account_publish_rolls_back(store: StateStore, db_path: Path) -> None:
+    initial = CashBalance(cash=1000, buying_power=1000, total_assets=1000, market_value=0)
+    store.publish_account([], [], initial, at=T0, snapshot=True)
+    with sqlite3.connect(db_path) as raw:
+        raw.execute(
+            "CREATE TRIGGER fail_cash BEFORE INSERT ON cash BEGIN SELECT RAISE(ABORT, 'test'); END"
+        )
+    filled = _order(status=OrderStatus.FILLED, filled_qty=10, avg_fill_price=100)
+    with pytest.raises(sqlite3.IntegrityError, match="test"):
+        store.publish_account(
+            [filled],
+            [Position(symbol="US.AAPL", qty=10, avg_cost=100, market_value=1000)],
+            initial,
+            at=T0 + timedelta(seconds=15),
+            snapshot=True,
+        )
+    state = store.dashboard_state()
+    assert state.cash == initial
+    assert state.positions == state.orders == state.fills == ()
+    assert state.account_updated_at == T0
+    assert store.last_order_sync() == T0
+    assert len(state.equity) == 1
+
+
+def test_dashboard_snapshot_consistent(
+    store: StateStore, db_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    before = CashBalance(cash=1000, buying_power=1000, total_assets=1000, market_value=0)
+    after = CashBalance(cash=0, buying_power=0, total_assets=1000, market_value=1000)
+    store.publish_account([], [], before, at=T0)
+    reader = StateStore(db_path, read_only=True)
+    original = reader.cash
+
+    def publish_during_read() -> CashBalance | None:
+        store.publish_account(
+            [_order()],
+            [Position(symbol="US.AAPL", qty=10, avg_cost=100, market_value=1000)],
+            after,
+            at=T0 + timedelta(seconds=15),
+        )
+        return original()
+
+    monkeypatch.setattr(reader, "cash", publish_during_read)
+    try:
+        snapshot = reader.dashboard_state()
+        assert snapshot.cash == before
+        assert snapshot.orders == snapshot.positions == ()
+        assert snapshot.account_updated_at == T0
+        assert store.dashboard_state().cash == after
+    finally:
+        reader.close()
+
+
+def test_uncertainty_requires_observed_order(store: StateStore) -> None:
+    from drover.core.models import ExecutionEvent
+
+    cash = CashBalance(cash=1000, buying_power=1000, total_assets=1000, market_value=0)
+    store.record_execution_event(
+        ExecutionEvent(
+            kind="OUTCOME_UNKNOWN",
+            symbol="US.AAPL",
+            detail="awaiting sync",
+            ref="plan-1:1",
+            at=T0,
+        )
+    )
+    later = T0 + timedelta(seconds=15)
+    store.publish_account([], [], cash, at=later)
+    assert store.dashboard_state().execution_events[0].resolved_at is None
+    store.publish_account([_order()], [], cash, at=later)
+    assert store.dashboard_state().execution_events[0].resolved_at == later
+
+
+def test_restart_clears_active_lanes(store: StateStore) -> None:
+    store.start_runtime("old", T0)
+    store.record_lane_activity(2, "decision", "running", T0)
+    store.record_heartbeat(T0)
+    later = T0 + timedelta(minutes=5)
+    store.start_runtime("new", later)
+    state = store.dashboard_state()
+    assert state.runtime is not None and state.runtime.instance_id == "new"
+    assert state.runtime.status == "starting"
+    assert state.lane_activity == ()
+    assert state.heartbeat_at is None
+
+
+def test_quote_receipts_are_independent(store: StateStore) -> None:
+    quote = Quote(
+        symbol="US.AAPL",
+        last_price=100,
+        prev_close=99,
+        open=99,
+        high=101,
+        low=98,
+        volume=100,
+        ts=T0,
+    )
+    later = T0 + timedelta(minutes=5)
+    store.upsert_quotes([quote], received_at=later)
+    store.upsert_quotes([], received_at=later + timedelta(seconds=5))
+    state = store.dashboard_state()
+    assert state.quotes[0].ts == T0
+    assert state.quote_receipts == {"US.AAPL": later}
+    assert state.quotes_received_at == later + timedelta(seconds=5)
+
+
+@pytest.mark.parametrize("limit,equity_limit", [(0, 10), (501, 10), (10, 0), (10, 5001)])
+def test_dashboard_limits_rejected(store: StateStore, limit: int, equity_limit: int) -> None:
+    with pytest.raises(ValueError, match="limits"):
+        store.dashboard_state(limit=limit, equity_limit=equity_limit)
+
+
+def test_current_state_survives_history(store: StateStore) -> None:
+    from drover.core.models import ExecutionEvent
+
+    store.record_submitted_order(_order(order_id="working"))
+    store.record_execution_event(
+        ExecutionEvent(
+            kind="OUTCOME_UNKNOWN",
+            symbol="US.AAPL",
+            detail="awaiting sync",
+            ref="unknown",
+            at=T0,
+        )
+    )
+    store.record_execution_event(
+        ExecutionEvent(
+            kind="CANCEL_FAILED",
+            symbol="US.AAPL",
+            detail="cancel failed",
+            order_id="working",
+            at=T0,
+        )
+    )
+    for index in range(110):
+        later = T0 + timedelta(seconds=index + 1)
+        store.record_submitted_order(
+            _order(
+                order_id=f"closed-{index}",
+                status=OrderStatus.CANCELLED,
+                created_at=later,
+            )
+        )
+        store.record_execution_event(
+            ExecutionEvent(
+                kind="SKIPPED_BAND",
+                symbol="US.AAPL",
+                detail="outside band",
+                at=later,
+            )
+        )
+    state = store.dashboard_state()
+    assert len(state.orders) == len(state.execution_events) == 100
+    assert state.orders[0].order_id == "working"
+    assert {event.kind for event in state.execution_events[:2]} == {
+        "OUTCOME_UNKNOWN",
+        "CANCEL_FAILED",
+    }
+    assert state.open_order_count == 1
+    assert state.unresolved_execution_count == 2
+
+
+def test_current_state_reports_overflow(store: StateStore) -> None:
+    from drover.core.models import ExecutionEvent
+
+    for index in range(3):
+        store.record_submitted_order(_order(order_id=f"working-{index}"))
+        store.record_execution_event(
+            ExecutionEvent(
+                kind="OUTCOME_UNKNOWN",
+                symbol="US.AAPL",
+                detail="awaiting sync",
+                ref=f"unknown-{index}",
+                at=T0,
+            )
+        )
+    state = store.dashboard_state(limit=2)
+    assert len(state.orders) == len(state.execution_events) == 2
+    assert all(order.status is OrderStatus.SUBMITTED for order in state.orders)
+    assert all(event.kind == "OUTCOME_UNKNOWN" for event in state.execution_events)
+    assert state.open_order_count == state.unresolved_execution_count == 3

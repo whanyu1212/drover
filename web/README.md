@@ -19,5 +19,5 @@ npx astro dev --background   # http://localhost:4321
 1. Set **Root Directory** to `web` in your Vercel project settings.
 2. Build Command: `npm run build` · Output Directory: `dist`.
 3. Optional Environment Variables:
-   - `PUBLIC_API_URL`: TLS origin of the read-only FastAPI SSE backend (e.g. via Cloudflare Tunnel or Caddy). When unset or offline, the terminal automatically stays interactive in `MOCK · REPLAY READY` / `OFFLINE · REPLAY FALLBACK` mode.
+   - `PUBLIC_API_URL`: Origin of the read-only FastAPI backend. For local sessions use `http://127.0.0.1:8000` with `scripts/run_dashboard.py`; remote access requires an authenticated HTTPS proxy. When unset, the terminal shows demo fixtures. After accepting a real snapshot it keeps last-known values on disconnect, marks them stale, and reconnects automatically. Missing values and history remain unavailable; recorded-session replay is not implemented.
    - `PUBLIC_DOCS_URL`: URL of the GitHub Pages docs site (defaults to `https://whanyu1212.github.io/drover/`).

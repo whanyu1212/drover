@@ -10,7 +10,7 @@ const counts = computeExecutionCounts(INITIAL_EXECUTIONS);
   <section class="qt-panel" style="padding: 16px 18px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;">
     <div>
       <h1 class="qt-mono text-fg" style="font-size: 14px; font-weight: 700;">Trading activity</h1>
-      <p class="text-muted" style="font-size: 12px; margin-top: 4px;">
+      <p id="activity-description" class="text-muted" style="font-size: 12px; margin-top: 4px;">
         Follow each decision from trigger to execution. Open tool details when you need the underlying trace.
       </p>
     </div>
@@ -176,7 +176,11 @@ const counts = computeExecutionCounts(INITIAL_EXECUTIONS);
     if (!Array.isArray(snap.executions) || !listEl) return false;
     renderExecutionCards(listEl, snap.executions);
     updateFilterLabels(snap.executions);
-    applyFilter(activeFilter, false);
+    applyFilter('all', false);
+    const filters = document.getElementById('qt-dec-filters');
+    if (filters) filters.hidden = true;
+    const description = document.getElementById('activity-description');
+    if (description) description.textContent = 'Recorded agent runs. Working orders and execution events are available in Workspace.';
     return true;
   });
 </script>

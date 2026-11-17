@@ -1,4 +1,4 @@
-/** Optional SSE bridge with strict snapshot validation and mock/replay fallback. */
+/** Versioned snapshot boundary and reconnecting read-only live stream. */
 
 import type {
   ChartSeries,
@@ -15,19 +15,28 @@ import type {
 export type SseConnectionState = 'mock' | 'connecting' | 'live' | 'fallback';
 
 export interface TerminalSnapshot {
-  mode: RiskMode;
+  schemaVersion: 1;
+  streamId: string;
+  sequence: number;
+  sessionDate: string;
+  generatedAt: string;
+  coreInstanceId: string | null;
+  health: { status: 'live' | 'stale' | 'unavailable'; reasons: string[]; coreHeartbeatAt: string | null; quoteSyncAt: string | null; accountSyncAt: string | null; marketSession: 'regular' | 'closed' | 'unknown' };
+  orders: readonly { id: string; symbol: string; side: string; quantity: number; status: string; orderType: string; limitPrice: number | null; stopPrice: number | null; filledQuantity: number }[];
+  issues: readonly { id: string; severity: 'warning' | 'error' | 'info'; message: string; symbol: string | null; createdAt: string | null }[];
+  mode: RiskMode | null;
   clockLabel?: string;
-  nlv: number;
+  nlv: number | null;
   nlvRetText: string;
   alphaText?: string;
-  dayPnl: number;
-  dayPnlPct: number;
+  dayPnl: number | null;
+  dayPnlPct: number | null;
   drawdownText?: string;
   sessionLowText?: string;
   sessionHighText?: string;
-  grossExposurePct: number;
-  deployedUsd: number;
-  cashUsd: number;
+  grossExposurePct: number | null;
+  deployedUsd: number | null;
+  cashUsd: number | null;
   stopsSummary?: string;
   runsSummary?: string;
   lane0Summary?: string;
@@ -36,12 +45,12 @@ export interface TerminalSnapshot {
   lane1Badge?: string;
   lane2Summary?: string;
   lane2Badge?: string;
-  regime?: readonly RegimeQuote[];
-  plans?: readonly SymbolPlanItem[];
-  logs?: readonly ConsoleLogItem[];
-  executions?: readonly ExecutionRecord[];
-  series5d?: ChartSeries;
-  series1d?: ChartSeries;
+  regime: readonly RegimeQuote[];
+  plans: readonly SymbolPlanItem[];
+  logs: readonly ConsoleLogItem[];
+  executions: readonly ExecutionRecord[];
+  series5d: ChartSeries | null;
+  series1d: ChartSeries | null;
 }
 
 const VALID_STANCES = new Set<PlanStance>(['TARGET', 'KEEP', 'WATCH', 'EXIT']);
@@ -85,10 +94,10 @@ function isValidBand(value: unknown): boolean {
 function isValidPlan(value: unknown): value is SymbolPlanItem {
   if (!isObject(value)) return false;
   const reqStr = ['sym', 'name', 'planId', 'orderRef', 'thesis', 'invalidation'];
-  const reqNum = ['qty', 'last', 'dayPct', 'currentWeight', 'approvedWeight', 'stop', 'watch', 'tp', 'confidence'];
+  const reqNum = ['last', 'dayPct', 'currentWeight', 'approvedWeight', 'stop', 'watch', 'tp', 'confidence'];
   return (
     hasStrings(value, reqStr) &&
-    hasNumbers(value, reqNum) &&
+    isNum(value.qty) && reqNum.every((key) => value[key] === null || isNum(value[key])) &&
     VALID_STANCES.has(value.stance as PlanStance) &&
     VALID_URGENCIES.has(String(value.urgency)) &&
     typeof value.holdOvernight === 'boolean' &&
@@ -145,7 +154,7 @@ function isValidEquityTick(value: unknown): value is EquityTick {
     isStr(value.t) &&
     isNum(value.eq) &&
     value.eq > 0 &&
-    hasNumbers(value, ['spyRet', 'exp']) &&
+    ['spyRet', 'exp'].every((key) => value[key] === null || isNum(value[key])) &&
     isValidFill(value.fill)
   );
 }
@@ -158,24 +167,59 @@ function isValidXTicks(value: unknown, pointCount: number): boolean {
 }
 
 function hasValidChartSeries(value: unknown): boolean {
-  if (value === undefined) return true;
-  if (!isObject(value) || !hasNumbers(value, ['yMin', 'yMax']) || !isNumArray(value.yLabels)) return false;
-  if (!Array.isArray(value.points) || value.points.length === 0) return false;
-  return value.points.every(isValidEquityTick) && isValidXTicks(value.xTicks, value.points.length);
+  if (value === null) return true;
+  if (!isObject(value) || !isNum(value.yMin) || !isNum(value.yMax) || !isNumArray(value.yLabels)) return false;
+  if (!Array.isArray(value.points)) return false;
+  return (value.benchmarkAvailable === undefined || typeof value.benchmarkAvailable === 'boolean') && value.yMax >= value.yMin && value.points.every(isValidEquityTick) && isValidXTicks(value.xTicks, value.points.length);
 }
 
 function checkArray<T>(value: unknown, guard: (item: unknown) => item is T): boolean {
-  return value === undefined || (Array.isArray(value) && value.every(guard));
+  return Array.isArray(value) && value.every(guard);
 }
 
 function hasValidCoreFields(obj: Record<string, unknown>): boolean {
   const numKeys = ['nlv', 'dayPnl', 'dayPnlPct', 'grossExposurePct', 'deployedUsd', 'cashUsd'];
-  return isRiskMode(obj.mode) && isStr(obj.nlvRetText) && hasNumbers(obj, numKeys);
+  return (obj.mode === null || isRiskMode(obj.mode)) && isStr(obj.nlvRetText) && numKeys.every((key) => obj[key] === null || isNum(obj[key]));
+}
+
+function isTimestamp(value: unknown): value is string {
+  return isStr(value) && /^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d{2}:\d{2})$/.test(value) && Number.isFinite(Date.parse(value));
+}
+
+function hasValidMetadata(raw: Record<string, unknown>): boolean {
+  return raw.schemaVersion === 1 && isStr(raw.streamId) && raw.streamId.length > 0 &&
+    Number.isSafeInteger(raw.sequence) && (raw.sequence as number) >= 0 &&
+    isStr(raw.sessionDate) && /^\d{4}-\d{2}-\d{2}$/.test(raw.sessionDate) &&
+    Number.isFinite(Date.parse(`${raw.sessionDate}T00:00:00Z`)) && isTimestamp(raw.generatedAt) &&
+    (raw.coreInstanceId === null || isStr(raw.coreInstanceId));
+}
+
+function isValidHealth(value: unknown): value is TerminalSnapshot['health'] {
+  return isObject(value) && ['live', 'stale', 'unavailable'].includes(String(value.status)) &&
+    Array.isArray(value.reasons) && value.reasons.every(isStr) &&
+    ['regular', 'closed', 'unknown'].includes(String(value.marketSession)) &&
+    ['coreHeartbeatAt', 'quoteSyncAt', 'accountSyncAt'].every((key) => value[key] === null || isTimestamp(value[key]));
+}
+
+function isValidOrder(value: unknown): value is TerminalSnapshot['orders'][number] {
+  return isObject(value) && hasStrings(value, ['id', 'symbol', 'side', 'status', 'orderType']) &&
+    hasNumbers(value, ['quantity', 'filledQuantity']) &&
+    ['limitPrice', 'stopPrice'].every((key) => value[key] === null || isNum(value[key]));
+}
+
+function isValidIssue(value: unknown): value is TerminalSnapshot['issues'][number] {
+  return isObject(value) && hasStrings(value, ['id', 'message']) &&
+    ['warning', 'error', 'info'].includes(String(value.severity)) &&
+    (value.symbol === null || isStr(value.symbol)) && (value.createdAt === null || isTimestamp(value.createdAt));
 }
 
 /** Validate an untrusted SSE JSON payload into a typed TerminalSnapshot. */
 export function parseTerminalSnapshot(raw: unknown): TerminalSnapshot | null {
   if (!isObject(raw) || !hasValidCoreFields(raw)) return null;
+  if (!hasValidMetadata(raw) || !isValidHealth(raw.health)) return null;
+  const optionalStrings = ['clockLabel', 'alphaText', 'drawdownText', 'sessionLowText', 'sessionHighText', 'stopsSummary', 'runsSummary', 'lane0Summary', 'lane0Badge', 'lane1Summary', 'lane1Badge', 'lane2Summary', 'lane2Badge'];
+  if (!optionalStrings.every((key) => raw[key] === undefined || isStr(raw[key]))) return null;
+  if (!checkArray(raw.orders, isValidOrder) || !checkArray(raw.issues, isValidIssue)) return null;
   if (
     !checkArray(raw.plans, isValidPlan) ||
     !checkArray(raw.executions, isValidExecution) ||
@@ -188,56 +232,77 @@ export function parseTerminalSnapshot(raw: unknown): TerminalSnapshot | null {
   return raw as unknown as TerminalSnapshot;
 }
 
-/**
- * Connect to FastAPI read-only `/api/stream` if `apiUrl` is configured.
- * Transitions to `live` only after a valid snapshot is accepted by `onSnapshot`,
- * and preserves live status styling across heartbeats once live data is mounted.
- */
+/** Dependencies keep retries and silence detection deterministic in tests. */
+export interface StreamRuntime {
+  createSource(url: string): Pick<EventSource, 'onopen' | 'onmessage' | 'onerror' | 'close'>;
+  now(): number;
+  schedule(callback: () => void, delay: number): ReturnType<typeof setTimeout>;
+  cancel(timer: ReturnType<typeof setTimeout>): void;
+}
+
+/** Connect with bounded retries; only accepted snapshots refresh the silence deadline. */
 export function connectOptionalSse(
   apiUrl: string,
   onStatus: (state: SseConnectionState, detail: string) => void,
   onSnapshot: (snapshot: TerminalSnapshot) => boolean,
+  runtime: StreamRuntime = { createSource: (url) => new EventSource(url), now: () => Date.now(), schedule: (callback, delay) => globalThis.setTimeout(callback, delay), cancel: (timer) => globalThis.clearTimeout(timer) },
 ): () => void {
   const base = apiUrl.trim().replace(/\/$/, '');
-  if (!base || typeof EventSource === 'undefined') {
+  if (!base) {
     onStatus('mock', 'Demo data');
     return () => {};
   }
-
-  let hasAcceptedLive = false;
-  onStatus('connecting', 'Demo data · connecting');
-  const source = new EventSource(`${base}/api/stream`);
-
-  source.onopen = () => {
-    if (!hasAcceptedLive) onStatus('connecting', 'Demo data · connecting');
+  let stopped = false;
+  let accepted = false;
+  let attempt = 0;
+  let streamId: string | null = null;
+  let sequence = -1;
+  let source: ReturnType<StreamRuntime['createSource']> | null = null;
+  let retry: ReturnType<typeof setTimeout> | undefined;
+  let silence: ReturnType<typeof setTimeout> | undefined;
+  const connect = () => {
+    if (stopped) return;
+    onStatus(accepted ? 'fallback' : 'connecting', accepted ? 'Reconnecting · stale data' : 'Demo data · connecting');
+    const current = runtime.createSource(`${base}/api/stream`);
+    source = current;
+    const reconnect = () => {
+      if (stopped || current !== source) return;
+      current.close();
+      source = null;
+      if (silence !== undefined) runtime.cancel(silence);
+      onStatus('fallback', accepted ? 'Disconnected · stale data' : 'Demo data · offline');
+      retry = runtime.schedule(connect, Math.min(1000 * 2 ** attempt++, 30000));
+    };
+    const armSilence = () => {
+      if (silence !== undefined) runtime.cancel(silence);
+      silence = runtime.schedule(reconnect, 15000);
+    };
+    armSilence();
+    current.onopen = () => {};
+    current.onerror = reconnect;
+    current.onmessage = (event) => {
+      if (stopped || source !== current) return;
+      let raw: unknown;
+      try { raw = JSON.parse(event.data); } catch { return; }
+      const snap = parseTerminalSnapshot(raw);
+      if (!snap || (snap.streamId === streamId && snap.sequence <= sequence) || !onSnapshot(snap)) return;
+      streamId = snap.streamId;
+      sequence = snap.sequence;
+      accepted = true;
+      attempt = 0;
+      armSilence();
+      const age = runtime.now() - Date.parse(snap.generatedAt);
+      const old = age > 15000 || age < -5000;
+      const live = snap.health.status === 'live' && !old;
+      const reasons = snap.health.reasons.join(' · ');
+      onStatus(live ? 'live' : 'fallback', live ? 'Live data' : `${snap.health.status === 'unavailable' ? 'Unavailable' : 'Stale data'}${reasons ? ` · ${reasons}` : ''}`);
+    };
   };
-
-  source.onmessage = (event) => {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(event.data);
-    } catch {
-      return;
-    }
-    const snapshot = parseTerminalSnapshot(parsed);
-    if (snapshot && onSnapshot(snapshot)) {
-      hasAcceptedLive = true;
-      onStatus('live', 'Live data');
-    } else if (!hasAcceptedLive) {
-      onStatus('connecting', 'Demo data · connecting');
-    }
-  };
-
-  source.onerror = () => {
-    source.close();
-    if (hasAcceptedLive) {
-      onStatus('fallback', 'Disconnected · stale data');
-    } else {
-      onStatus('fallback', 'Demo data · offline');
-    }
-  };
-
+  connect();
   return () => {
-    source.close();
+    stopped = true;
+    source?.close();
+    if (retry !== undefined) runtime.cancel(retry);
+    if (silence !== undefined) runtime.cancel(silence);
   };
 }

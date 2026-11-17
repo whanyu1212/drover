@@ -1,0 +1,96 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { connectOptionalSse, parseTerminalSnapshot } from './sseStatus.ts';
+
+function snapshot(overrides = {}) {
+  return { schemaVersion: 1, streamId: 'process-1', sequence: 1, sessionDate: '2026-11-17', generatedAt: '2026-11-17T14:00:00Z', coreInstanceId: null,
+    health: { status: 'unavailable', reasons: ['No core heartbeat'], coreHeartbeatAt: null, quoteSyncAt: null, accountSyncAt: null, marketSession: 'unknown' },
+    mode: null, nlv: null, nlvRetText: 'Unavailable', dayPnl: null, dayPnlPct: null, grossExposurePct: null, deployedUsd: null, cashUsd: null,
+    regime: [], plans: [], logs: [], executions: [], orders: [], issues: [], series5d: null, series1d: null, ...overrides };
+}
+function harness(accept = () => true) {
+  const sources = [], timers = new Map(), statuses = [], received = [];
+  let id = 0;
+  const runtime = { now: () => Date.parse('2026-11-17T14:00:00Z'),
+    createSource: () => { const source = { close() { this.closed = true; } }; sources.push(source); return source; },
+    schedule: (fn, delay) => { timers.set(++id, { fn, delay }); return id; }, cancel: (timer) => timers.delete(timer) };
+  const stop = connectOptionalSse('http://local', (...status) => statuses.push(status), (value) => { if (!accept(value)) return false; received.push(value); return true; }, runtime);
+  const send = (value, source = sources.at(-1)) => source.onmessage({ data: JSON.stringify(value) });
+  const fire = (delay) => { const [key, timer] = [...timers].find(([, t]) => t.delay === delay); timers.delete(key); timer.fn(); };
+  return { sources, timers, statuses, received, stop, send, fire };
+}
+test('accepts complete empty session', () => assert.deepEqual(parseTerminalSnapshot(snapshot()), snapshot()));
+test('rejects incompatible or incomplete snapshots', () => {
+  for (const patch of [{ schemaVersion: 2 }, { plans: undefined }, { series5d: undefined }, { sequence: -1 }, { sequence: 1.2 }, { streamId: '' }, { generatedAt: 'invalid' }, { mode: 'BAD' }, { orders: [{}] }, { issues: [{}] }, { nlv: Infinity }]) assert.equal(parseTerminalSnapshot(snapshot(patch)), null, JSON.stringify(patch));
+});
+test('stale real data stays accepted', () => {
+  const h = harness(); h.send(snapshot()); assert.equal(h.received.length, 1); assert.equal(h.statuses.at(-1)[0], 'fallback'); assert.match(h.statuses.at(-1)[1], /Unavailable/); h.stop();
+});
+test('orders snapshots within each stream', () => {
+  const h = harness(); h.send(snapshot()); h.send(snapshot()); h.send(snapshot({ sequence: 0 })); h.send(snapshot({ streamId: 'new-process', sequence: 0 })); assert.equal(h.received.length, 2); h.stop();
+});
+test('retries errors and cancels cleanup', () => {
+  const h = harness(); h.sources[0].onerror(); assert.equal(h.sources[0].closed, true); h.fire(1000); assert.equal(h.sources.length, 2); h.sources[1].onerror(); h.fire(2000); h.stop(); assert.equal(h.timers.size, 0); assert.equal(h.sources[2].closed, true);
+});
+test('silence expires open connections', () => {
+  const h = harness(); h.send(snapshot({ health: { ...snapshot().health, status: 'live', reasons: [] } })); assert.equal(h.statuses.at(-1)[0], 'live'); h.sources[0].onopen(); h.send({ invalid: true }); h.fire(15000); assert.equal(h.sources[0].closed, true); assert.match(h.statuses.at(-1)[1], /stale/); h.fire(1000); h.send(snapshot({ sequence: 2 })); assert.equal(h.received.length, 2); h.stop();
+});
+test('old server timestamps cannot be live', () => {
+  const h = harness(); h.send(snapshot({ generatedAt: '2026-11-17T13:00:00Z', health: { ...snapshot().health, status: 'live' } })); assert.equal(h.statuses.at(-1)[0], 'fallback'); h.stop();
+});
+test('accepts nullable quote and plan fields', () => {
+  const plan = { sym: 'XYZ', name: 'XYZ', planId: '', stance: 'WATCH', holdOvernight: false, qty: 3, avgCost: null, last: null, dayPct: null, currentWeight: null, approvedWeight: null, stop: null, band: null, watch: null, tp: null, pl: null, orderRef: '', confidence: null, urgency: 'PASSIVE', spark: [], thesis: '', invalidation: '' };
+  assert.ok(parseTerminalSnapshot(snapshot({ plans: [plan] })));
+  assert.equal(parseTerminalSnapshot(snapshot({ plans: [{ ...plan, stop: 'bad' }] })), null);
+});
+test('accepts missing benchmark without inventing returns', () => {
+  const series = { benchmarkAvailable: false, yMin: 99, yMax: 101, yLabels: [100], xTicks: [{ idx: 0, label: 'now' }], points: [{ t: 'now', eq: 100, spyRet: null, exp: null, fill: null }] };
+  assert.ok(parseTerminalSnapshot(snapshot({ series1d: series })));
+  assert.equal(parseTerminalSnapshot(snapshot({ series1d: { ...series, benchmarkAvailable: 'false' } })), null);
+  assert.equal(parseTerminalSnapshot(snapshot({ series1d: { ...series, xTicks: [{ idx: 1, label: 'out of range' }] } })), null);
+});
+test('bounds reconnect delays', () => {
+  const h = harness();
+  for (const delay of [1000, 2000, 4000, 8000, 16000, 30000, 30000]) { h.sources.at(-1).onerror(); h.fire(delay); }
+  assert.equal(h.sources.length, 8); h.stop();
+});
+test('default browser timers keep receiver', (t) => {
+  const scheduled = [], cancelled = [];
+  const sources = [];
+  t.mock.method(globalThis, 'setTimeout', function (callback, delay) {
+    assert.equal(this, globalThis, 'browser setTimeout requires the global receiver');
+    scheduled.push({ callback, delay });
+    return scheduled.length;
+  });
+  t.mock.method(globalThis, 'clearTimeout', function (timer) {
+    assert.equal(this, globalThis, 'browser clearTimeout requires the global receiver');
+    cancelled.push(timer);
+  });
+  const originalSource = Object.getOwnPropertyDescriptor(globalThis, 'EventSource');
+  Object.defineProperty(globalThis, 'EventSource', { configurable: true, value: class {
+    constructor() { sources.push(this); }
+    close() { this.closed = true; }
+  } });
+  try {
+    const stop = connectOptionalSse('http://local', () => {}, () => true);
+    assert.equal(scheduled[0].delay, 15000);
+    sources[0].onerror();
+    assert.equal(scheduled[1].delay, 1000);
+    stop();
+    assert.deepEqual(cancelled, [1, 2, 1]);
+  } finally {
+    if (originalSource) Object.defineProperty(globalThis, 'EventSource', originalSource);
+    else delete globalThis.EventSource;
+  }
+});
+test('future server timestamps cannot be live', () => {
+  const h = harness(); h.send(snapshot({ generatedAt: '2026-11-17T15:00:00Z', health: { ...snapshot().health, status: 'live' } })); assert.equal(h.statuses.at(-1)[0], 'fallback'); h.stop();
+});
+
+test('waits for the view to accept', () => {
+  let ready = false;
+  const h = harness(() => ready);
+  const value = snapshot({health:{...snapshot().health,status:'live',reasons:[]}});
+  h.send(value); assert.equal(h.received.length,0); assert.notEqual(h.statuses.at(-1)[0],'live');
+  ready = true; h.send(value); assert.equal(h.received.length,1); assert.equal(h.statuses.at(-1)[0],'live'); h.stop();
+});

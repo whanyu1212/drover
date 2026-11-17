@@ -368,3 +368,59 @@ class CashBalance(_Model):
     buying_power: float
     total_assets: float
     market_value: float
+
+
+class EquitySnapshot(_Model):
+    at: datetime
+    total_assets: float
+    cash: float
+    market_value: float
+
+
+class CoreRuntime(_Model):
+    instance_id: str
+    started_at: datetime
+    status: Literal["starting", "running", "stopped", "failed"]
+    updated_at: datetime
+
+
+class LaneActivity(_Model):
+    lane: Literal[0, 1, 2]
+    operation: str
+    status: Literal["running", "idle", "failed", "cancelled"]
+    updated_at: datetime
+    instance_id: str | None = None
+
+
+class ExecutionEvent(_Model):
+    event_id: int | None = None
+    kind: str
+    symbol: str
+    detail: str
+    order_id: str | None = None
+    ref: str | None = None
+    at: datetime
+    resolved_at: datetime | None = None
+
+
+class DashboardState(_Model):
+    cash: CashBalance | None
+    positions: tuple[Position, ...]
+    quotes: tuple[Quote, ...]
+    plans: tuple[SymbolPlan, ...]
+    watchlist: tuple[WatchlistEntry, ...]
+    risk_state: RiskStateSnapshot | None
+    orders: tuple[Order, ...]
+    fills: tuple[Fill, ...]
+    triggers: tuple[PendingTrigger, ...]
+    agent_runs: tuple[AgentRunRecord, ...]
+    equity: tuple[EquitySnapshot, ...]
+    runtime: CoreRuntime | None
+    lane_activity: tuple[LaneActivity, ...]
+    execution_events: tuple[ExecutionEvent, ...]
+    open_order_count: int = Field(ge=0)
+    unresolved_execution_count: int = Field(ge=0)
+    account_updated_at: datetime | None
+    quotes_received_at: datetime | None
+    quote_receipts: dict[str, datetime]
+    heartbeat_at: datetime | None

@@ -1737,6 +1737,8 @@ async def test_core_run_contains_runner_error_while_lane0_keeps_running(tmp_path
     )
 
     await asyncio.wait_for(core.run(stop), timeout=5.0)
+    runtime = store.dashboard_state().runtime
+    assert runtime is not None and runtime.status == "stopped"
     assert calls >= 2
     active = store.plan("US.NVDA")
     assert active is not None and active.stance is PlanStance.EXIT
@@ -1776,6 +1778,8 @@ async def test_core_run_contains_runner_error_while_lane0_keeps_running(tmp_path
     )
     with pytest.raises(BrokerAuthError):
         await asyncio.wait_for(core2.run(stop2), timeout=5.0)
+    runtime = store.dashboard_state().runtime
+    assert runtime is not None and runtime.status == "failed"
     risk_after = store.risk_state()
     assert risk_after is not None and risk_after.mode is PortfolioRiskMode.HALTED
 
@@ -2107,3 +2111,24 @@ async def test_session_close_retries_until_open_orders_confirm_terminal(tmp_path
     await core.step()
     assert broker.cancel_attempts == 2
     assert store.last_session_event("session_close") == completed_at
+
+
+async def test_startup_failure_recorded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def runner(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]) -> AgentRun:
+        return AgentRun()
+
+    clock = Clock(T_OPEN_1012)
+    broker, store, core = _make_core(tmp_path, clock, runner)
+
+    async def failed_cash() -> CashBalance:
+        raise BrokerTransportError("unavailable")
+
+    monkeypatch.setattr(broker, "get_cash", failed_cash)
+    with pytest.raises(BrokerTransportError):
+        await core.startup()
+    state = store.dashboard_state()
+    assert state.runtime is not None
+    assert state.runtime.status == "failed"
+    assert state.runtime.started_at == clock.now
+    assert state.heartbeat_at is None
+    assert state.account_updated_at is None

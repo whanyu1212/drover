@@ -11,7 +11,7 @@ import '../styles/workspace.css';
         <div id="nlv-val" class="qt-num ws-equity">$1,024,310</div>
         <div class="ws-return">
           <span id="nlv-ret-pill" class="text-emerald">+2.43% (+$24,310)</span>
-          <span class="text-muted">total return</span>
+          <span id="nlv-return-label" class="text-muted">total return</span>
         </div>
       </div>
       <div class="ws-metric">
@@ -47,7 +47,7 @@ import '../styles/workspace.css';
         </div>
         <div class="ws-chart-meta">
           <span><i class="ws-line"></i> Drover</span>
-          <span><i class="ws-line ws-benchmark"></i> SPY · normalized</span>
+          <span id="benchmark-legend"><i class="ws-line ws-benchmark"></i> SPY · normalized</span>
           <span id="nlv-alpha-group" class="ws-alpha">Total · <span id="nlv-alpha-pill">+62 bps vs SPY</span></span>
         </div>
         <div id="hud-chart-readout" class="qt-readout-bar ws-readout" aria-live="off"></div>
@@ -142,6 +142,14 @@ import '../styles/workspace.css';
         </table>
       </div>
     </section>
+    <section class="qt-panel ws-positions" aria-label="Open orders">
+      <div class="ws-section-heading"><h2>Open orders</h2></div>
+      <div id="live-orders" class="ws-diagnostics-content">Connect a live session to view orders.</div>
+    </section>
+    <section class="qt-panel ws-positions" aria-label="Session issues">
+      <div class="ws-section-heading"><h2>Session issues</h2></div>
+      <div id="live-issues" class="ws-diagnostics-content">Connect a live session to view issues.</div>
+    </section>
     <details class="qt-panel ws-diagnostics">
       <summary>
         <span>Runtime diagnostics</span>
@@ -150,7 +158,7 @@ import '../styles/workspace.css';
       <div class="ws-diagnostics-content">
         <div style="display: flex; align-items: center; justify-content: space-between; padding-bottom: 10px; border-bottom: 1px solid var(--qt-border);">
           <span class="qt-mono text-fg" style="font-size: 14px; font-weight: 700;">Runtime status</span>
-          <span class="qt-mono text-emerald" style="font-size: 12px;">Scheduler active</span>
+          <span id="runtime-health" class="qt-mono text-muted" style="font-size: 12px;">Demo scheduler</span>
         </div>
         <div style="display: flex; flex-direction: column; gap: 8px;">
           <div class="qt-well qt-lane-card">
@@ -206,6 +214,7 @@ import '../styles/workspace.css';
   import { mountEquityChart } from '../lib/cockpitChart';
   import { escapeHtml } from '../lib/htmlEscape';
   import { registerSnapshotConsumer } from '../lib/liveBridge';
+  import { formatAvailablePriceLevels } from '../lib/priceLevels';
   import type { TerminalSnapshot } from '../lib/sseStatus';
   import { computeDonutArcs, computeRulerPositions, polylinePoints } from '../lib/svgGeometry';
 
@@ -232,12 +241,14 @@ import '../styles/workspace.css';
     return 'var(--qt-muted)';
   }
 
-  function formatSignedUsd(value: number): string {
+  function formatSignedUsd(value: number | null): string {
+    if (value === null) return '—';
     const sign = value >= 0 ? '+' : '−';
     return `${sign}$${Math.abs(Math.round(value)).toLocaleString('en-US')}`;
   }
 
-  function formatSignedPct(value: number): string {
+  function formatSignedPct(value: number | null): string {
+    if (value === null) return '—';
     const sign = value >= 0 ? '+' : '−';
     return `${sign}${Math.abs(value).toFixed(2)}%`;
   }
@@ -261,10 +272,12 @@ import '../styles/workspace.css';
     setText('l2-sub', subText);
   }
 
-  function syncShieldRisk(mode: RiskMode, pctText?: string): void {
+  function syncShieldRisk(mode: RiskMode | null, pctText?: string): void {
     const tag = document.getElementById('shield-state-tag');
     const cursor = document.getElementById('shield-cursor');
     if (!tag || !cursor) return;
+    if (mode === null) { tag.textContent = 'Unavailable'; tag.style.color = 'var(--qt-muted)'; cursor.hidden = true; return; }
+    cursor.hidden = false;
     if (mode === 'NORMAL') {
       tag.textContent = `NORMAL (${pctText ?? '+0.60%'})`;
       tag.style.color = 'var(--qt-emerald)';
@@ -284,10 +297,10 @@ import '../styles/workspace.css';
     const svg = document.getElementById('alloc-donut');
     if (!svg) return;
     const held = plans.filter((p) => p.qty > 0);
-    const deployedPct = held.reduce((acc, p) => acc + p.currentWeight, 0);
-    setText('exp-books', `${held.length} ${held.length === 1 ? 'book' : 'books'} · unlevered`);
+    const deployedPct = held.reduce((acc, p) => acc + (p.currentWeight ?? 0), 0);
+    setText('exp-books', `${held.length} ${held.length === 1 ? 'position' : 'positions'}`);
     const arcs = computeDonutArcs(
-      held.map((p) => ({ sym: p.sym, weight: p.currentWeight, color: DONUT_PALETTE.get(p.sym) ?? 'var(--qt-amber)' })),
+      held.map((p) => ({ sym: p.sym, weight: p.currentWeight ?? 0, color: DONUT_PALETTE.get(p.sym) ?? 'var(--qt-amber)' })),
       28,
     );
     const segs = arcs
@@ -315,6 +328,9 @@ import '../styles/workspace.css';
   }
 
   function laserRulerHtml(p: SymbolPlanItem): string {
+    if (p.stop === null || p.last === null || p.watch === null || p.tp === null) {
+      return `<span class="qt-mono text-muted">${escapeHtml(formatAvailablePriceLevels(p))}</span>`;
+    }
     const r = computeRulerPositions(p.stop, p.last, p.watch, p.tp, p.band);
     const bandHtml =
       r.bandLeftPct !== null && r.bandWidthPct !== null
@@ -329,7 +345,7 @@ import '../styles/workspace.css';
           <span title="STP $${p.stop.toFixed(2)}" style="position: absolute; top: 2px; bottom: 2px; width: 2px; background: var(--qt-crimson); left: ${r.stopPct.toFixed(1)}%;"></span>
           <span title="WTC $${p.watch.toFixed(2)}" style="position: absolute; top: 4px; bottom: 4px; width: 2px; background: var(--qt-amber); left: ${r.watchPct.toFixed(1)}%;"></span>
           <span title="TP $${p.tp.toFixed(2)}" style="position: absolute; top: 2px; bottom: 2px; width: 2px; background: var(--qt-emerald); left: ${r.tpPct.toFixed(1)}%;"></span>
-          <span title="LAST $${p.last.toFixed(2)}" style="position: absolute; top: 50%; transform: translate(-50%, -50%); width: 12px; height: 12px; border-radius: 50%; background: var(--qt-fg); border: 2px solid var(--qt-amber); left: ${r.lastPct.toFixed(1)}%;"></span>
+          <span title="LAST $${p.last === null ? '—' : p.last.toFixed(2)}" style="position: absolute; top: 50%; transform: translate(-50%, -50%); width: 12px; height: 12px; border-radius: 50%; background: var(--qt-fg); border: 2px solid var(--qt-amber); left: ${r.lastPct.toFixed(1)}%;"></span>
         </div>
         <div class="qt-ruler-labels">
           <span class="text-crimson">STP ${p.stop.toFixed(2)}</span>
@@ -348,16 +364,16 @@ import '../styles/workspace.css';
   function renderRow(p: SymbolPlanItem): string {
     const symEsc = escapeHtml(p.sym);
     const isExp = expanded.has(p.sym);
-    const isConv = p.approvedWeight > p.currentWeight + 0.05;
+    const isConv = p.approvedWeight !== null && p.currentWeight !== null && p.approvedWeight > p.currentWeight + 0.05;
     const plHtml =
       p.pl === null
         ? '<span class="qt-mono text-muted">—</span>'
         : `<span class="qt-mono" style="font-weight: 700; color: ${p.pl >= 0 ? 'var(--qt-emerald)' : 'var(--qt-crimson)'};">${formatSignedUsd(p.pl)}</span>`;
-    const sparkClr = p.dayPct >= 0 ? 'var(--qt-emerald)' : 'var(--qt-crimson)';
+    const sparkClr = (p.dayPct ?? 0) >= 0 ? 'var(--qt-emerald)' : 'var(--qt-crimson)';
     const sparkPts = polylinePoints(p.spark ?? [], 64, 22, 2);
     const flashCls = p.flash === 'emerald' ? 'qt-flash-emerald' : p.flash === 'amber' ? 'qt-flash-amber' : '';
     const confBars = Array.from({ length: 10 }, (_, i) => {
-      const bg = i < Math.round(p.confidence * 10) ? 'var(--qt-amber)' : 'var(--qt-border)';
+      const bg = i < Math.round((p.confidence ?? 0) * 10) ? 'var(--qt-amber)' : 'var(--qt-border)';
       return `<span style="flex: 1; height: 8px; border-radius: 2px; background: ${bg};"></span>`;
     }).join('');
 
@@ -366,7 +382,7 @@ import '../styles/workspace.css';
         <td>
           <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px;">
             <span class="qt-mono text-fg" style="font-size: 14px; font-weight: 700;">${symEsc}</span>
-            <span class="qt-pill" style="${stanceStyle(p.stance)}">${escapeHtml(p.stance)}</span>
+            <span class="qt-pill" style="${stanceStyle(p.stance)}">${p.qty > 0 && !p.planId ? 'NO PLAN' : escapeHtml(p.stance)}</span>
             ${p.holdOvernight ? '<span class="qt-pill" style="background: var(--qt-cyan-soft); color: var(--qt-cyan);">O/N</span>' : ''}
           </div>
           <div class="text-muted" style="font-size: 12px; margin-top: 3px;">${escapeHtml(p.name)} · <span class="qt-mono">${p.qty > 0 ? `${p.qty} sh` : 'flat'}</span></div>
@@ -377,16 +393,16 @@ import '../styles/workspace.css';
               <polyline fill="none" stroke="${sparkClr}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" points="${sparkPts}"></polyline>
             </svg>
             <div>
-              <div class="qt-mono text-fg" style="font-weight: 700;">$${p.last.toFixed(2)}</div>
+              <div class="qt-mono text-fg" style="font-weight: 700;">$${p.last === null ? '—' : p.last.toFixed(2)}</div>
               <div class="qt-mono" style="font-size: 12px; color: ${sparkClr};">${formatSignedPct(p.dayPct)}</div>
             </div>
           </div>
         </td>
-        <td data-label="Allocation / target"><span class="qt-mono">${p.currentWeight.toFixed(1)}%</span><span class="text-muted"> / ${p.approvedWeight.toFixed(1)}%</span>${isConv ? '<div class="ws-converging">Converging</div>' : ''}</td>
+        <td data-label="Allocation / target"><span class="qt-mono">${p.currentWeight === null ? '—' : p.currentWeight.toFixed(1)}%</span><span class="text-muted"> / ${p.approvedWeight === null ? '—' : p.approvedWeight.toFixed(1)}%</span>${isConv ? '<div class="ws-converging">Converging</div>' : ''}</td>
         <td data-label="Risk levels">${laserRulerHtml(p)}</td>
         <td data-label="Unrealized P&L" style="text-align: right;">
           ${plHtml}
-          <div class="qt-mono text-muted" style="font-size: 12px; margin-top: 3px;">${p.avgCost ? `avg $${p.avgCost.toFixed(2)}` : '0 sh'}</div>
+          <div class="qt-mono text-muted" style="font-size: 12px; margin-top: 3px;">${p.avgCost !== null ? `avg $${p.avgCost.toFixed(2)}` : 'Average cost unavailable'}</div>
         </td>
         <td style="text-align: right;">
           <button type="button" class="qt-well qt-mono text-cyan" style="font-size: 12px; font-weight: 700; padding: 4px 10px; cursor: pointer;" aria-expanded="${isExp}">
@@ -408,7 +424,7 @@ import '../styles/workspace.css';
               <span class="text-muted">confidence</span>
               <div style="display: flex; align-items: center; gap: 8px;">
                 <div style="display: flex; gap: 2px; flex: 1;">${confBars}</div>
-                <span>${Math.round(p.confidence * 100)}%</span>
+                <span>${p.confidence === null ? '—' : Math.round(p.confidence * 100)}%</span>
               </div>
             </div>
             <div class="qt-panel" style="padding: 12px; display: flex; flex-direction: column; gap: 8px; font-size: 12px;">
@@ -423,7 +439,7 @@ import '../styles/workspace.css';
   function renderMatrix(): void {
     const watchlist = document.getElementById('ws-watchlist');
     if (watchlist) {
-      watchlist.innerHTML = plans.map((p) => `<div class="ws-watch-row"><div><strong>${escapeHtml(p.sym)}</strong><span>${escapeHtml(p.name)}</span></div><div><strong class="qt-mono">${p.last.toFixed(2)}</strong><span class="qt-mono" style="color:var(--qt-${p.dayPct >= 0 ? 'emerald' : 'crimson'})">${formatSignedPct(p.dayPct)}</span></div></div>`).join('');
+      watchlist.innerHTML = plans.map((p) => `<div class="ws-watch-row"><div><strong>${escapeHtml(p.sym)}</strong><span>${escapeHtml(p.name)}</span></div><div><strong class="qt-mono">${p.last === null ? '—' : p.last.toFixed(2)}</strong><span class="qt-mono" style="color:var(--qt-${(p.dayPct ?? 0) >= 0 ? 'emerald' : 'crimson'})">${formatSignedPct(p.dayPct)}</span></div></div>`).join('') || '<p class="text-muted">No symbols available</p>';
     }
     const heldN = plans.filter((p) => p.qty > 0).length;
     const watchN = plans.length - heldN;
@@ -442,7 +458,7 @@ import '../styles/workspace.css';
     const visible = plans.filter((p) => wbFilter === 'all' || (wbFilter === 'held' ? p.qty > 0 : p.qty === 0));
     const tbody = document.getElementById('qt-wb-tbody');
     if (!tbody) return;
-    tbody.innerHTML = visible.map(renderRow).join('');
+    tbody.innerHTML = visible.map(renderRow).join('') || '<tr><td colspan="6" class="text-muted">No positions or plans in this view</td></tr>';
     tbody.querySelectorAll<HTMLTableRowElement>('[data-wb-row]').forEach((row) => {
       row.addEventListener('click', () => {
         const sym = row.dataset.wbRow ?? '';
@@ -622,7 +638,6 @@ import '../styles/workspace.css';
   }
 
   function applyLiveSnapshot(snap: TerminalSnapshot, chartHandle: ReturnType<typeof mountEquityChart>): boolean {
-    if (!Array.isArray(snap.plans) || !snap.series5d || !snap.series1d) return false;
     clearSimTimers();
     simActive = false;
     simRunning = false;
@@ -631,8 +646,11 @@ import '../styles/workspace.css';
       delete app.dataset.simBannerText;
     }
 
-    setText('nlv-val', `$${Math.round(snap.nlv).toLocaleString('en-US')}`);
-    setText('nlv-ret-pill', snap.nlvRetText);
+    setText('nlv-val', snap.nlv === null ? '—' : `$${Math.round(snap.nlv).toLocaleString('en-US')}`);
+    setText('nlv-ret-pill', snap.nlvRetText || 'Unavailable');
+    const returnLabel = document.getElementById('nlv-return-label');
+    if (returnLabel) returnLabel.hidden = true;
+    document.querySelectorAll<HTMLElement>('.ws-risk-track, .ws-risk-labels').forEach((element) => { element.hidden = true; });
     const alphaGroup = document.getElementById('nlv-alpha-group');
     if (alphaGroup) alphaGroup.hidden = !snap.alphaText;
     const alphaEl = document.getElementById('nlv-alpha-pill');
@@ -643,7 +661,7 @@ import '../styles/workspace.css';
 
     const pnlEl = document.getElementById('pnl-val');
     const pnlPctEl = document.getElementById('pnl-pct');
-    const pnlClr = snap.dayPnl >= 0 ? 'var(--qt-emerald)' : 'var(--qt-crimson)';
+    const pnlClr = snap.dayPnl === null ? 'var(--qt-muted)' : snap.dayPnl >= 0 ? 'var(--qt-emerald)' : 'var(--qt-crimson)';
     if (pnlEl) {
       pnlEl.textContent = formatSignedUsd(snap.dayPnl);
       pnlEl.style.color = pnlClr;
@@ -654,29 +672,35 @@ import '../styles/workspace.css';
       pnlPctEl.style.color = pnlClr;
     }
 
-    setText('pnl-dd', snap.drawdownText ?? 'LIVE DD');
-    setText('pnl-low', snap.sessionLowText ?? 'Session');
-    setText('pnl-high', snap.sessionHighText ?? 'MTM');
+    setText('pnl-dd', snap.drawdownText ?? 'Drawdown unavailable');
+    setText('pnl-low', snap.sessionLowText ?? 'Session low unavailable');
+    setText('pnl-high', snap.sessionHighText ?? 'Session high unavailable');
     const rangeBar = document.getElementById('pnl-range-bar');
     if (rangeBar) rangeBar.hidden = !snap.sessionLowText && !snap.sessionHighText;
 
-    setText('exp-pct', `${snap.grossExposurePct.toFixed(1)}%`);
-    setText('exp-deployed', `$${Math.round(snap.deployedUsd).toLocaleString('en-US')} deployed`);
-    setText('exp-cash', `$${Math.round(snap.cashUsd).toLocaleString('en-US')} cash`);
-    setText('shield-stops', snap.stopsSummary ?? 'Lane 0 active');
-    setText('shield-runs', snap.runsSummary ?? 'Scheduler active');
-    setText('l0-sub', snap.lane0Summary ?? 'Lane 0 active');
-    setText('l0-pill', snap.lane0Badge ?? 'LIVE');
-    setText('l1-sub', snap.lane1Summary ?? 'Portfolio scheduler active');
-    setText('l1-pill', snap.lane1Badge ?? 'ARMED');
-    resetLane2CardStyles(snap.lane2Badge ?? 'LIVE', snap.lane2Summary ?? 'Mailbox ready');
+    setText('exp-pct', snap.grossExposurePct === null ? '—' : `${snap.grossExposurePct.toFixed(1)}%`);
+    setText('exp-deployed', snap.deployedUsd === null ? 'Deployed unavailable' : `$${Math.round(snap.deployedUsd).toLocaleString('en-US')} deployed`);
+    setText('exp-cash', snap.cashUsd === null ? 'Cash unavailable' : `$${Math.round(snap.cashUsd).toLocaleString('en-US')} cash`);
+    setText('shield-stops', snap.stopsSummary ?? 'Unavailable');
+    setText('shield-runs', snap.runsSummary ?? 'Unavailable');
+    setText('l0-sub', snap.lane0Summary ?? 'Unavailable');
+    setText('l0-pill', snap.lane0Badge ?? 'Unavailable');
+    setText('l1-sub', snap.lane1Summary ?? 'Unavailable');
+    setText('l1-pill', snap.lane1Badge ?? 'Unavailable');
+    resetLane2CardStyles(snap.lane2Badge ?? 'Unavailable', snap.lane2Summary ?? 'Unavailable');
 
     plans = snap.plans.map((p) => ({ ...p, spark: [...(p.spark ?? [])] }));
-    logs = snap.logs ? snap.logs.map((l) => ({ ...l })) : [];
+    logs = snap.logs.map((l) => ({ ...l }));
 
+    setText('runtime-health', `${snap.health.status} · market ${snap.health.marketSession}`);
+    const orders = document.getElementById('live-orders');
+    if (orders) orders.innerHTML = snap.orders.map((order) => `<p><strong>${escapeHtml(order.symbol)}</strong> · ${escapeHtml(order.side)} ${order.quantity} · ${escapeHtml(order.orderType)} · ${escapeHtml(order.status)} · filled ${order.filledQuantity}${order.limitPrice === null ? '' : ` · limit $${order.limitPrice.toFixed(2)}`}${order.stopPrice === null ? '' : ` · stop $${order.stopPrice.toFixed(2)}`}</p>`).join('') || '<p class="text-muted">No open orders</p>';
+    const issues = document.getElementById('live-issues');
+    if (issues) issues.innerHTML = snap.issues.map((issue) => `<p><strong>${escapeHtml(issue.severity.toUpperCase())}</strong>${issue.symbol ? ` · ${escapeHtml(issue.symbol)}` : ''} · ${escapeHtml(issue.message)}</p>`).join('') || '<p class="text-muted">No recorded issues</p>';
     syncShieldRisk(snap.mode, dayPctText);
     chartHandle.updateSeries(snap.series5d, snap.series1d);
     renderDonut();
+    if (snap.grossExposurePct === null) { const donut = document.getElementById('alloc-donut'); if (donut) donut.innerHTML = ''; }
     renderConsole();
     renderMatrix();
     return true;
@@ -692,6 +716,7 @@ import '../styles/workspace.css';
 
   document.getElementById('sim-btn')?.addEventListener('click', runSimulation);
   window.addEventListener('drover:riskchange', (e) => {
+    if (app?.dataset.liveStream === 'true') return;
     const mode = (e as CustomEvent<{ mode: RiskMode }>).detail?.mode;
     if (mode) syncShieldRisk(mode);
   });

@@ -163,7 +163,7 @@ class Ingestor:
         if not tracked:
             return []
         quotes = await self._broker.get_quotes(tracked)
-        await asyncio.to_thread(self._store.upsert_quotes, quotes)
+        await asyncio.to_thread(self._store.upsert_quotes, quotes, received_at=self._clock())
         return quotes
 
     async def poll_bars(self) -> list[Bar]:
@@ -197,12 +197,14 @@ class Ingestor:
             orders = await self._broker.list_orders(since)
             positions = await self._broker.get_positions()
             cash = await self._broker.get_cash()
-            fills = await asyncio.to_thread(self._store.apply_orders, orders, synced_at=now)
-            await asyncio.to_thread(self._store.replace_positions, positions)
-            last_point = await asyncio.to_thread(self._store.last_equity_time)
-            # The equity curve gets a point every minute and on every fill (spec section 12).
-            snapshot = bool(fills) or last_point is None or now - last_point >= _EQUITY_EVERY
-            await asyncio.to_thread(self._store.save_cash, cash, now, snapshot=snapshot)
+            fills = await asyncio.to_thread(
+                self._store.publish_account,
+                orders,
+                positions,
+                cash,
+                at=self._clock(),
+                equity_every=_EQUITY_EVERY,
+            )
             for fill in fills:
                 logger.info(
                     "fill: %s %s %s @ %s (%s)",

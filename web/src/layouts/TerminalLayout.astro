@@ -136,7 +136,7 @@ const apiUrl = import.meta.env.PUBLIC_API_URL || '';
       import { connectOptionalSse, type SseConnectionState, type TerminalSnapshot } from '../lib/sseStatus';
       import { polylinePoints } from '../lib/svgGeometry';
 
-      function updateAlertBanner(mode: RiskMode, isSimActive: boolean, simText: string): void {
+      function updateAlertBanner(mode: RiskMode | null, isSimActive: boolean, simText: string): void {
         const bar = document.getElementById('hud-alert-bar');
         const tag = document.getElementById('hud-alert-tag');
         const msg = document.getElementById('hud-alert-msg');
@@ -201,10 +201,6 @@ const apiUrl = import.meta.env.PUBLIC_API_URL || '';
         else sseDot.style.background = 'var(--qt-cyan)';
       }
 
-      function hasLayoutLiveFields(snap: TerminalSnapshot): boolean {
-        return Array.isArray(snap.regime) && typeof snap.clockLabel === 'string' && snap.clockLabel.length > 0;
-      }
-
       const app = document.getElementById('quant-app') as HTMLElement | null;
       if (app) {
         const applySurface = (surface: 'obsidian' | 'polar') => {
@@ -221,10 +217,10 @@ const apiUrl = import.meta.env.PUBLIC_API_URL || '';
           });
         };
 
-        const applyRisk = (mode: RiskMode) => {
-          app.setAttribute('data-risk', mode);
+        const applyRisk = (mode: RiskMode | null) => {
+          app.setAttribute('data-risk', mode ?? 'UNKNOWN');
           try {
-            sessionStorage.setItem('drover-terminal-risk', mode);
+            if (mode) sessionStorage.setItem('drover-terminal-risk', mode);
           } catch {}
           document.querySelectorAll<HTMLButtonElement>('[data-risk-btn]').forEach((btn) => {
             const m = btn.dataset.riskBtn;
@@ -259,11 +255,10 @@ const apiUrl = import.meta.env.PUBLIC_API_URL || '';
             btn.setAttribute('aria-disabled', 'true');
             btn.title = 'Controlled by live SSE stream';
           });
-          if (snap.clockLabel) {
-            const clockEl = document.getElementById('hud-clock-node');
-            if (clockEl) clockEl.textContent = snap.clockLabel;
-          }
-          if (snap.regime) renderRegimeStrip(snap.regime);
+          const clockEl = document.getElementById('hud-clock-node');
+          if (clockEl) clockEl.textContent = snap.clockLabel ?? `${snap.sessionDate} · ${new Date(snap.generatedAt).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour12: false })} ET`;
+          renderRegimeStrip(snap.regime);
+          document.querySelectorAll<HTMLElement>('.qt-demo-controls').forEach((el) => { el.hidden = true; });
           applyRisk(snap.mode);
         };
 
@@ -304,16 +299,13 @@ const apiUrl = import.meta.env.PUBLIC_API_URL || '';
 
         setDeferredLiveHook((snap) => {
           lockDemoControls(snap);
-          setConnectionPill('live', 'Live data');
         });
 
         connectOptionalSse(
           app.dataset.apiUrl ?? '',
           setConnectionPill,
           (snap) => {
-            if (!hasLayoutLiveFields(snap)) return false;
-            const accepted = dispatchSnapshot(snap);
-            if (!accepted) return false;
+            if (!dispatchSnapshot(snap)) return false;
             lockDemoControls(snap);
             return true;
           },
