@@ -6,12 +6,12 @@ import { computeExecutionCounts } from '../lib/executionList';
 const counts = computeExecutionCounts(INITIAL_EXECUTIONS);
 ---
 
-<TerminalLayout title="Execution & MCP" active="execution">
+<TerminalLayout title="Activity" active="execution">
   <section class="qt-panel" style="padding: 16px 18px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;">
     <div>
-      <h1 class="qt-mono text-fg" style="font-size: 14px; font-weight: 700;">EXECUTION PIPELINE &amp; MEDIATED MCP TELEMETRY</h1>
+      <h1 class="qt-mono text-fg" style="font-size: 14px; font-weight: 700;">Trading activity</h1>
       <p class="text-muted" style="font-size: 12px; margin-top: 4px;">
-        4-node causal audit per wake-up with SQLite vs. Broker MCP latency bars and zero-credential sandbox verification.
+        Follow each decision from trigger to execution. Open tool details when you need the underlying trace.
       </p>
     </div>
 
@@ -24,10 +24,10 @@ const counts = computeExecutionCounts(INITIAL_EXECUTIONS);
   </section>
 
   <section id="qt-dec-list" style="display: flex; flex-direction: column; gap: 14px;">
-    {INITIAL_EXECUTIONS.map((d, idx) => {
+    {INITIAL_EXECUTIONS.map((d) => {
       const pillBg = `var(--qt-${d.pillTone}-soft)`;
       const pillColor = `var(--qt-${d.pillTone})`;
-      const isOpen = idx === 0;
+      const isOpen = false;
       return (
         <article class="qt-panel qt-exec-card" data-tags={d.tags.join(',')}>
           <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;">
@@ -129,9 +129,9 @@ const counts = computeExecutionCounts(INITIAL_EXECUTIONS);
     activeFilter = filter;
     filterBtns.forEach((btn) => {
       const active = btn.dataset.decFilter === filter;
-      btn.style.background = active ? 'var(--qt-amber-soft)' : 'var(--qt-well)';
-      btn.style.color = active ? 'var(--qt-amber)' : 'var(--qt-muted)';
-      btn.style.borderColor = active ? 'var(--qt-amber)' : 'var(--qt-border)';
+      btn.style.background = active ? 'var(--qt-accent-soft)' : 'var(--qt-well)';
+      btn.style.color = active ? 'var(--qt-accent)' : 'var(--qt-muted)';
+      btn.style.borderColor = active ? 'var(--qt-accent)' : 'var(--qt-border)';
       btn.setAttribute('aria-pressed', String(active));
     });
 

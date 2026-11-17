@@ -27,10 +27,10 @@ function renderMcpRow(trace: McpCallTrace): string {
     </div>`;
 }
 
-function renderCard(record: ExecutionRecord, idx: number): string {
+function renderCard(record: ExecutionRecord): string {
   const tone = VALID_TONES.has(record.pillTone) ? record.pillTone : 'amber';
   const id = escapeHtml(record.id);
-  const open = idx === 0;
+  const open = false;
   const mcpRows = (record.mcp ?? []).map(renderMcpRow).join('');
   return `
     <article class="qt-panel qt-exec-card" data-tags="${escapeHtml((record.tags ?? []).join(','))}">
@@ -66,16 +66,22 @@ function renderCard(record: ExecutionRecord, idx: number): string {
 }
 
 /** Count execution records across filter buckets. */
-export function computeExecutionCounts(records: readonly ExecutionRecord[]): ExecutionCounts {
+export function computeExecutionCounts(
+  records: readonly ExecutionRecord[],
+): ExecutionCounts {
   return {
     all: records.length,
     target_exit: records.filter((d) => d.tags?.includes('target_exit')).length,
     keep: records.filter((d) => d.tags?.includes('keep')).length,
-    clamped_blocked: records.filter((d) => d.tags?.includes('clamped_blocked')).length,
+    clamped_blocked: records.filter((d) => d.tags?.includes('clamped_blocked'))
+      .length,
   };
 }
 
 /** Render escaped execution cards into the list container. */
-export function renderExecutionCards(container: HTMLElement, records: readonly ExecutionRecord[]): void {
+export function renderExecutionCards(
+  container: HTMLElement,
+  records: readonly ExecutionRecord[],
+): void {
   container.innerHTML = records.map(renderCard).join('');
 }

@@ -1,247 +1,204 @@
 ---
 import TerminalLayout from '../layouts/TerminalLayout.astro';
+import '../styles/workspace.css';
 ---
 
-<TerminalLayout title="Cockpit" active="cockpit" showSimButton={true}>
-  <!-- 4-CARD BENTO TELEMETRY ROW -->
-  <section class="qt-bento" aria-label="Portfolio telemetry">
-    <div id="bento-nlv" class="qt-panel qt-bento-card">
-      <div style="display: flex; justify-content: space-between; font-size: 12px;" class="qt-mono text-muted">
-        <span>NET LIQUIDATION VALUE</span>
-        <span class="text-cyan">MTM · USD</span>
-      </div>
-      <div id="nlv-val" class="qt-num qt-hero-val text-fg">$1,024,310</div>
-      <div style="display: flex; flex-wrap: wrap; gap: 8px;">
-        <span id="nlv-ret-pill" class="qt-pill" style="background: var(--qt-emerald-soft); color: var(--qt-emerald);">+2.43% (+$24,310)</span>
-        <span id="nlv-alpha-pill" class="qt-pill" style="background: var(--qt-cyan-soft); color: var(--qt-cyan);">+62 bps vs SPY</span>
-      </div>
-    </div>
-
-    <div class="qt-panel qt-bento-card">
-      <div style="display: flex; justify-content: space-between; font-size: 12px;" class="qt-mono text-muted">
-        <span>SESSION P&amp;L · RANGE</span>
-        <span id="pnl-dd">DD 0.09%</span>
-      </div>
-      <div style="display: flex; align-items: baseline; gap: 10px;">
-        <span id="pnl-val" class="qt-num qt-hero-val text-emerald">+$6,120</span>
-        <span id="pnl-pct" class="qt-mono text-emerald" style="font-size: 12px; font-weight: 700;">+0.60%</span>
-      </div>
-      <div>
-        <div id="pnl-range-bar" class="qt-well qt-bar-track">
-          <div style="position: absolute; top: 0; bottom: 0; left: 10.7%; width: 77.6%; background: var(--qt-emerald); opacity: 0.35;"></div>
-          <span style="position: absolute; top: 0; bottom: 0; left: 10.7%; width: 1px; background: var(--qt-muted);"></span>
-          <span style="position: absolute; top: 50%; left: 88.3%; width: 10px; height: 10px; border-radius: 50%; transform: translate(-50%, -50%); background: var(--qt-emerald); border: 1px solid var(--qt-panel);"></span>
+<TerminalLayout title="Workspace" active="cockpit" showSimButton={true}>
+  <div class="workspace">
+    <section class="ws-account qt-panel" aria-label="Account overview">
+      <div id="bento-nlv" class="ws-account-primary">
+        <span class="ws-label">Account equity <span class="ws-unit">USD</span></span>
+        <div id="nlv-val" class="qt-num ws-equity">$1,024,310</div>
+        <div class="ws-return">
+          <span id="nlv-ret-pill" class="text-emerald">+2.43% (+$24,310)</span>
+          <span class="text-muted">total return</span>
         </div>
-        <div class="qt-mono text-muted" style="display: flex; justify-content: space-between; font-size: 12px; margin-top: 4px;">
+      </div>
+      <div class="ws-metric">
+        <span class="ws-label">Session P&amp;L</span>
+        <div>
+          <strong id="pnl-val" class="qt-num text-emerald">+$6,120</strong>
+          <span id="pnl-pct" class="text-emerald">+0.60%</span>
+        </div>
+        <span id="pnl-dd" class="ws-label">DD 0.09%</span>
+      </div>
+      <div class="ws-metric">
+        <span class="ws-label">Gross exposure</span>
+        <strong id="exp-pct" class="qt-num">37.5%</strong>
+        <span id="exp-deployed" class="ws-label">$384,255 deployed</span>
+      </div>
+      <div class="ws-metric">
+        <span class="ws-label">Available capital</span>
+        <strong id="exp-cash" class="qt-num ws-cash">$640,055 cash</strong>
+        <span id="exp-books" class="ws-label">4 books · unlevered</span>
+      </div>
+    </section>
+    <div class="ws-main-grid">
+      <section class="qt-panel ws-chart" aria-label="Portfolio performance">
+        <div class="ws-chart-heading">
+          <div>
+            <h1>Portfolio performance</h1>
+            <p>Account equity · USD</p>
+          </div>
+          <div class="qt-seg-group" role="group" aria-label="Chart timeframe">
+            <button type="button" data-range="1D" class="qt-seg-btn">1D</button>
+            <button type="button" data-range="5D" class="qt-seg-btn">5D</button>
+          </div>
+        </div>
+        <div class="ws-chart-meta">
+          <span><i class="ws-line"></i> Drover</span>
+          <span><i class="ws-line ws-benchmark"></i> SPY · normalized</span>
+          <span id="nlv-alpha-group" class="ws-alpha">Total · <span id="nlv-alpha-pill">+62 bps vs SPY</span></span>
+        </div>
+        <div id="hud-chart-readout" class="qt-readout-bar ws-readout" aria-live="off"></div>
+        <svg id="qt-svg" viewBox="0 0 760 290" style="width: 100%; height: auto; display: block; overflow: visible;" role="img" aria-label="Dual-curve equity and gross exposure chart">
+          <defs>
+            <linearGradient id="qt-amber-grad" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="var(--qt-accent)" stop-opacity="0.13"></stop>
+              <stop offset="100%" stop-color="var(--qt-accent)" stop-opacity="0.01"></stop>
+            </linearGradient>
+          </defs>
+          <rect x="56" y="10" width="690" height="176" fill="transparent" stroke="var(--qt-border)" stroke-width="1" rx="4"></rect>
+          <g id="qt-eq-grid"></g>
+          <path id="qt-eq-area" fill="url(#qt-amber-grad)"></path>
+          <path id="qt-spy-line" fill="none" stroke="var(--qt-muted)" stroke-width="1.8" stroke-dasharray="5 4" opacity="0.9"></path>
+          <path id="qt-eq-line" fill="none" stroke="var(--qt-accent)" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"></path>
+          <g id="qt-eq-markers"></g>
+          <text x="56" y="206" fill="var(--qt-muted)" font-size="12" class="qt-mono">GROSS EXPOSURE %</text>
+          <rect x="56" y="213" width="690" height="50" fill="var(--qt-well)" stroke="var(--qt-border)" stroke-width="1" rx="3"></rect>
+          <g id="qt-exp-grid"></g>
+          <path id="qt-exp-area" fill="var(--qt-muted)" opacity="0.22"></path>
+          <path id="qt-exp-line" fill="none" stroke="var(--qt-muted)" stroke-width="1.8"></path>
+          <g id="qt-xaxis"></g>
+          <g id="qt-hover" style="pointer-events: none;" opacity="0">
+            <line id="qt-hline" x1="0" y1="10" x2="0" y2="263" stroke="var(--qt-fg)" stroke-width="1" stroke-dasharray="3 3" opacity="0.55"></line>
+            <circle id="qt-hspy" cx="0" cy="0" r="4" fill="var(--qt-panel)" stroke="var(--qt-muted)" stroke-width="2"></circle>
+            <circle id="qt-heq" cx="0" cy="0" r="5" fill="var(--qt-accent)" stroke="var(--qt-panel)" stroke-width="2"></circle>
+            <circle id="qt-hexp" cx="0" cy="0" r="3.5" fill="var(--qt-muted)"></circle>
+          </g>
+          <rect id="qt-hit" x="56" y="10" width="690" height="253" fill="transparent" style="cursor: crosshair;"></rect>
+        </svg>
+      </section>
+      <aside class="ws-context qt-panel" aria-label="Portfolio context">
+        <div class="ws-side-heading">
+          <h2>Watchlist</h2>
+          <span class="ws-label">Last / change</span>
+        </div>
+        <div id="ws-watchlist" class="ws-watchlist"></div>
+        <div class="ws-risk">
+          <div class="ws-side-heading">
+            <h2>Risk overview</h2>
+            <span id="shield-state-tag" class="text-emerald">NORMAL (+0.60%)</span>
+          </div>
+          <div class="ws-risk-track">
+            <span></span>
+            <span></span>
+            <span></span>
+            <i id="shield-cursor" style="left:78%"></i>
+          </div>
+          <div class="ws-risk-labels">
+            <span>Halt −3.5%</span>
+            <span>Defensive −2.0%</span>
+          </div>
+          <div class="ws-risk-note">
+            <span id="shield-stops">L0: 3.8ms · 4/4 stops</span>
+            <span id="shield-runs">5 runs · 0.21 cr</span>
+          </div>
+        </div>
+        <div class="ws-allocation">
+          <svg id="alloc-donut" width="66" height="66" viewBox="0 0 76 76" role="img" aria-label="Portfolio allocation"></svg>
+          <div>
+            <h2>Allocation</h2>
+            <p>Position weights<br />as a share of equity</p>
+          </div>
+        </div>
+      </aside>
+    </div>
+    <section class="qt-panel ws-positions" aria-label="Positions and watchlist">
+      <div class="ws-section-heading">
+        <div>
+          <h2>Positions &amp; plans</h2>
+          <p>Select a position to view its thesis and price levels.</p>
+        </div>
+        <div id="qt-wb-filters" class="ws-filters" role="group" aria-label="Filter positions">
+          <button type="button" data-wb-filter="all" class="qt-seg-btn"></button>
+          <button type="button" data-wb-filter="held" class="qt-seg-btn"></button>
+          <button type="button" data-wb-filter="watch" class="qt-seg-btn"></button>
+        </div>
+      </div>
+      <div class="qt-table-wrap">
+        <table class="qt-table ws-table">
+          <thead>
+            <tr>
+              <th>Symbol</th>
+              <th>Last price</th>
+              <th>Allocation / target</th>
+              <th>Risk levels</th>
+              <th>Unrealized P&amp;L</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody id="qt-wb-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+    <details class="qt-panel ws-diagnostics">
+      <summary>
+        <span>Runtime diagnostics</span>
+        <span class="ws-label">Execution lanes &amp; event log</span>
+      </summary>
+      <div class="ws-diagnostics-content">
+        <div style="display: flex; align-items: center; justify-content: space-between; padding-bottom: 10px; border-bottom: 1px solid var(--qt-border);">
+          <span class="qt-mono text-fg" style="font-size: 14px; font-weight: 700;">Runtime status</span>
+          <span class="qt-mono text-emerald" style="font-size: 12px;">Scheduler active</span>
+        </div>
+        <div style="display: flex; flex-direction: column; gap: 8px;">
+          <div class="qt-well qt-lane-card">
+            <div style="min-width: 0;">
+              <div style="display: flex; align-items: center; gap: 8px;">
+                <span class="qt-led" style="width: 8px; height: 8px; border-radius: 50%; background: var(--qt-emerald);"></span>
+                <span class="qt-mono text-fg" style="font-weight: 700;">L0 · Execution</span>
+              </div>
+              <div id="l0-sub" class="qt-mono text-muted" style="margin-top: 2px;">4 stops armed · 1 converging order</div>
+            </div>
+            <span id="l0-pill" class="qt-pill" style="background: var(--qt-emerald-soft); color: var(--qt-emerald);">3.8ms ACTIVE</span>
+          </div>
+          <div class="qt-well qt-lane-card">
+            <div style="min-width: 0;">
+              <div style="display: flex; align-items: center; gap: 8px;">
+                <span style="width: 8px; height: 8px; border-radius: 50%; background: var(--qt-cyan);"></span>
+                <span class="qt-mono text-fg" style="font-weight: 700;">L1 · Portfolio</span>
+              </div>
+              <div id="l1-sub" class="qt-mono text-muted" style="margin-top: 2px;">08:45 &amp; 10:05 SCREEN OK · 9 active</div>
+            </div>
+            <span id="l1-pill" class="qt-pill" style="background: var(--qt-cyan-soft); color: var(--qt-cyan);">15:45 ARMED</span>
+          </div>
+          <div id="l2-status-card" class="qt-well qt-lane-card">
+            <div style="min-width: 0;">
+              <div style="display: flex; align-items: center; gap: 8px;">
+                <span id="l2-led" style="width: 8px; height: 8px; border-radius: 50%; background: var(--qt-muted);"></span>
+                <span class="qt-mono text-fg" style="font-weight: 700;">L2 · Symbol mailbox</span>
+              </div>
+              <div id="l2-sub" class="qt-mono text-muted" style="margin-top: 2px;">0 dirty · 2 cooldown · last: AMZN</div>
+            </div>
+            <span id="l2-pill" class="qt-pill" style="background: var(--qt-panel); border: 1px solid var(--qt-border); color: var(--qt-muted);">IDLE</span>
+          </div>
+        </div>
+        <div class="qt-well qt-console">
+          <div class="qt-console-head">
+            <span class="text-cyan">tail -f state_store.events</span>
+            <span class="text-muted">SQLite WAL</span>
+          </div>
+          <div id="console-tail" class="qt-console-body"></div>
+        </div>
+        <div class="ws-session-range">
           <span id="pnl-low">Low −$840</span>
           <span id="pnl-high">High +$7,040</span>
+          <div id="pnl-range-bar" hidden></div>
         </div>
       </div>
-    </div>
-
-    <div class="qt-panel qt-bento-donut-card">
-      <div style="display: flex; flex-direction: column; gap: 6px; min-width: 0;">
-        <span class="qt-mono text-muted" style="font-size: 12px;">GROSS EXPOSURE</span>
-        <div style="display: flex; align-items: baseline; gap: 8px;">
-          <span id="exp-pct" class="qt-num qt-hero-val text-fg">37.5%</span>
-          <span class="qt-mono text-muted" style="font-size: 12px;">/ 100%</span>
-        </div>
-        <div class="qt-mono" style="font-size: 12px;">
-          <div id="exp-deployed" class="text-amber">$384,255 deployed</div>
-          <div id="exp-cash" class="text-muted">$640,055 cash</div>
-        </div>
-      </div>
-
-      <div style="display: flex; flex-direction: column; align-items: center; gap: 4px; flex-shrink: 0;">
-        <svg id="alloc-donut" width="76" height="76" viewBox="0 0 76 76" role="img" aria-label="Portfolio weight allocation donut"></svg>
-        <span id="exp-books" class="qt-mono text-muted" style="font-size: 12px;">4 books · unlevered</span>
-      </div>
-    </div>
-
-    <div class="qt-panel qt-bento-card">
-      <div style="display: flex; justify-content: space-between; font-size: 12px;" class="qt-mono">
-        <span class="text-muted">CIRCUIT SHIELD</span>
-        <span id="shield-state-tag" class="text-emerald" style="font-weight: 700;">NORMAL (+0.60%)</span>
-      </div>
-      <div>
-        <div class="qt-well qt-shield-track">
-          <div style="width: 18%; background: var(--qt-crimson-soft); border-right: 1px solid var(--qt-crimson);" title="HALTED <= -3.5%"></div>
-          <div style="width: 28%; background: var(--qt-amber-soft); border-right: 1px solid var(--qt-amber);" title="DEFENSIVE <= -2.0%"></div>
-          <div style="width: 54%; background: var(--qt-emerald-soft);" title="NORMAL"></div>
-          <span id="shield-cursor" style="position: absolute; top: 0; bottom: 0; left: 78%; width: 4px; border-radius: 999px; background: var(--qt-fg); transition: left 250ms ease;"></span>
-        </div>
-        <div class="qt-mono" style="display: flex; justify-content: space-between; font-size: 12px; margin-top: 4px;">
-          <span class="text-crimson">HLT −3.5%</span>
-          <span class="text-amber">DEF −2.0%</span>
-          <span class="text-emerald">NRM</span>
-        </div>
-      </div>
-      <div class="qt-mono" style="display: flex; justify-content: space-between; font-size: 12px;">
-        <span id="shield-stops" class="text-emerald">L0: 3.8ms · 4/4 stops</span>
-        <span id="shield-runs" class="text-muted">5 runs · 0.21 cr</span>
-      </div>
-    </div>
-  </section>
-
-  <!-- MAIN COCKPIT SPLIT (8:4) -->
-  <section class="qt-cockpit-split">
-    <div class="qt-panel qt-chart-panel">
-      <div class="qt-panel-head">
-        <div>
-          <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px;">
-            <span class="qt-mono text-fg" style="font-size: 14px; font-weight: 700;">EQUITY CURVE // BENCHMARK ALPHA</span>
-            <span class="qt-well qt-mono text-amber" style="font-size: 12px; padding: 2px 8px;">DROVER vs SPY</span>
-          </div>
-          <div id="hud-chart-readout" class="qt-readout-bar"></div>
-        </div>
-
-        <div class="qt-well qt-seg-group" role="group" aria-label="Chart Timeframe">
-          <button type="button" data-range="5D" class="qt-seg-btn">5D</button>
-          <button type="button" data-range="1D" class="qt-seg-btn">1D</button>
-        </div>
-      </div>
-
-      <div class="qt-chart-legend">
-        <span class="text-amber" style="display: inline-flex; align-items: center; gap: 6px;">
-          <span style="display: inline-block; width: 12px; height: 2px; background: var(--qt-amber);"></span> DROVER
-        </span>
-        <span class="text-cyan" style="display: inline-flex; align-items: center; gap: 6px;">
-          <span style="display: inline-block; width: 12px; border-top: 2px dashed var(--qt-cyan);"></span> SPY NORM
-        </span>
-        <span class="text-emerald" style="display: inline-flex; align-items: center; gap: 6px;">
-          <span style="display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--qt-emerald);"></span> BUY FILL
-        </span>
-        <span class="text-crimson" style="display: inline-flex; align-items: center; gap: 6px;">
-          <span style="display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--qt-crimson);"></span> TRIM / EXIT
-        </span>
-        <span style="margin-left: auto;">CROSSHAIR ACTIVE</span>
-      </div>
-
-      <svg id="qt-svg" viewBox="0 0 760 290" style="width: 100%; height: auto; display: block; overflow: visible;" role="img" aria-label="Dual-curve equity and gross exposure chart">
-        <defs>
-          <pattern id="qt-grid-pat" width="24" height="24" patternUnits="userSpaceOnUse">
-            <path d="M 24 0 L 0 0 0 24" fill="none" stroke="var(--qt-grid)" stroke-width="1"></path>
-          </pattern>
-          <linearGradient id="qt-amber-grad" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stop-color="var(--qt-amber)" stop-opacity="0.28"></stop>
-            <stop offset="100%" stop-color="var(--qt-amber)" stop-opacity="0.01"></stop>
-          </linearGradient>
-          <filter id="qt-glow" x="-10%" y="-20%" width="120%" height="140%">
-            <feGaussianBlur stdDeviation="2.4" result="blur"></feGaussianBlur>
-            <feMerge>
-              <feMergeNode in="blur"></feMergeNode>
-              <feMergeNode in="SourceGraphic"></feMergeNode>
-            </feMerge>
-          </filter>
-        </defs>
-
-        <rect x="56" y="10" width="690" height="176" fill="url(#qt-grid-pat)" stroke="var(--qt-border)" stroke-width="1" rx="4"></rect>
-        <g id="qt-eq-grid"></g>
-        <path id="qt-eq-area" fill="url(#qt-amber-grad)"></path>
-        <path id="qt-spy-line" fill="none" stroke="var(--qt-cyan)" stroke-width="1.8" stroke-dasharray="5 4" opacity="0.9"></path>
-        <path id="qt-eq-line" fill="none" stroke="var(--qt-amber)" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" filter="url(#qt-glow)"></path>
-        <g id="qt-eq-markers"></g>
-
-        <text x="56" y="206" fill="var(--qt-muted)" font-size="12" class="qt-mono">GROSS EXPOSURE %</text>
-        <rect x="56" y="213" width="690" height="50" fill="var(--qt-well)" stroke="var(--qt-border)" stroke-width="1" rx="3"></rect>
-        <g id="qt-exp-grid"></g>
-        <path id="qt-exp-area" fill="var(--qt-cyan)" opacity="0.22"></path>
-        <path id="qt-exp-line" fill="none" stroke="var(--qt-cyan)" stroke-width="1.8"></path>
-        <g id="qt-xaxis"></g>
-
-        <g id="qt-hover" style="pointer-events: none;" opacity="0">
-          <line id="qt-hline" x1="0" y1="10" x2="0" y2="263" stroke="var(--qt-fg)" stroke-width="1" stroke-dasharray="3 3" opacity="0.55"></line>
-          <circle id="qt-hspy" cx="0" cy="0" r="4" fill="var(--qt-panel)" stroke="var(--qt-cyan)" stroke-width="2"></circle>
-          <circle id="qt-heq" cx="0" cy="0" r="5" fill="var(--qt-amber)" stroke="var(--qt-panel)" stroke-width="2"></circle>
-          <circle id="qt-hexp" cx="0" cy="0" r="3.5" fill="var(--qt-cyan)"></circle>
-        </g>
-
-        <rect id="qt-hit" x="56" y="10" width="690" height="253" fill="transparent" style="cursor: crosshair;"></rect>
-      </svg>
-    </div>
-
-    <div class="qt-panel qt-runtime-panel">
-      <div style="display: flex; align-items: center; justify-content: space-between; padding-bottom: 10px; border-bottom: 1px solid var(--qt-border);">
-        <span class="qt-mono text-fg" style="font-size: 14px; font-weight: 700;">3-LANE RUNTIME MATRIX</span>
-        <span class="qt-mono text-emerald" style="font-size: 12px;">SCHEDULER LIVE</span>
-      </div>
-
-      <div style="display: flex; flex-direction: column; gap: 8px;">
-        <div class="qt-well qt-lane-card">
-          <div style="min-width: 0;">
-            <div style="display: flex; align-items: center; gap: 8px;">
-              <span class="qt-led" style="width: 8px; height: 8px; border-radius: 50%; background: var(--qt-emerald);"></span>
-              <span class="qt-mono text-fg" style="font-weight: 700;">L0 · FAST REFLEXES</span>
-            </div>
-            <div id="l0-sub" class="qt-mono text-muted" style="margin-top: 2px;">4 stops armed · 1 converging order</div>
-          </div>
-          <span id="l0-pill" class="qt-pill" style="background: var(--qt-emerald-soft); color: var(--qt-emerald);">3.8ms ACTIVE</span>
-        </div>
-
-        <div class="qt-well qt-lane-card">
-          <div style="min-width: 0;">
-            <div style="display: flex; align-items: center; gap: 8px;">
-              <span style="width: 8px; height: 8px; border-radius: 50%; background: var(--qt-cyan);"></span>
-              <span class="qt-mono text-fg" style="font-weight: 700;">L1 · PORTFOLIO BRAIN</span>
-            </div>
-            <div id="l1-sub" class="qt-mono text-muted" style="margin-top: 2px;">08:45 &amp; 10:05 SCREEN OK · 9 active</div>
-          </div>
-          <span id="l1-pill" class="qt-pill" style="background: var(--qt-cyan-soft); color: var(--qt-cyan);">15:45 ARMED</span>
-        </div>
-
-        <div id="l2-status-card" class="qt-well qt-lane-card">
-          <div style="min-width: 0;">
-            <div style="display: flex; align-items: center; gap: 8px;">
-              <span id="l2-led" style="width: 8px; height: 8px; border-radius: 50%; background: var(--qt-muted);"></span>
-              <span class="qt-mono text-fg" style="font-weight: 700;">L2 · SYMBOL MAILBOX</span>
-            </div>
-            <div id="l2-sub" class="qt-mono text-muted" style="margin-top: 2px;">0 dirty · 2 cooldown · last: AMZN</div>
-          </div>
-          <span id="l2-pill" class="qt-pill" style="background: var(--qt-panel); border: 1px solid var(--qt-border); color: var(--qt-muted);">IDLE</span>
-        </div>
-      </div>
-
-      <div class="qt-well qt-console">
-        <div class="qt-console-head">
-          <span class="text-cyan">tail -f state_store.events</span>
-          <span class="text-muted">SQLite WAL</span>
-        </div>
-        <div id="console-tail" class="qt-console-body"></div>
-      </div>
-    </div>
-  </section>
-
-  <!-- SYMBOLPLAN MATRIX WITH LASER PRICE RULERS -->
-  <section class="qt-panel" style="overflow: hidden;">
-    <div style="padding: 16px 18px; border-bottom: 1px solid var(--qt-border); display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;">
-      <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px;">
-        <h2 class="qt-mono text-fg" style="font-size: 14px; font-weight: 700;">SYMBOLPLAN MATRIX // WHITEBOARD</h2>
-        <span class="qt-well qt-mono text-muted" style="font-size: 12px; padding: 2px 8px;">Click row or INSPECT for telemetry</span>
-      </div>
-
-      <div id="qt-wb-filters" style="display: flex; flex-wrap: wrap; gap: 6px;" role="group" aria-label="Filter SymbolPlan matrix">
-        <button type="button" data-wb-filter="all" class="qt-seg-btn" style="border: 1px solid var(--qt-border); padding: 6px 12px;"></button>
-        <button type="button" data-wb-filter="held" class="qt-seg-btn" style="border: 1px solid var(--qt-border); padding: 6px 12px;"></button>
-        <button type="button" data-wb-filter="watch" class="qt-seg-btn" style="border: 1px solid var(--qt-border); padding: 6px 12px;"></button>
-      </div>
-    </div>
-
-    <div class="qt-table-wrap">
-      <table class="qt-table">
-        <thead>
-          <tr>
-            <th>TICKER / STANCE</th>
-            <th>15M SPARK / LAST</th>
-            <th>WEIGHT CONVERGENCE</th>
-            <th style="min-width: 310px;">LASER PRICE RULER (STP · [BND] · ● LAST · WTC · TP)</th>
-            <th style="text-align: right;">UNREALIZED P&amp;L</th>
-            <th style="text-align: right;">TELEMETRY</th>
-          </tr>
-        </thead>
-        <tbody id="qt-wb-tbody"></tbody>
-      </table>
-    </div>
-  </section>
+    </details>
+  </div>
 </TerminalLayout>
 
 <script>
@@ -255,8 +212,8 @@ import TerminalLayout from '../layouts/TerminalLayout.astro';
   const app = document.getElementById('quant-app') as HTMLElement | null;
   let plans: SymbolPlanItem[] = INITIAL_PLANS.map((p) => ({ ...p, spark: [...p.spark] }));
   let logs: ConsoleLogItem[] = INITIAL_CONSOLE_LOGS.map((l) => ({ ...l }));
-  let wbFilter: 'all' | 'held' | 'watch' = 'all';
-  const expanded = new Set<string>(['NVDA']);
+  let wbFilter: 'all' | 'held' | 'watch' = 'held';
+  const expanded = new Set<string>();
   let simActive = false;
   let simRunning = false;
   let simTimers: number[] = [];
@@ -392,12 +349,6 @@ import TerminalLayout from '../layouts/TerminalLayout.astro';
     const symEsc = escapeHtml(p.sym);
     const isExp = expanded.has(p.sym);
     const isConv = p.approvedWeight > p.currentWeight + 0.05;
-    const curSegs = Math.round((p.currentWeight / 15) * 10);
-    const tgtSegs = Math.round((p.approvedWeight / 15) * 10);
-    const segs = Array.from({ length: 10 }, (_, i) => {
-      const bg = i < curSegs ? 'var(--qt-emerald)' : i < tgtSegs ? 'var(--qt-amber)' : 'var(--qt-well)';
-      return `<span class="qt-seg-cell" style="background: ${bg};"></span>`;
-    }).join('');
     const plHtml =
       p.pl === null
         ? '<span class="qt-mono text-muted">—</span>'
@@ -420,7 +371,7 @@ import TerminalLayout from '../layouts/TerminalLayout.astro';
           </div>
           <div class="text-muted" style="font-size: 12px; margin-top: 3px;">${escapeHtml(p.name)} · <span class="qt-mono">${p.qty > 0 ? `${p.qty} sh` : 'flat'}</span></div>
         </td>
-        <td>
+        <td data-label="Last price">
           <div style="display: flex; align-items: center; gap: 10px;">
             <svg width="64" height="22" viewBox="0 0 64 22" aria-hidden="true">
               <polyline fill="none" stroke="${sparkClr}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" points="${sparkPts}"></polyline>
@@ -431,31 +382,22 @@ import TerminalLayout from '../layouts/TerminalLayout.astro';
             </div>
           </div>
         </td>
-        <td style="min-width: 175px;">
-          <div class="qt-mono" style="display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 6px;">
-            <span>${p.currentWeight.toFixed(1)}%</span>
-            <span class="text-muted">→</span>
-            <span class="${isConv ? 'text-amber' : ''}" style="${isConv ? 'font-weight: 700;' : ''}">${p.approvedWeight.toFixed(1)}%</span>
-            <span class="text-muted">/15%</span>
-          </div>
-          <div class="qt-seg-meter">${segs}</div>
-          ${isConv ? '<div class="qt-mono text-amber" style="font-size: 12px; margin-top: 4px;">● CONVERGING</div>' : ''}
-        </td>
-        <td>${laserRulerHtml(p)}</td>
-        <td style="text-align: right;">
+        <td data-label="Allocation / target"><span class="qt-mono">${p.currentWeight.toFixed(1)}%</span><span class="text-muted"> / ${p.approvedWeight.toFixed(1)}%</span>${isConv ? '<div class="ws-converging">Converging</div>' : ''}</td>
+        <td data-label="Risk levels">${laserRulerHtml(p)}</td>
+        <td data-label="Unrealized P&L" style="text-align: right;">
           ${plHtml}
           <div class="qt-mono text-muted" style="font-size: 12px; margin-top: 3px;">${p.avgCost ? `avg $${p.avgCost.toFixed(2)}` : '0 sh'}</div>
         </td>
         <td style="text-align: right;">
           <button type="button" class="qt-well qt-mono text-cyan" style="font-size: 12px; font-weight: 700; padding: 4px 10px; cursor: pointer;" aria-expanded="${isExp}">
-            ${isExp ? 'CLOSE ▴' : 'INSPECT ▾'}
+            ${isExp ? 'Close ↑' : 'Details ↓'}
           </button>
         </td>
       </tr>`;
 
     if (!isExp) return main;
     return `${main}
-      <tr style="background: var(--qt-well);">
+      <tr class="ws-detail-row" style="background: var(--qt-well);">
         <td colspan="6" style="padding: 14px 16px;">
           <div class="qt-drawer-grid">
             <div class="qt-panel qt-kv-grid">
@@ -470,8 +412,8 @@ import TerminalLayout from '../layouts/TerminalLayout.astro';
               </div>
             </div>
             <div class="qt-panel" style="padding: 12px; display: flex; flex-direction: column; gap: 8px; font-size: 12px;">
-              <div><span class="qt-mono text-cyan" style="font-weight: 700;">ACTIVE THESIS // </span><span class="text-fg">${escapeHtml(p.thesis)}</span></div>
-              <div style="padding-top: 8px; border-top: 1px solid var(--qt-border);"><span class="qt-mono text-crimson" style="font-weight: 700;">INVALIDATION // </span><span class="text-muted">${escapeHtml(p.invalidation)}</span></div>
+              <div><span class="qt-mono text-cyan" style="font-weight: 700;">Thesis · </span><span class="text-fg">${escapeHtml(p.thesis)}</span></div>
+              <div style="padding-top: 8px; border-top: 1px solid var(--qt-border);"><span class="qt-mono text-crimson" style="font-weight: 700;">Invalidation · </span><span class="text-muted">${escapeHtml(p.invalidation)}</span></div>
             </div>
           </div>
         </td>
@@ -479,17 +421,21 @@ import TerminalLayout from '../layouts/TerminalLayout.astro';
   }
 
   function renderMatrix(): void {
+    const watchlist = document.getElementById('ws-watchlist');
+    if (watchlist) {
+      watchlist.innerHTML = plans.map((p) => `<div class="ws-watch-row"><div><strong>${escapeHtml(p.sym)}</strong><span>${escapeHtml(p.name)}</span></div><div><strong class="qt-mono">${p.last.toFixed(2)}</strong><span class="qt-mono" style="color:var(--qt-${p.dayPct >= 0 ? 'emerald' : 'crimson'})">${formatSignedPct(p.dayPct)}</span></div></div>`).join('');
+    }
     const heldN = plans.filter((p) => p.qty > 0).length;
     const watchN = plans.length - heldN;
     document.querySelectorAll<HTMLButtonElement>('[data-wb-filter]').forEach((btn) => {
       const f = btn.dataset.wbFilter;
-      if (f === 'all') btn.textContent = `ALL (${plans.length})`;
-      if (f === 'held') btn.textContent = `HELD (${heldN})`;
-      if (f === 'watch') btn.textContent = `ARMED WATCH (${watchN})`;
+      if (f === 'all') btn.textContent = `All (${plans.length})`;
+      if (f === 'held') btn.textContent = `Held (${heldN})`;
+      if (f === 'watch') btn.textContent = `Watching (${watchN})`;
       const active = f === wbFilter;
-      btn.style.background = active ? 'var(--qt-amber-soft)' : 'var(--qt-well)';
-      btn.style.color = active ? 'var(--qt-amber)' : 'var(--qt-muted)';
-      btn.style.borderColor = active ? 'var(--qt-amber)' : 'var(--qt-border)';
+      btn.style.background = active ? 'var(--qt-accent-soft)' : 'var(--qt-well)';
+      btn.style.color = active ? 'var(--qt-accent)' : 'var(--qt-muted)';
+      btn.style.borderColor = active ? 'var(--qt-accent)' : 'var(--qt-border)';
       btn.setAttribute('aria-pressed', String(active));
     });
 
@@ -531,8 +477,8 @@ import TerminalLayout from '../layouts/TerminalLayout.astro';
     plans = INITIAL_PLANS.map((p) => ({ ...p, spark: [...p.spark] }));
     logs = INITIAL_CONSOLE_LOGS.map((l) => ({ ...l }));
 
-    setText('sim-btn', '⚡ Trigger 10:12 Breakout');
-    setText('hud-clock-node', '◉ 14:35 LIVE');
+    setText('sim-btn', 'Run breakout demo');
+    setText('hud-clock-node', 'Sample · 14:35 ET');
     setText('nlv-val', '$1,024,310');
     setText('pnl-val', '+$6,120');
     setText('exp-pct', '37.5%');
@@ -556,11 +502,12 @@ import TerminalLayout from '../layouts/TerminalLayout.astro';
     }
     simActive = true;
     simRunning = true;
+    wbFilter = 'all';
     if (app) app.dataset.simActive = 'true';
     (document.querySelector('[data-risk-btn="NORMAL"]') as HTMLButtonElement | null)?.click();
 
     setText('sim-btn', '⏳ Simulating 10:12…');
-    setText('hud-clock-node', '◉ 10:12 REPLAY');
+    setText('hud-clock-node', 'Demo · 10:12 ET');
     setSimBanner('[1/4] Rewinding NVDA to armed WATCH ($141.20) → crossing $142.00 pivot…');
 
     const nvda = plans.find((p) => p.sym === 'NVDA');
@@ -686,6 +633,8 @@ import TerminalLayout from '../layouts/TerminalLayout.astro';
 
     setText('nlv-val', `$${Math.round(snap.nlv).toLocaleString('en-US')}`);
     setText('nlv-ret-pill', snap.nlvRetText);
+    const alphaGroup = document.getElementById('nlv-alpha-group');
+    if (alphaGroup) alphaGroup.hidden = !snap.alphaText;
     const alphaEl = document.getElementById('nlv-alpha-pill');
     if (alphaEl) {
       alphaEl.hidden = !snap.alphaText;

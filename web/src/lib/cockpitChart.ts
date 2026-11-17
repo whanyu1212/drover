@@ -28,10 +28,10 @@ function formatReadout(pt: ProjectedPoint): string {
   return [
     `<span>${escapeHtml(pt.t)}</span>`,
     `<span class="text-fg" style="font-weight: 700;">${fmtMoney(pt.eq)}</span>`,
-    `<span style="color: ${eqColor};">DRVR ${eqSign}${Math.abs(pt.eqRet).toFixed(2)}%</span>`,
-    `<span class="text-cyan">SPY ${spySign}${Math.abs(pt.spyRet).toFixed(2)}%</span>`,
-    `<span class="text-amber">ALPHA ${aSign}${Math.abs(alphaBps)} bps</span>`,
-    `<span>EXP ${pt.exp.toFixed(1)}%</span>`,
+    `<span style="color: ${eqColor};">Drover ${eqSign}${Math.abs(pt.eqRet).toFixed(2)}%</span>`,
+    `<span>SPY ${spySign}${Math.abs(pt.spyRet).toFixed(2)}%</span>`,
+    `<span class="ws-readout-alpha">Alpha ${aSign}${Math.abs(alphaBps)} bps</span>`,
+    `<span>Exposure ${pt.exp.toFixed(1)}%</span>`,
     fillPill,
   ].join('');
 }
@@ -113,7 +113,7 @@ function styleRangeButtons(activeRange: '5D' | '1D'): void {
   document.querySelectorAll<HTMLButtonElement>('[data-range]').forEach((btn) => {
     const active = btn.dataset.range === activeRange;
     btn.style.background = active ? 'var(--qt-panel)' : 'transparent';
-    btn.style.color = active ? 'var(--qt-amber)' : 'var(--qt-muted)';
+    btn.style.color = active ? 'var(--qt-accent)' : 'var(--qt-muted)';
     btn.style.borderColor = active ? 'var(--qt-border-bright)' : 'transparent';
     btn.setAttribute('aria-pressed', String(active));
   });
