@@ -2,7 +2,8 @@
 
 import itertools
 from collections.abc import Callable, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
+from zoneinfo import ZoneInfo
 
 from drover.broker.base import BrokerApiError
 from drover.core.models import (
@@ -29,6 +30,7 @@ from drover.core.models import (
 _REGIME_SYMBOLS = frozenset(
     {"US.SPY", "US.QQQ", "US.IWM", "US.TLT", "US.XLK", "US.XLF", "US.XLE", "US.SOXX"}
 )
+NEW_YORK = ZoneInfo("America/New_York")
 
 
 class FakeBroker:
@@ -114,6 +116,22 @@ class FakeBroker:
 
     async def get_bars(self, symbol: str, interval: BarInterval, count: int) -> list[Bar]:
         return self._bars.get((symbol, interval), [])[-count:]
+
+    async def get_history_bars(
+        self,
+        symbol: str,
+        interval: BarInterval,
+        *,
+        start: date,
+        end: date,
+    ) -> list[Bar]:
+        if end < start:
+            raise ValueError(f"end date {end} precedes start date {start}")
+        return [
+            bar
+            for bar in self._bars.get((symbol, interval), [])
+            if start <= bar.end.astimezone(NEW_YORK).date() <= end
+        ]
 
     async def get_order_book(self, symbol: str, depth: int = 5) -> OrderBookSnapshot:
         book = self._books.get(symbol)

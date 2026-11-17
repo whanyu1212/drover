@@ -50,7 +50,7 @@ Instead of wiring an LLM directly to an order pipe (`Event → LLM → Order`), 
 | `src/drover/execution` | Urgency-aware limit order convergence, `ref`-idempotent retries, fill reconciliation |
 | `src/drover/screener` | Two-pass US universe filter, quantitative factor ranker, shortlist seeding |
 | `src/drover/diagnostics` | Sanitized read-only Moomoo polling latency, receipt-gap, and quote-age measurement harness |
-| `src/drover/research` | Historical 15m/1d bar backtest harness, `ReplayBroker`, nightly drift report (planned) |
+| `src/drover/research` | Zero-credit 15m/1d preset backtest harness (`run_backtest`); `ReplayBroker` & attribution planned |
 | `src/drover/dashboard` | Read-only FastAPI backend streaming live `StateStore` updates over Server-Sent Events |
 | `web/` | Quant Terminal Astro app (`/` Cockpit + `/decisions` Execution & MCP log; Vercel-ready with mock/replay fallback) |
 | `docs/` | Editorial Dual-Theme architecture & design spec site (GitHub Pages-ready) |

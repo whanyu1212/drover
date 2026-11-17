@@ -17,9 +17,10 @@ Payload notes from the 15-16 Nov 2026 probes:
 import logging
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from html.parser import HTMLParser
 from typing import Any, cast
+from zoneinfo import ZoneInfo
 
 from drover.broker.base import (
     AccountMismatchError,
@@ -87,6 +88,9 @@ _MAX_SCREEN_PAGE = 300
 _MAX_BATCH_CODES = 400
 _SCREEN_SCALE = 1000.0
 _SCREEN_AVG_DAYS = 20
+NEW_YORK = ZoneInfo("America/New_York")
+_HISTORY_KLINE_PAGE_CAP = 1000
+_MAX_HISTORY_PAGES = 25
 # How far back to look for an order whose placement failed in transit.
 _LOOKUP_WINDOW = timedelta(minutes=10)
 
@@ -206,6 +210,50 @@ class MoomooBroker:
         )
         items = _items(payload, "quote_cur_kline", "kline_list")
         return sorted((_parse_bar(item, interval) for item in items), key=lambda bar: bar.end)
+
+    async def get_history_bars(
+        self,
+        symbol: str,
+        interval: BarInterval,
+        *,
+        start: date,
+        end: date,
+    ) -> list[Bar]:
+        """Return historical bars with New York session date in `[start, end]`, oldest first."""
+        if end < start:
+            raise ValueError(f"end date {end} precedes start date {start}")
+        # Moomoo treats intraday `end` as 00:00 ET on that date; advance +1 day and trim locally.
+        api_end = end if interval is BarInterval.DAY else end + timedelta(days=1)
+        by_end: dict[datetime, Bar] = {}
+        cursor_start = start
+        prev_max_end: datetime | None = None
+        for _ in range(_MAX_HISTORY_PAGES):
+            payload = await self._tools.call(
+                "quote_history_kline",
+                {
+                    "symbol": symbol,
+                    "ktype": _KTYPE[interval],
+                    "start": cursor_start.isoformat(),
+                    "end": api_end.isoformat(),
+                },
+            )
+            items = _items(payload, "quote_history_kline", "kline_list")
+            if not items:
+                break
+            page_bars = [_parse_history_bar(symbol, item, interval) for item in items]
+            for bar in page_bars:
+                ny_date = bar.end.astimezone(NEW_YORK).date()
+                if start <= ny_date <= end:
+                    by_end[bar.end] = bar
+            page_max_end = max(bar.end for bar in page_bars)
+            next_cursor = page_max_end.astimezone(NEW_YORK).date()
+            if len(page_bars) < _HISTORY_KLINE_PAGE_CAP or next_cursor > end:
+                break
+            if prev_max_end is not None and page_max_end <= prev_max_end:
+                break
+            prev_max_end = page_max_end
+            cursor_start = next_cursor
+        return [by_end[ts] for ts in sorted(by_end)]
 
     async def get_order_book(self, symbol: str, depth: int = 5) -> OrderBookSnapshot:
         if not 1 <= depth <= _MAX_BOOK_DEPTH:
@@ -561,6 +609,19 @@ def _parse_bar(item: Mapping[str, Any], interval: BarInterval) -> Bar:
         high=float(_field(item, "high_price")),
         low=float(_field(item, "low_price")),
         close=float(_field(item, "close_price")),
+        volume=int(_field(item, "volume")),
+    )
+
+
+def _parse_history_bar(symbol: str, item: Mapping[str, Any], interval: BarInterval) -> Bar:
+    return Bar(
+        symbol=str(item.get("code") or symbol),
+        interval=interval,
+        end=_from_millis(_field(item, "time_key")),
+        open=float(_field(item, "open")),
+        high=float(_field(item, "high")),
+        low=float(_field(item, "low")),
+        close=float(_field(item, "close")),
         volume=int(_field(item, "volume")),
     )
 

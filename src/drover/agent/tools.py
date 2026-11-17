@@ -8,9 +8,10 @@ and historical simulation with zero lookahead.
 """
 
 import asyncio
+import itertools
 import re
-from collections.abc import Callable, Mapping
-from datetime import UTC, datetime, timedelta
+from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Any, cast
 from zoneinfo import ZoneInfo
 
@@ -32,6 +33,13 @@ from drover.core.models import (
     SectorMover,
 )
 from drover.core.store import StateStore
+from drover.research.backtest import (
+    BacktestPreset,
+    BacktestSummary,
+    preset_default_days,
+    preset_interval,
+    run_preset_backtest,
+)
 
 NEW_YORK = ZoneInfo("America/New_York")
 MAX_SYMBOLS_PER_CALL = 10
@@ -48,6 +56,58 @@ _BAR_FRESHNESS: dict[BarInterval, timedelta] = {
     BarInterval.M60: timedelta(minutes=75),
     BarInterval.DAY: timedelta(days=2),
 }
+_INTRADAY_STEP: dict[BarInterval, timedelta] = {
+    BarInterval.M1: timedelta(minutes=1),
+    BarInterval.M5: timedelta(minutes=5),
+    BarInterval.M15: timedelta(minutes=15),
+    BarInterval.M30: timedelta(minutes=30),
+    BarInterval.M60: timedelta(minutes=60),
+}
+_MAX_INTRADAY_BARS_PER_DAY: dict[BarInterval, int] = {
+    BarInterval.M1: 1440,
+    BarInterval.M5: 288,
+    BarInterval.M15: 96,
+    BarInterval.M30: 48,
+    BarInterval.M60: 24,
+}
+_NYSE_HOLIDAYS: frozenset[date] = frozenset(
+    {
+        # 2025 (including Jan 9 National Day of Mourning)
+        date(2025, 1, 1),
+        date(2025, 1, 9),
+        date(2025, 1, 20),
+        date(2025, 2, 17),
+        date(2025, 4, 18),
+        date(2025, 5, 26),
+        date(2025, 6, 19),
+        date(2025, 7, 4),
+        date(2025, 9, 1),
+        date(2025, 11, 27),
+        date(2025, 12, 25),
+        # 2026
+        date(2026, 1, 1),
+        date(2026, 1, 19),
+        date(2026, 2, 16),
+        date(2026, 4, 3),
+        date(2026, 5, 25),
+        date(2026, 6, 19),
+        date(2026, 7, 3),
+        date(2026, 9, 7),
+        date(2026, 11, 26),
+        date(2026, 12, 25),
+        # 2027
+        date(2027, 1, 1),
+        date(2027, 1, 18),
+        date(2027, 2, 15),
+        date(2027, 3, 26),
+        date(2027, 5, 31),
+        date(2027, 6, 18),
+        date(2027, 7, 5),
+        date(2027, 9, 6),
+        date(2027, 11, 25),
+        date(2027, 12, 24),
+    }
+)
 
 GET_MARKET_CONTEXT = "get_market_context"
 GET_ORDER_BOOK = "get_order_book"
@@ -56,6 +116,7 @@ GET_FUNDAMENTALS_DIGEST = "get_fundamentals_digest"
 GET_MACRO_CALENDAR = "get_macro_calendar"
 SCREEN_MARKET = "screen_market"
 GET_SECTOR_MOVERS = "get_sector_movers"
+RUN_BACKTEST = "run_backtest"
 
 READ_TOOL_NAMES: frozenset[str] = frozenset(
     {
@@ -74,6 +135,7 @@ SHORTLIST_READ_TOOL_NAMES: frozenset[str] = frozenset(
         GET_MACRO_CALENDAR,
         SCREEN_MARKET,
         GET_SECTOR_MOVERS,
+        RUN_BACKTEST,
     }
 )
 UNTRUSTED_OPEN = "<untrusted_market_text>"
@@ -165,6 +227,16 @@ class _SectorMoversArgs(_StrictArgs):
     pre_market: bool = False
 
 
+class _RunBacktestArgs(_StrictArgs):
+    symbol: str = Field(
+        min_length=1,
+        description="Symbol with 'US.' prefix, e.g. 'US.NVDA'.",
+    )
+    preset: BacktestPreset = BacktestPreset.ORB_BREAKOUT
+    days: int | None = Field(default=None, ge=5, le=252)
+    cost_bps: float = Field(default=5.0, ge=0.0, le=50.0)
+
+
 class ContextToolbox:
     """Stateful read-tool provider backed by `StateStore` and `BrokerAdapter`."""
 
@@ -179,6 +251,9 @@ class ContextToolbox:
         self._clock = clock
         self._news_cache: dict[str, tuple[datetime, int, list[NewsDigestItem]]] = {}
         self._fundamentals_cache: dict[str, FundamentalsDigest] = {}
+        self._backtest_bar_cache: dict[
+            tuple[str, BarInterval, date, date], tuple[datetime, list[Bar]]
+        ] = {}
 
     def read_tools(self) -> list[SdkMcpTool[Any]]:
         return [
@@ -197,6 +272,7 @@ class ContextToolbox:
             self.macro_calendar_tool(),
             self.screen_market_tool(),
             self.sector_movers_tool(),
+            self.run_backtest_tool(),
         ]
 
     def market_context_tool(self) -> SdkMcpTool[Any]:
@@ -341,6 +417,71 @@ class ContextToolbox:
             _SectorMoversArgs.model_json_schema(),
         )(handle)
 
+    def run_backtest_tool(self) -> SdkMcpTool[Any]:
+        async def handle(raw_args: dict[str, Any]) -> dict[str, Any]:
+            try:
+                args = _RunBacktestArgs.model_validate(raw_args)
+                interval = preset_interval(args.preset)
+                trading_days = args.days or preset_default_days(args.preset)
+                bars = await self._bars_for_backtest(args.symbol, interval, trading_days)
+                summary = run_preset_backtest(
+                    args.symbol,
+                    bars,
+                    args.preset,
+                    cost_bps=args.cost_bps,
+                )
+                return _ok(_format_backtest_summary(summary))
+            except (ValidationError, ValueError, BrokerError) as err:
+                return _err(err)
+
+        return tool(
+            RUN_BACKTEST,
+            "Evaluate a zero-credit local strategy preset (orb_breakout, vwap_pullback, "
+            "momentum_swing) on historical US.* bars.",
+            _RunBacktestArgs.model_json_schema(),
+        )(handle)
+
+    async def _bars_for_backtest(
+        self, symbol: str, interval: BarInterval, trading_days: int
+    ) -> list[Bar]:
+        now = self._clock()
+        now_ny = now.astimezone(NEW_YORK)
+        end_ny = (
+            now_ny.date() - timedelta(days=1)
+            if interval is BarInterval.DAY and now_ny.time() < time(16, 0)
+            else now_ny.date()
+        )
+        start_ny = end_ny - timedelta(days=max(int(trading_days * 1.6) + 7, 15))
+
+        fetch_limit = (
+            trading_days + 2
+            if interval is BarInterval.DAY
+            else (trading_days + 2) * _MAX_INTRADAY_BARS_PER_DAY[interval]
+        )
+        cached = await asyncio.to_thread(self._store.bars, symbol, interval, fetch_limit)
+        completed_cached = _filter_backtest_window(
+            cached, interval=interval, start_ny=start_ny, end_ny=end_ny, now=now
+        )
+        scoped_cached = _trim_backtest_bars(completed_cached, interval, trading_days)
+        if _is_fresh_complete_sample(scoped_cached, interval, trading_days, now=now, now_ny=now_ny):
+            return scoped_cached
+
+        key = (symbol, interval, start_ny, end_ny)
+        hit = self._backtest_bar_cache.get(key)
+        if hit is not None and now - hit[0] < _BAR_FRESHNESS[interval]:
+            completed = hit[1]
+        else:
+            history = await self._broker.get_history_bars(
+                symbol, interval, start=start_ny, end=end_ny
+            )
+            completed = _filter_backtest_window(
+                history, interval=interval, start_ny=start_ny, end_ny=end_ny, now=now
+            )
+            if completed:
+                self._backtest_bar_cache[key] = (now, completed)
+        scoped_history = _trim_backtest_bars(completed, interval, trading_days)
+        return scoped_history if scoped_history else scoped_cached
+
     async def _bars_for(self, symbol: str, interval: BarInterval, count: int) -> list[Bar]:
         cached = await asyncio.to_thread(self._store.bars, symbol, interval, count)
         fresh = len(cached) >= count and self._clock() - cached[-1].end <= _BAR_FRESHNESS[interval]
@@ -472,3 +613,152 @@ def _format_sector_movers(movers: list[SectorMover]) -> str:
             f"leaders: {leaders}"
         )
     return "\n".join(lines)
+
+
+def _format_backtest_summary(summary: BacktestSummary) -> str:
+    if summary.bar_count == 0 or summary.start_time is None or summary.end_time is None:
+        return f"Backtest {summary.symbol} ({summary.preset}): no historical bars available."
+    pf = f"{summary.profit_factor:.2f}" if summary.profit_factor is not None else "n/a"
+    sens = ", ".join(
+        f"{row.cost_bps:.0f}bps {row.net_return_pct:+.2f}% "
+        f"({row.avg_r:+.2f}R, dd {row.max_drawdown_pct:.2f}%)"
+        for row in summary.sensitivity
+    )
+    return (
+        f"Backtest {summary.symbol} · {summary.preset} "
+        f"({summary.interval}, {summary.bar_count} bars, "
+        f"{_ny(summary.start_time)} to {_ny(summary.end_time)} "
+        f"@ {summary.cost_bps:.1f}bps/leg):\n"
+        f"  Trades: {summary.trade_count} | Win rate: {summary.win_rate_pct:.1f}% | "
+        f"Avg R: {summary.avg_r:+.2f} | Avg ret: {summary.avg_return_pct:+.2f}% | PF: {pf}\n"
+        f"  Net return: {summary.net_return_pct:+.2f}% | Max DD: {summary.max_drawdown_pct:.2f}%\n"
+        f"  Cost sensitivity: {sens}"
+    )
+
+
+def _filter_backtest_window(
+    bars: Sequence[Bar],
+    *,
+    interval: BarInterval,
+    start_ny: date,
+    end_ny: date,
+    now: datetime,
+) -> list[Bar]:
+    by_end: dict[datetime, Bar] = {}
+    for bar in bars:
+        ny_dt = bar.end.astimezone(NEW_YORK)
+        in_session = interval is BarInterval.DAY or time(9, 30) < ny_dt.time() <= time(16, 0)
+        if in_session and _bar_completed_by(bar, now) and start_ny <= ny_dt.date() <= end_ny:
+            by_end[bar.end] = bar
+    return [by_end[ts] for ts in sorted(by_end)]
+
+
+def _trim_backtest_bars(bars: Sequence[Bar], interval: BarInterval, trading_days: int) -> list[Bar]:
+    if not bars or trading_days <= 0:
+        return []
+    ordered = sorted(bars, key=lambda bar: bar.end)
+    if interval is BarInterval.DAY:
+        return ordered[-trading_days:]
+    session_dates = sorted({bar.end.astimezone(NEW_YORK).date() for bar in ordered})
+    keep_dates = set(session_dates[-trading_days:])
+    return [bar for bar in ordered if bar.end.astimezone(NEW_YORK).date() in keep_dates]
+
+
+def _is_nyse_trading_date(day: date) -> bool:
+    return day.weekday() < 5 and day not in _NYSE_HOLIDAYS
+
+
+def _latest_completed_nyse_session(now_ny: datetime) -> date:
+    cursor = now_ny.date()
+    if _is_nyse_trading_date(cursor) and now_ny.time() >= time(16, 0):
+        return cursor
+    cursor -= timedelta(days=1)
+    while not _is_nyse_trading_date(cursor):
+        cursor -= timedelta(days=1)
+    return cursor
+
+
+def _has_missing_trading_day(dates: Sequence[date]) -> bool:
+    for d1, d2 in itertools.pairwise(dates):
+        cursor = d1 + timedelta(days=1)
+        while cursor < d2:
+            if _is_nyse_trading_date(cursor):
+                return True
+            cursor += timedelta(days=1)
+    return False
+
+
+def _is_fresh_complete_sample(
+    bars: Sequence[Bar],
+    interval: BarInterval,
+    trading_days: int,
+    *,
+    now: datetime,
+    now_ny: datetime,
+) -> bool:
+    if not bars or trading_days <= 0:
+        return False
+    if interval is BarInterval.DAY:
+        dates = [bar.end.astimezone(NEW_YORK).date() for bar in bars]
+        return (
+            len(bars) >= trading_days
+            and dates[-1] >= _latest_completed_nyse_session(now_ny)
+            and not _has_missing_trading_day(dates)
+        )
+    return _is_fresh_complete_intraday(
+        bars, interval=interval, trading_days=trading_days, now=now, now_ny=now_ny
+    )
+
+
+def _is_fresh_complete_intraday(
+    bars: Sequence[Bar],
+    *,
+    interval: BarInterval,
+    trading_days: int,
+    now: datetime,
+    now_ny: datetime,
+) -> bool:
+    today_ny = now_ny.date()
+    step = _INTRADAY_STEP[interval]
+    first_close = (datetime.combine(today_ny, time(9, 30)) + step).time()
+    by_session: dict[date, list[Bar]] = {}
+    for bar in bars:
+        by_session.setdefault(bar.end.astimezone(NEW_YORK).date(), []).append(bar)
+    session_dates = sorted(by_session)
+    if len(session_dates) < trading_days or _has_missing_trading_day(session_dates):
+        return False
+    in_active_rth = _is_nyse_trading_date(today_ny) and first_close <= now_ny.time() < time(16, 0)
+    if in_active_rth:
+        if session_dates[-1] != today_ny or now - bars[-1].end > _BAR_FRESHNESS[interval]:
+            return False
+    elif session_dates[-1] < _latest_completed_nyse_session(now_ny):
+        return False
+    return all(
+        _is_complete_intraday_session(
+            by_session[d],
+            step=step,
+            first_close=first_close,
+            require_close=(d < today_ny or not in_active_rth),
+        )
+        for d in session_dates
+    )
+
+
+def _is_complete_intraday_session(
+    session: Sequence[Bar], *, step: timedelta, first_close: time, require_close: bool
+) -> bool:
+    if session[0].end.astimezone(NEW_YORK).time() != first_close:
+        return False
+    if any(b2.end - b1.end > step for b1, b2 in itertools.pairwise(session)):
+        return False
+    return not require_close or session[-1].end.astimezone(NEW_YORK).time() in (
+        time(16, 0),
+        time(13, 0),
+    )
+
+
+def _bar_completed_by(bar: Bar, now: datetime) -> bool:
+    if bar.interval is BarInterval.DAY:
+        bar_date = bar.end.astimezone(NEW_YORK).date()
+        return datetime.combine(bar_date, time(16, 0), tzinfo=NEW_YORK) <= now
+    return bar.end <= now

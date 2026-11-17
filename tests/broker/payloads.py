@@ -392,3 +392,59 @@ ECONOMIC_CALENDAR: dict[str, Any] = {
     ],
     "pagination": {"has_more": False, "next_key": "-1"},
 }
+
+HISTORY_KLINE_DAY: dict[str, Any] = {
+    "ret_code": 0,
+    "ret_msg": "success",
+    "data": {
+        "kline_list": [
+            {
+                "date": 20261113,
+                "time_key": 1794546000000,
+                "open": 169.905,
+                "high": 170.0,
+                "low": 158.39,
+                "close": 162.85,
+                "volume": 365796552,
+            },
+            {
+                "date": 20261116,
+                "time_key": 1794805200000,
+                "open": 159.015,
+                "high": 163.2,
+                "low": 155.01,
+                "close": 156.14,
+                "volume": 333822062,
+            },
+        ]
+    },
+    "pagination": {"has_more": False},
+}
+
+
+def history_kline_item(
+    *,
+    time_key_ms: int,
+    open_px: float = 156.0,
+    high_px: float = 156.5,
+    low_px: float = 155.5,
+    close_px: float = 156.2,
+    volume: int = 1_000_000,
+) -> dict[str, Any]:
+    return {
+        "time_key": time_key_ms,
+        "open": open_px,
+        "high": high_px,
+        "low": low_px,
+        "close": close_px,
+        "volume": volume,
+    }
+
+
+def history_kline_page(items: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "ret_code": 0,
+        "ret_msg": "success",
+        "data": {"kline_list": items},
+        "pagination": {"has_more": False},
+    }
