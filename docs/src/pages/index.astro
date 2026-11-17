@@ -177,7 +177,7 @@ const total = String(slides.length).padStart(2, '0');
               <path class="wire" d="M600 182 C 780 182, 770 294, 810 294" /><path class="flow read" d="M600 182 C 780 182, 770 294, 810 294" />
               <g class="lock" transform="translate(196 180)"><circle r="15" /><rect x="-6" y="-1" width="12" height="9" rx="1.5" /><path d="M-3.5 -1 v-3 a3.5 3.5 0 0 1 7 0 v3" /></g>
             </svg>
-            <ul class="deck-map-list" aria-hidden="true">
+            <ul class="deck-map-list">
               <li><span class="deck-role deck-role-plain">Outside</span><b>Moomoo paper account</b><small>Quotes, account and orders. Only the core holds the token.</small></li>
               <li class="deck-map-core"><span class="deck-role">Python core</span><b>Data intake → SQLite whiteboard</b><small>Lane 0 handles risk, stops and orders every poll, with no LLM. The scheduler wakes agents when something happens.</small></li>
               <li class="deck-map-ai"><span class="deck-role deck-role-ai">AI sandbox</span><b>Qoder agents</b><small>Shortlist and Decision, using only Drover’s tools. No broker token.</small></li>
