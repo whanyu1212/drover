@@ -1,3 +1,4 @@
+import asyncio
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -449,3 +450,68 @@ def test_triggers_consumed_atomically_by_run(store: StateStore) -> None:
         ("US.NVDA",),
         0.04,
     )
+
+
+def test_heartbeat_and_session_event_round_trip(store: StateStore) -> None:
+    assert store.last_heartbeat() is None
+    assert store.last_session_event("portfolio_review_open") is None
+
+    store.record_heartbeat(T0)
+    store.record_session_event("portfolio_review_open", T0 + timedelta(minutes=5))
+
+    assert store.last_heartbeat() == T0
+    assert store.last_session_event("portfolio_review_open") == T0 + timedelta(minutes=5)
+
+
+def test_enqueue_session_trigger_is_idempotent_within_session(store: StateStore) -> None:
+    day_start = T0.replace(hour=5, minute=0)
+    trig = PendingTrigger(type=TriggerType.PORTFOLIO_REVIEW, ts=T0, details={"phase": "open"})
+
+    first = store.enqueue_session_trigger("portfolio_review_open", trig, since_utc=day_start)
+    second = store.enqueue_session_trigger(
+        "portfolio_review_open",
+        trig.model_copy(update={"ts": T0 + timedelta(minutes=5)}),
+        since_utc=day_start,
+    )
+    next_day = store.enqueue_session_trigger(
+        "portfolio_review_open",
+        trig.model_copy(update={"ts": T0 + timedelta(days=1)}),
+        since_utc=day_start + timedelta(days=1),
+    )
+
+    assert first is not None and first.trigger_id == 1
+    assert second is None
+    assert next_day is not None and next_day.trigger_id == 2
+    assert len(store.pending_triggers()) == 2
+
+
+async def test_concurrent_to_thread_reads_and_writes(store: StateStore) -> None:
+    async def writer(idx: int) -> None:
+        ts = T0 + timedelta(seconds=idx)
+        await asyncio.to_thread(
+            store.upsert_quotes,
+            [
+                Quote(
+                    symbol="US.NVDA",
+                    last_price=140.0 + idx,
+                    prev_close=139.0,
+                    open=139.5,
+                    high=145.0,
+                    low=138.0,
+                    volume=10_000 + idx,
+                    ts=ts,
+                )
+            ],
+        )
+        await asyncio.to_thread(store.record_heartbeat, ts)
+
+    async def reader() -> None:
+        for _ in range(10):
+            await asyncio.to_thread(store.quotes)
+            await asyncio.to_thread(store.last_heartbeat)
+
+    await asyncio.gather(*(writer(i) for i in range(10)), reader(), reader())
+
+    q = store.quote("US.NVDA")
+    assert q is not None and 140.0 <= q.last_price <= 149.0
+    assert store.last_heartbeat() is not None

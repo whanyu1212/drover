@@ -1,0 +1,1059 @@
+"""Three-lane scheduler, US session lifecycle and closed-loop core runner (spec sections 5-8)."""
+
+import asyncio
+import contextlib
+import logging
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, time, timedelta
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from qoder_agent_sdk import SdkMcpTool
+
+from drover.agent.decision import (
+    SymbolContext,
+    build_prompt,
+    decision_role,
+    submit_plan_tool,
+)
+from drover.agent.runtime import AgentRole, AgentRun, run_agent
+from drover.agent.tools import ContextToolbox
+from drover.broker.base import BrokerAdapter, BrokerAuthError, BrokerError
+from drover.core.ingestion import Ingestor, TickUpdate
+from drover.core.models import (
+    AgentRunRecord,
+    Bar,
+    BarInterval,
+    CashBalance,
+    Order,
+    PendingTrigger,
+    PlanStance,
+    PlanUpdate,
+    PortfolioRiskMode,
+    Position,
+    Quote,
+    SymbolPlan,
+    TriggerType,
+    Urgency,
+)
+from drover.core.store import StateStore
+from drover.core.triggers import DEFAULT_TRIGGER_CONFIG, TriggerConfig, TriggerDetector
+from drover.execution.executor import OrderExecutor
+from drover.execution.reflex import Lane0Runner, record_fill_triggers
+from drover.risk.config import DEFAULT_RISK_CONFIG, RiskConfig
+from drover.risk.engine import PlanVerdict, RiskEngine
+
+logger = logging.getLogger(__name__)
+
+NEW_YORK = ZoneInfo("America/New_York")
+HEARTBEAT_EVERY = timedelta(seconds=60)
+_CONTEXT_INTRADAY_BARS = 52
+_CONTEXT_DAILY_BARS = 65
+
+NYSE_HOLIDAYS_2026: frozenset[date] = frozenset(
+    {
+        date(2026, 1, 1),
+        date(2026, 1, 19),
+        date(2026, 2, 16),
+        date(2026, 4, 3),
+        date(2026, 5, 25),
+        date(2026, 6, 19),
+        date(2026, 7, 3),
+        date(2026, 9, 7),
+        date(2026, 11, 26),
+        date(2026, 12, 25),
+    }
+)
+
+_MARKET_OPEN = time(9, 30)
+_PRE_CLOSE_START = time(15, 45)
+_MARKET_CLOSE = time(16, 0)
+_SESSION_WINDOWS: tuple[tuple[str, time, time, TriggerType, str], ...] = (
+    ("screen_pre_open", time(8, 45), _MARKET_OPEN, TriggerType.SCREEN, "pre_open"),
+    ("portfolio_review_open", time(9, 35), time(10, 5), TriggerType.PORTFOLIO_REVIEW, "open"),
+    ("screen_post_open", time(10, 5), time(10, 45), TriggerType.SCREEN, "post_open"),
+    (
+        "portfolio_review_pre_close",
+        _PRE_CLOSE_START,
+        _MARKET_CLOSE,
+        TriggerType.PORTFOLIO_REVIEW,
+        "pre_close",
+    ),
+)
+_LANE1_PRIORITY = {
+    TriggerType.RISK_REVIEW: 0,
+    TriggerType.PORTFOLIO_REVIEW: 1,
+    TriggerType.SCREEN: 2,
+}
+_URGENT_LANE2 = frozenset({TriggerType.STOP_EXIT, TriggerType.FILL})
+_HIGH_ROUTINE = frozenset({TriggerType.PRICE_BREAK, TriggerType.NEWS, TriggerType.VOL_SPIKE})
+
+type DecisionRunner = Callable[[AgentRole, str, Sequence[SdkMcpTool[Any]]], Awaitable[AgentRun]]
+type ScreenHandler = Callable[[PendingTrigger], Awaitable[None]]
+
+
+def qoder_decision_runner(qoder_token: str) -> DecisionRunner:
+    """Wrap `drover.agent.runtime.run_agent` as a `DecisionRunner`."""
+
+    async def _run(
+        role: AgentRole, prompt: str, drover_tools: Sequence[SdkMcpTool[Any]]
+    ) -> AgentRun:
+        return await run_agent(role, prompt, drover_tools=drover_tools, qoder_token=qoder_token)
+
+    return _run
+
+
+def is_trading_day(at: datetime) -> bool:
+    ny = at.astimezone(NEW_YORK)
+    return ny.weekday() < 5 and ny.date() not in NYSE_HOLIDAYS_2026
+
+
+def _in_ny_window(at: datetime, start: time, end: time) -> bool:
+    if not is_trading_day(at):
+        return False
+    ny_time = at.astimezone(NEW_YORK).time()
+    return start <= ny_time < end
+
+
+def is_regular_session(at: datetime) -> bool:
+    return _in_ny_window(at, _MARKET_OPEN, _MARKET_CLOSE)
+
+
+def is_intraday_entry_window(at: datetime) -> bool:
+    return _in_ny_window(at, _MARKET_OPEN, _PRE_CLOSE_START)
+
+
+def _is_pre_close_window(at: datetime) -> bool:
+    return _in_ny_window(at, _PRE_CLOSE_START, _MARKET_CLOSE)
+
+
+@dataclass(frozen=True)
+class _PulledSymbol:
+    symbol: str
+    prior_plan_id: int | None
+    triggers: tuple[PendingTrigger, ...]
+
+
+class ThreeLaneScheduler:
+    """Single-worker Lane 1 + Lane 2 dispatcher with coalesced symbol mailboxes."""
+
+    def __init__(
+        self,
+        store: StateStore,
+        broker: BrokerAdapter,
+        risk: RiskEngine,
+        executor: OrderExecutor,
+        decision_runner: DecisionRunner,
+        tradable_symbols_fn: Callable[[], Sequence[str]],
+        regime_symbols_fn: Callable[[], Sequence[str]] = lambda: (),
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        *,
+        cooldown_s: float = 45.0,
+        execution_lock: asyncio.Lock | None = None,
+        screen_handler: ScreenHandler | None = None,
+        toolbox: ContextToolbox | None = None,
+    ) -> None:
+        self._store = store
+        self._broker = broker
+        self._risk = risk
+        self._executor = executor
+        self._decision_runner = decision_runner
+        self._tradable_symbols_fn = tradable_symbols_fn
+        self._regime_symbols_fn = regime_symbols_fn
+        self._clock = clock
+        self._cooldown_s = cooldown_s
+        self._execution_lock = execution_lock
+        self._screen_handler = screen_handler
+        self._toolbox = toolbox or ContextToolbox(store, broker, clock=clock)
+        self._last_symbol_eval: dict[str, datetime] = {}
+
+    async def step_once(self) -> bool:
+        """Process the highest-priority ready Lane 1 or Lane 2 work item, if any."""
+        now = self._clock()
+        pending = await asyncio.to_thread(self._store.pending_triggers)
+        if not pending:
+            return False
+
+        lane1 = [t for t in pending if t.symbol is None]
+        if lane1:
+            return await self._process_lane1(lane1, at=now)
+
+        by_symbol: dict[str, list[PendingTrigger]] = {}
+        for trig in pending:
+            assert trig.symbol is not None
+            by_symbol.setdefault(trig.symbol, []).append(trig)
+        return await self._process_lane2(by_symbol, at=now)
+
+    def next_ready_in(self, at: datetime) -> float | None:
+        """Seconds until the earliest cooldown-blocked pending symbol becomes eligible."""
+        pending = self._store.pending_triggers()
+        if any(t.symbol is None or t.type in _URGENT_LANE2 for t in pending):
+            return 0.0
+        waits: list[float] = []
+        for sym in {t.symbol for t in pending if t.symbol is not None}:
+            last = self._last_symbol_eval.get(sym)
+            if last is None:
+                return 0.0
+            remaining = self._cooldown_s - (at - last).total_seconds()
+            waits.append(max(remaining, 0.0))
+        return min(waits) if waits else None
+
+    async def run(self, stop: asyncio.Event, *, wake: asyncio.Event | None = None) -> None:
+        """Drain ready triggers until `stop` is set, sleeping cleanly between bursts."""
+        trigger_wake = wake or asyncio.Event()
+        while not stop.is_set():
+            if await self.step_once():
+                continue
+            trigger_wake.clear()
+            if await self.step_once():
+                continue
+            delay = self.next_ready_in(self._clock())
+            wait_s = min(delay, 5.0) if delay is not None else 5.0
+            stop_task = asyncio.create_task(stop.wait())
+            wake_task = asyncio.create_task(trigger_wake.wait())
+            try:
+                await asyncio.wait(
+                    {stop_task, wake_task},
+                    timeout=max(wait_s, 0.05),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                for task in (stop_task, wake_task):
+                    if not task.done():
+                        task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await task
+
+    async def enforce_overnight_gate(self, *, at: datetime) -> list[str]:
+        """Flatten holdings and cancel targets missing overnight approval (spec section 7)."""
+        positions = await asyncio.to_thread(self._store.positions)
+        plans = await asyncio.to_thread(self._store.plans)
+        quotes = {q.symbol: q for q in await asyncio.to_thread(self._store.quotes)}
+        held_syms = {p.symbol for p in positions if p.qty > 0}
+        plan_by_sym = {p.symbol: p for p in plans}
+        flattened: list[str] = []
+        cfg_hash = self._risk.config.config_hash()
+
+        for sym in sorted(held_syms):
+            plan = plan_by_sym.get(sym)
+            if _valid_overnight_plan(plan, quotes.get(sym)) or _already_immediate_exit(plan):
+                continue
+            await self._save_gate_exit(
+                sym,
+                thesis=plan.thesis if plan is not None else "Pre-close overnight gate exit.",
+                reason="15:45 ET overnight gate: hold_overnight/stop_price not satisfied.",
+                at=at,
+                cfg_hash=cfg_hash,
+            )
+            flattened.append(sym)
+            logger.warning("15:45 ET overnight gate forced EXIT on %s", sym)
+
+        for plan in plans:
+            if (
+                plan.symbol in held_syms
+                or plan.stance is not PlanStance.TARGET
+                or plan.hold_overnight
+            ):
+                continue
+            await self._save_gate_exit(
+                plan.symbol,
+                thesis=plan.thesis,
+                reason="15:45 ET overnight gate: cancel non-overnight target before close.",
+                at=at,
+                cfg_hash=cfg_hash,
+            )
+            flattened.append(plan.symbol)
+            logger.warning("15:45 ET overnight gate cancelled non-overnight target %s", plan.symbol)
+
+        return flattened
+
+    async def _save_gate_exit(
+        self,
+        symbol: str,
+        *,
+        thesis: str,
+        reason: str,
+        at: datetime,
+        cfg_hash: str,
+    ) -> None:
+        exit_plan = PlanUpdate(
+            symbol=symbol,
+            stance=PlanStance.EXIT,
+            urgency=Urgency.IMMEDIATE,
+            confidence=1.0,
+            thesis=thesis,
+            invalidation="Pre-close overnight gate.",
+            reason=reason,
+        )
+        await asyncio.to_thread(
+            self._store.save_plan,
+            exit_plan,
+            approved_weight=0.0,
+            updated_at=at,
+            config_hash=cfg_hash,
+        )
+
+    async def _process_lane1(self, lane1: list[PendingTrigger], *, at: datetime) -> bool:
+        lead = min(
+            lane1,
+            key=lambda t: (_LANE1_PRIORITY.get(t.type, 9), t.ts, t.trigger_id or 0),
+        )
+        phase = lead.details.get("phase")
+        batch = [t for t in lane1 if t.type is lead.type and t.details.get("phase") == phase]
+        consumed_ids = [t.trigger_id for t in batch if t.trigger_id is not None]
+
+        if lead.type is TriggerType.SCREEN:
+            await self._run_screen(lead, consumed_ids)
+            return True
+        return await self._run_lane1_review(lead, consumed_ids, at=at)
+
+    async def _run_screen(self, lead: PendingTrigger, consumed_ids: list[int]) -> None:
+        if self._screen_handler is not None:
+            try:
+                await self._screen_handler(lead)
+            except (BrokerAuthError, asyncio.CancelledError):
+                raise
+            except Exception:
+                logger.exception("SCREEN failed; keeping previous watchlist and SymbolPlans intact")
+        await asyncio.to_thread(self._store.consume_triggers, consumed_ids)
+
+    async def _run_lane1_review(
+        self,
+        lead: PendingTrigger,
+        consumed_ids: list[int],
+        *,
+        at: datetime,
+    ) -> bool:
+        cash = await asyncio.to_thread(self._store.cash)
+        if cash is None:
+            return False
+
+        positions = await asyncio.to_thread(self._store.positions)
+        open_orders = await asyncio.to_thread(self._store.orders, open_only=True)
+        plans = await asyncio.to_thread(self._store.plans)
+        reviewed = _lane1_reviewed_symbols(positions, open_orders, plans)
+        tradable = sorted(set(self._tradable_symbols_fn()) | set(reviewed))
+        phase = str(lead.details.get("phase") or "")
+        is_pre_close = lead.type is TriggerType.PORTFOLIO_REVIEW and phase == "pre_close"
+
+        if not reviewed:
+            await asyncio.to_thread(self._store.consume_triggers, consumed_ids)
+            return True
+
+        contexts, pulled_map = await self._build_contexts(reviewed, triggers_by_sym={})
+        run_label = f"{lead.type.value}:{phase.upper()}" if phase else lead.type.value
+        prompt = await self._render_prompt(
+            contexts,
+            at=at,
+            cash=cash,
+            positions=positions,
+            open_orders=open_orders,
+            run_label=run_label,
+            overnight_gate_warning=is_pre_close,
+        )
+        role = decision_role(tradable, lane=1)
+        accepted, rejected, run, started_at = await self._invoke_decision(role, prompt)
+        ordered = await self._order_lane1_updates(accepted, reviewed, positions, cash.total_assets)
+
+        applied_count = await self._apply_updates(
+            ordered,
+            expected_symbols=reviewed,
+            pulled_map=pulled_map,
+            consumed_ids=set(consumed_ids),
+            tradable=tradable,
+            rejected=rejected,
+            run=run,
+            bypass_min_hold=lead.type is TriggerType.RISK_REVIEW or is_pre_close,
+            reject_non_overnight_target=is_pre_close,
+        )
+        await self._record_run(
+            lane=1,
+            role=role,
+            symbols=tuple(reviewed),
+            prompt=prompt,
+            run=run,
+            applied_count=applied_count,
+            rejected=rejected,
+            started_at=started_at,
+            consumed_ids=consumed_ids,
+        )
+        updated = applied_count > 0
+        if is_pre_close:
+            flattened = await self.enforce_overnight_gate(at=self._clock())
+            updated = updated or bool(flattened)
+        if updated:
+            await self.converge_if_market_open()
+        return True
+
+    async def _order_lane1_updates(
+        self,
+        accepted: Sequence[PlanUpdate],
+        reviewed: Sequence[str],
+        positions: Sequence[Position],
+        equity: float,
+    ) -> list[PlanUpdate]:
+        held_map = {p.symbol: p for p in positions}
+        quotes_map = {q.symbol: q for q in await asyncio.to_thread(self._store.quotes, reviewed)}
+        return sorted(
+            accepted,
+            key=lambda u: _lane1_apply_order(
+                u, held_map.get(u.symbol), quotes_map.get(u.symbol), equity
+            ),
+        )
+
+    async def _process_lane2(
+        self, by_symbol: dict[str, list[PendingTrigger]], *, at: datetime
+    ) -> bool:
+        positions = await asyncio.to_thread(self._store.positions)
+        open_orders = await asyncio.to_thread(self._store.orders, open_only=True)
+        held_syms = {p.symbol for p in positions if p.qty > 0}
+        open_syms = {o.symbol for o in open_orders}
+        tradable = set(self._tradable_symbols_fn()) | held_syms
+
+        if await self._retire_ineligible(by_symbol, tradable, held_syms, open_syms, at=at):
+            return True
+
+        symbol = self._pick_ready_symbol(by_symbol, at=at)
+        if symbol is None:
+            return False
+        return await self._run_lane2_symbol(symbol, at=at)
+
+    async def _retire_ineligible(
+        self,
+        by_symbol: dict[str, list[PendingTrigger]],
+        tradable: set[str],
+        held_syms: set[str],
+        open_syms: set[str],
+        *,
+        at: datetime,
+    ) -> bool:
+        pre_close = _is_pre_close_window(at)
+        for symbol, triggers in list(by_symbol.items()):
+            ids = [t.trigger_id for t in triggers if t.trigger_id is not None]
+            if symbol not in tradable and symbol not in held_syms and symbol not in open_syms:
+                await asyncio.to_thread(self._store.remove_plan, symbol)
+                await asyncio.to_thread(self._store.consume_triggers, ids)
+                return True
+            has_urgent = any(t.type in _URGENT_LANE2 for t in triggers)
+            if pre_close and not has_urgent and symbol not in held_syms and symbol not in open_syms:
+                await asyncio.to_thread(self._store.consume_triggers, ids)
+                return True
+        return False
+
+    def _pick_ready_symbol(
+        self, by_symbol: Mapping[str, Sequence[PendingTrigger]], *, at: datetime
+    ) -> str | None:
+        candidates: list[tuple[tuple[int, datetime, str], str]] = []
+        cooldown = timedelta(seconds=self._cooldown_s)
+        for symbol, triggers in by_symbol.items():
+            urgent = [t for t in triggers if t.type in _URGENT_LANE2]
+            if urgent:
+                oldest = min(t.ts for t in urgent)
+                candidates.append(((0, oldest, symbol), symbol))
+                continue
+            last_eval = self._last_symbol_eval.get(symbol)
+            if last_eval is not None and at - last_eval < cooldown:
+                continue
+            tier = 1 if any(t.type in _HIGH_ROUTINE for t in triggers) else 2
+            oldest = min(t.ts for t in triggers)
+            candidates.append(((tier, oldest, symbol), symbol))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: item[0])
+        return candidates[0][1]
+
+    async def _run_lane2_symbol(self, symbol: str, *, at: datetime) -> bool:
+        triggers = await asyncio.to_thread(self._store.pending_triggers, symbol)
+        if not triggers:
+            return False
+        consumed_ids = [t.trigger_id for t in triggers if t.trigger_id is not None]
+
+        cash = await asyncio.to_thread(self._store.cash)
+        if cash is None:
+            return False
+        positions = await asyncio.to_thread(self._store.positions)
+        open_orders = await asyncio.to_thread(self._store.orders, open_only=True)
+        held_syms = {p.symbol for p in positions if p.qty > 0}
+        tradable = sorted(set(self._tradable_symbols_fn()) | held_syms)
+        if (
+            symbol not in tradable
+            and symbol not in held_syms
+            and all(o.symbol != symbol for o in open_orders)
+        ):
+            await asyncio.to_thread(self._store.remove_plan, symbol)
+            await asyncio.to_thread(self._store.consume_triggers, consumed_ids)
+            return True
+
+        contexts, pulled_map = await self._build_contexts(
+            [symbol], triggers_by_sym={symbol: triggers}
+        )
+        pre_close_held = _is_pre_close_window(at) and symbol in held_syms
+        prompt = await self._render_prompt(
+            contexts,
+            at=at,
+            cash=cash,
+            positions=positions,
+            open_orders=open_orders,
+            run_label="SYMBOL_EVAL",
+            overnight_gate_warning=pre_close_held,
+        )
+        role = decision_role(tradable, lane=2)
+        accepted, rejected, run, started_at = await self._invoke_decision(role, prompt)
+
+        eval_at = self._clock()
+        bypass = any(t.type is TriggerType.STOP_EXIT for t in triggers) or _is_pre_close_window(
+            eval_at
+        )
+        applied_count = await self._apply_updates(
+            accepted,
+            expected_symbols=(symbol,),
+            pulled_map=pulled_map,
+            consumed_ids=set(consumed_ids),
+            tradable=tradable,
+            rejected=rejected,
+            run=run,
+            bypass_min_hold=bypass,
+            reject_non_overnight_target=_is_pre_close_window(eval_at),
+        )
+        await self._record_run(
+            lane=2,
+            role=role,
+            symbols=(symbol,),
+            prompt=prompt,
+            run=run,
+            applied_count=applied_count,
+            rejected=rejected,
+            started_at=started_at,
+            consumed_ids=consumed_ids,
+        )
+        self._last_symbol_eval[symbol] = eval_at
+        if applied_count > 0:
+            await self.converge_if_market_open()
+        return True
+
+    async def _build_contexts(
+        self,
+        symbols: Sequence[str],
+        *,
+        triggers_by_sym: Mapping[str, Sequence[PendingTrigger]],
+    ) -> tuple[list[SymbolContext], dict[str, _PulledSymbol]]:
+        watchlist_by_sym = {w.symbol: w for w in await asyncio.to_thread(self._store.watchlist)}
+        contexts: list[SymbolContext] = []
+        pulled: dict[str, _PulledSymbol] = {}
+        for symbol in symbols:
+            quote = await asyncio.to_thread(self._store.quote, symbol)
+            bars = await asyncio.to_thread(
+                self._store.bars, symbol, BarInterval.M15, _CONTEXT_INTRADAY_BARS
+            )
+            daily_bars = await asyncio.to_thread(
+                self._store.bars, symbol, BarInterval.DAY, _CONTEXT_DAILY_BARS
+            )
+            if not daily_bars:
+                daily_bars = await self._fetch_missing_daily_bars(symbol)
+            prior_plan = await asyncio.to_thread(self._store.plan, symbol)
+            sym_triggers = tuple(triggers_by_sym.get(symbol, ()))
+            contexts.append(
+                SymbolContext(
+                    symbol=symbol,
+                    quote=quote,
+                    bars=bars,
+                    triggers=sym_triggers,
+                    prior_plan=prior_plan,
+                    watchlist_entry=watchlist_by_sym.get(symbol),
+                    daily_bars=daily_bars,
+                )
+            )
+            pulled[symbol] = _PulledSymbol(
+                symbol=symbol,
+                prior_plan_id=prior_plan.plan_id if prior_plan is not None else None,
+                triggers=sym_triggers,
+            )
+        return contexts, pulled
+
+    async def _fetch_missing_daily_bars(self, symbol: str) -> list[Bar]:
+        try:
+            fetched = await self._broker.get_bars(symbol, BarInterval.DAY, _CONTEXT_DAILY_BARS)
+        except BrokerAuthError:
+            raise
+        except BrokerError:
+            logger.warning("daily bar backfill failed for %s", symbol, exc_info=True)
+            return []
+        if fetched:
+            await asyncio.to_thread(self._store.upsert_bars, fetched, self._clock())
+        return fetched
+
+    async def _render_prompt(
+        self,
+        contexts: Sequence[SymbolContext],
+        *,
+        at: datetime,
+        cash: CashBalance,
+        positions: Sequence[Position],
+        open_orders: Sequence[Order],
+        run_label: str,
+        overnight_gate_warning: bool,
+    ) -> str:
+        regime_syms = list(self._regime_symbols_fn())
+        regime_quotes: list[Quote] = []
+        regime_bars: dict[str, list[Bar]] = {}
+        if regime_syms:
+            regime_quotes = await asyncio.to_thread(self._store.quotes, regime_syms)
+            for sym in regime_syms:
+                bars = await asyncio.to_thread(self._store.bars, sym, BarInterval.M15, 32)
+                if bars:
+                    regime_bars[sym] = bars
+        risk_state = await asyncio.to_thread(self._store.risk_state)
+        risk_mode = risk_state.mode if risk_state is not None else PortfolioRiskMode.NORMAL
+        return build_prompt(
+            contexts,
+            at=at,
+            cash=cash,
+            positions=positions,
+            regime_quotes=regime_quotes,
+            risk_mode=risk_mode,
+            run_label=run_label,
+            risk_state=risk_state,
+            risk_config=self._risk.config,
+            open_orders=open_orders,
+            regime_bars=regime_bars,
+            overnight_gate_warning=overnight_gate_warning,
+        )
+
+    async def _invoke_decision(
+        self, role: AgentRole, prompt: str
+    ) -> tuple[list[PlanUpdate], list[str], AgentRun, datetime]:
+        accepted: list[PlanUpdate] = []
+        rejected: list[str] = []
+        tools = [*self._toolbox.read_tools(), submit_plan_tool(accepted, rejected)]
+        started_at = self._clock()
+        run = await self._decision_runner(role, prompt, tools)
+        return accepted, rejected, run, started_at
+
+    async def _apply_updates(
+        self,
+        updates: Sequence[PlanUpdate],
+        *,
+        expected_symbols: Sequence[str],
+        pulled_map: Mapping[str, _PulledSymbol],
+        consumed_ids: set[int],
+        tradable: Sequence[str],
+        rejected: list[str],
+        run: AgentRun,
+        bypass_min_hold: bool,
+        reject_non_overnight_target: bool,
+    ) -> int:
+        if run.timed_out:
+            rejected.append("agent run timed out")
+            return 0
+        submitted_syms = {u.symbol for u in updates}
+        for sym in expected_symbols:
+            if sym not in submitted_syms:
+                rejected.append(f"no submit_plan call for {sym}")
+        if not updates:
+            if not expected_symbols:
+                rejected.append("no submit_plan call")
+            return 0
+
+        applied = 0
+        eval_at = self._clock()
+        for update in updates:
+            err = await self._evaluate_update(
+                update,
+                pulled_map=pulled_map,
+                consumed_ids=consumed_ids,
+                tradable=tradable,
+                eval_at=eval_at,
+                bypass_min_hold=bypass_min_hold,
+                reject_non_overnight_target=reject_non_overnight_target,
+            )
+            if err is not None:
+                rejected.append(err)
+            else:
+                applied += 1
+        return applied
+
+    async def _evaluate_update(
+        self,
+        update: PlanUpdate,
+        *,
+        pulled_map: Mapping[str, _PulledSymbol],
+        consumed_ids: set[int],
+        tradable: Sequence[str],
+        eval_at: datetime,
+        bypass_min_hold: bool,
+        reject_non_overnight_target: bool,
+    ) -> str | None:
+        if await self._superseded_mid_run(update.symbol, pulled_map, consumed_ids):
+            return f"{update.symbol}: superseded by Lane 0 update during agent run"
+        if (
+            reject_non_overnight_target
+            and update.stance is PlanStance.TARGET
+            and not update.hold_overnight
+        ):
+            return f"{update.symbol}: TARGET after 15:45 ET requires hold_overnight=True"
+        evaluation = await asyncio.to_thread(
+            self._risk.evaluate_plan,
+            update,
+            tradable_symbols=tradable,
+            at=eval_at,
+            bypass_min_hold=bypass_min_hold,
+        )
+        if evaluation.verdict is PlanVerdict.REJECTED:
+            return f"{update.symbol}: {evaluation.rejection_reason}"
+        return None
+
+    async def _superseded_mid_run(
+        self,
+        symbol: str,
+        pulled_map: Mapping[str, _PulledSymbol],
+        consumed_ids: set[int],
+    ) -> bool:
+        pulled = pulled_map.get(symbol)
+        pulled_plan_id = pulled.prior_plan_id if pulled is not None else None
+        current = await asyncio.to_thread(self._store.plan, symbol)
+        current_id = current.plan_id if current is not None else None
+        if current_id != pulled_plan_id:
+            return True
+        pending_now = await asyncio.to_thread(self._store.pending_triggers, symbol)
+        return any(
+            t.type is TriggerType.STOP_EXIT and (t.trigger_id or 0) not in consumed_ids
+            for t in pending_now
+        )
+
+    async def _record_run(
+        self,
+        *,
+        lane: int,
+        role: AgentRole,
+        symbols: tuple[str, ...],
+        prompt: str,
+        run: AgentRun,
+        applied_count: int,
+        rejected: Sequence[str],
+        started_at: datetime,
+        consumed_ids: Sequence[int],
+    ) -> None:
+        lane_val = 1 if lane == 1 else 2
+        record = AgentRunRecord(
+            lane=lane_val,
+            role=role.name,
+            symbols=symbols,
+            prompt=prompt,
+            tool_calls_json=run.tool_calls_json(),
+            accepted_count=applied_count,
+            rejected_errors=tuple(rejected),
+            num_turns=run.num_turns,
+            credits=run.credits,
+            duration_s=run.duration_s,
+            timed_out=run.timed_out,
+            started_at=started_at,
+        )
+        await asyncio.to_thread(
+            self._store.record_agent_run, record, consumed_trigger_ids=consumed_ids
+        )
+
+    async def converge_if_market_open(self) -> None:
+        now = self._clock()
+        if not is_regular_session(now):
+            return
+        lock_ctx = (
+            self._execution_lock if self._execution_lock is not None else contextlib.nullcontext()
+        )
+        try:
+            async with lock_ctx:
+                risk_state = await asyncio.to_thread(self._store.risk_state)
+                mode = risk_state.mode if risk_state is not None else PortfolioRiskMode.NORMAL
+                if mode is PortfolioRiskMode.HALTED:
+                    return
+                _, extra_fills = await self._executor.converge(at=now, risk_mode=mode)
+                if extra_fills:
+                    await record_fill_triggers(self._store, extra_fills)
+        except BrokerAuthError:
+            raise
+        except BrokerError:
+            logger.exception("post-agent convergence failed; will retry on next tick")
+
+
+class DroverCore:
+    """Top-level coordinator tying ingestion, Lane 0, trigger detection and 3-lane scheduling."""
+
+    def __init__(
+        self,
+        *,
+        store: StateStore,
+        broker: BrokerAdapter,
+        ingestor: Ingestor,
+        risk: RiskEngine,
+        executor: OrderExecutor,
+        lane0: Lane0Runner,
+        detector: TriggerDetector,
+        scheduler: ThreeLaneScheduler,
+        execution_lock: asyncio.Lock,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        on_heartbeat: Callable[[datetime], Awaitable[None]] | None = None,
+        has_screen_handler: bool = False,
+    ) -> None:
+        self._store = store
+        self._broker = broker
+        self._ingestor = ingestor
+        self._risk = risk
+        self._executor = executor
+        self._lane0 = lane0
+        self._detector = detector
+        self._scheduler = scheduler
+        self._execution_lock = execution_lock
+        self._clock = clock
+        self._on_heartbeat = on_heartbeat
+        self._has_screen_handler = has_screen_handler
+        self._session_lock = asyncio.Lock()
+        self._wake_event = asyncio.Event()
+
+    @classmethod
+    def build(
+        cls,
+        *,
+        store: StateStore,
+        broker: BrokerAdapter,
+        ingestor: Ingestor,
+        decision_runner: DecisionRunner,
+        risk_config: RiskConfig = DEFAULT_RISK_CONFIG,
+        trigger_config: TriggerConfig = DEFAULT_TRIGGER_CONFIG,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        screen_handler: ScreenHandler | None = None,
+        on_heartbeat: Callable[[datetime], Awaitable[None]] | None = None,
+    ) -> "DroverCore":
+        """Assemble the full v1.0 deterministic core + mediated scheduler stack."""
+        execution_lock = asyncio.Lock()
+        risk = RiskEngine(store, risk_config)
+        executor = OrderExecutor(broker, store, risk_config)
+        lane0 = Lane0Runner(store, risk, executor)
+        detector = TriggerDetector(store, broker, trigger_config)
+        scheduler = ThreeLaneScheduler(
+            store,
+            broker,
+            risk,
+            executor,
+            decision_runner,
+            ingestor.tradable_symbols,
+            ingestor.regime_symbols,
+            clock=clock,
+            cooldown_s=trigger_config.cooldown_s,
+            execution_lock=execution_lock,
+            screen_handler=screen_handler,
+        )
+        return cls(
+            store=store,
+            broker=broker,
+            ingestor=ingestor,
+            risk=risk,
+            executor=executor,
+            lane0=lane0,
+            detector=detector,
+            scheduler=scheduler,
+            execution_lock=execution_lock,
+            clock=clock,
+            on_heartbeat=on_heartbeat,
+            has_screen_handler=screen_handler is not None,
+        )
+
+    @property
+    def scheduler(self) -> ThreeLaneScheduler:
+        return self._scheduler
+
+    async def startup(self) -> list[Any]:
+        """Rebuild broker state into SQLite, initialize risk mode and prime news baselines."""
+        now = self._clock()
+        fills = await self._ingestor.rebuild()
+        if fills:
+            await record_fill_triggers(self._store, fills)
+        await asyncio.to_thread(self._risk.update_risk_mode, at=now)
+        tradable = self._ingestor.tradable_symbols()
+        await self._detector.prime_quotes(await asyncio.to_thread(self._store.quotes), tradable)
+        await self._detector.prime_news(tradable, at=now)
+        await self._maybe_heartbeat(now)
+        return fills
+
+    async def step(self) -> None:
+        """Execute one deterministic poll -> Lane 0 -> triggers -> session -> scheduler cycle."""
+        now = self._clock()
+        update = await self._ingestor.tick()
+        if update.any_data:
+            await self._process_tick(update)
+        await self._advance_session(now)
+        while await self._scheduler.step_once():
+            pass
+
+    async def run(self, stop: asyncio.Event) -> None:
+        """Run fast ingestion/Lane 0 concurrently with the slow Lane 1/2 agent worker."""
+        try:
+            async with asyncio.TaskGroup() as tg:
+                tg.create_task(self._fast_loop(stop))
+                tg.create_task(self._session_loop(stop))
+                tg.create_task(self._scheduler.run(stop, wake=self._wake_event))
+        except* BrokerAuthError as err_group:
+            await asyncio.to_thread(self._risk.update_risk_mode, at=self._clock(), force_halt=True)
+            raise err_group.exceptions[0] from None
+
+    async def _fast_loop(self, stop: asyncio.Event) -> None:
+        try:
+            await self._ingestor.run(stop, on_tick=self._on_ingestor_tick)
+        except Exception:
+            stop.set()
+            raise
+
+    async def _session_loop(self, stop: asyncio.Event) -> None:
+        while not stop.is_set():
+            await self._advance_session(self._clock())
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(stop.wait(), timeout=15.0)
+
+    async def _on_ingestor_tick(self, update: TickUpdate) -> None:
+        await self._process_tick(update)
+        await self._advance_session(update.at)
+
+    async def _process_tick(self, update: TickUpdate) -> None:
+        now = update.at
+        market_open = is_regular_session(now)
+        try:
+            async with self._execution_lock:
+                outcome = await self._lane0.on_tick(update, market_open=market_open)
+            if market_open and outcome.risk_mode is not PortfolioRiskMode.HALTED:
+                tradable = self._ingestor.tradable_symbols()
+                await self._detector.on_quotes(update.quotes, tradable, at=now)
+                await self._detector.on_closed_bars(update.closed_bars, tradable, at=now)
+                await self._detector.poll_news(tradable, at=now)
+        except BrokerAuthError:
+            raise
+        except BrokerError:
+            logger.exception("tick processing failed; retrying on next tick")
+        if await asyncio.to_thread(self._store.pending_triggers):
+            self._wake_event.set()
+
+    async def _advance_session(self, at: datetime) -> None:
+        async with self._session_lock:
+            await self._maybe_heartbeat(at)
+            if not is_trading_day(at):
+                return
+            ny = at.astimezone(NEW_YORK)
+            ny_date = ny.date()
+            ny_time = ny.time()
+
+            woke = await self._enqueue_session_windows(ny_date, ny_time, at)
+            if _is_pre_close_window(at):
+                await self._maybe_continuous_overnight_gate(ny_date, at)
+            if _MARKET_CLOSE <= ny_time < time(16, 30):
+                last_close = await asyncio.to_thread(
+                    self._store.last_session_event, "session_close"
+                )
+                if last_close is None or last_close.astimezone(NEW_YORK).date() != ny_date:
+                    await self._run_session_close(at)
+                    woke = True
+            if woke:
+                self._wake_event.set()
+
+    async def _enqueue_session_windows(self, ny_date: date, ny_time: time, at: datetime) -> bool:
+        day_start_utc = datetime.combine(ny_date, time(0, 0), tzinfo=NEW_YORK).astimezone(UTC)
+        woke = False
+        for key, start_t, end_t, trig_type, phase in _SESSION_WINDOWS:
+            if trig_type is TriggerType.SCREEN and not self._has_screen_handler:
+                continue
+            if not (start_t <= ny_time < end_t):
+                continue
+            enqueued = await asyncio.to_thread(
+                self._store.enqueue_session_trigger,
+                key,
+                PendingTrigger(type=trig_type, ts=at, details={"phase": phase}),
+                since_utc=day_start_utc,
+            )
+            woke = woke or enqueued is not None
+        return woke
+
+    async def _maybe_continuous_overnight_gate(self, ny_date: date, at: datetime) -> None:
+        last_pre_close = await asyncio.to_thread(
+            self._store.last_session_event, "portfolio_review_pre_close"
+        )
+        if last_pre_close is None or last_pre_close.astimezone(NEW_YORK).date() != ny_date:
+            return
+        pending = await asyncio.to_thread(self._store.pending_triggers)
+        if any(t.type is TriggerType.PORTFOLIO_REVIEW for t in pending):
+            return
+        flattened = await self._scheduler.enforce_overnight_gate(at=at)
+        if flattened:
+            await self._scheduler.converge_if_market_open()
+
+    async def _run_session_close(self, at: datetime) -> None:
+        try:
+            async with self._execution_lock:
+                _, cancel_fills = await self._executor.cancel_all_open(at=at)
+                if cancel_fills:
+                    await record_fill_triggers(self._store, cancel_fills)
+            poll_fills = await self._ingestor.poll_account()
+            if poll_fills:
+                await record_fill_triggers(self._store, poll_fills)
+            cash = await asyncio.to_thread(self._store.cash)
+            last_pt = await asyncio.to_thread(self._store.last_equity_time)
+            if cash is not None and last_pt != at:
+                await asyncio.to_thread(self._store.save_cash, cash, at, snapshot=True)
+            await asyncio.to_thread(self._store.record_session_event, "session_close", at)
+            logger.info("completed 16:00 ET session_close housekeeping")
+        except BrokerAuthError:
+            raise
+        except BrokerError:
+            logger.exception("session_close failed; will retry on next tick")
+
+    async def _maybe_heartbeat(self, at: datetime) -> None:
+        last = await asyncio.to_thread(self._store.last_heartbeat)
+        if last is not None and at - last < HEARTBEAT_EVERY:
+            return
+        await asyncio.to_thread(self._store.record_heartbeat, at)
+        if self._on_heartbeat is not None:
+            try:
+                await self._on_heartbeat(at)
+            except Exception:
+                logger.exception("on_heartbeat callback failed")
+
+
+def _lane1_reviewed_symbols(
+    positions: Sequence[Position],
+    open_orders: Sequence[Order],
+    plans: Sequence[SymbolPlan],
+) -> list[str]:
+    held_syms = {p.symbol for p in positions if p.qty > 0}
+    open_syms = {o.symbol for o in open_orders}
+    active_syms = {
+        p.symbol
+        for p in plans
+        if p.stance is not PlanStance.EXIT and (p.approved_weight or 0.0) > 0
+    }
+    return sorted(held_syms | open_syms | active_syms)
+
+
+def _valid_overnight_plan(plan: SymbolPlan | None, quote: Quote | None) -> bool:
+    if plan is None or plan.stance is PlanStance.EXIT or not plan.hold_overnight:
+        return False
+    if plan.stop_price is None:
+        return False
+    return quote is None or plan.stop_price < quote.last_price
+
+
+def _already_immediate_exit(plan: SymbolPlan | None) -> bool:
+    return plan is not None and plan.stance is PlanStance.EXIT and plan.urgency is Urgency.IMMEDIATE
+
+
+def _lane1_apply_order(
+    update: PlanUpdate,
+    held: Position | None,
+    quote: Quote | None,
+    equity: float,
+) -> int:
+    if update.stance is PlanStance.EXIT:
+        return 0
+    if update.stance is PlanStance.KEEP:
+        return 1
+    assert update.target_weight is not None
+    if held is None or held.qty <= 0 or equity <= 0:
+        return 3
+    mv = held.qty * quote.last_price if quote is not None else held.market_value
+    current_weight = mv / equity
+    return 2 if update.target_weight < current_weight else 3

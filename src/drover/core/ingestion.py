@@ -58,6 +58,7 @@ class IngestionConfig:
     bar_interval: BarInterval = BarInterval.M15
     bar_delay_s: float = 5.0  # wait after a boundary so the closed bar is published
     backfill_bars: int = 52  # two sessions of 15-minute bars
+    daily_backfill_bars: int = 65  # ~3 months of daily bars for 20d/60d return context
     bar_poll_count: int = 3
     order_lookback: timedelta = timedelta(days=1)
 
@@ -136,6 +137,11 @@ class Ingestor:
                 symbol, self._config.bar_interval, self._config.backfill_bars
             )
             await asyncio.to_thread(self._store.upsert_bars, bars, self._clock())
+            if self._config.daily_backfill_bars > 0:
+                daily = await self._broker.get_bars(
+                    symbol, BarInterval.DAY, self._config.daily_backfill_bars
+                )
+                await asyncio.to_thread(self._store.upsert_bars, daily, self._clock())
         await self.poll_quotes()
         logger.info("rebuilt state: %d symbols, %d new fills", len(self.symbols()), len(fills))
         return fills

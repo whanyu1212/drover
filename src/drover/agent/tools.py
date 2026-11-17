@@ -66,23 +66,36 @@ class _StrictArgs(BaseModel):
 
 
 class _MarketContextArgs(_StrictArgs):
-    symbols: list[str] = Field(min_length=1, max_length=MAX_SYMBOLS_PER_CALL)
+    symbols: list[str] = Field(
+        min_length=1,
+        max_length=MAX_SYMBOLS_PER_CALL,
+        description="US symbols with 'US.' prefix, e.g. ['US.NVDA', 'US.SPY'].",
+    )
     interval: BarInterval = BarInterval.M15
     count: int = Field(default=16, ge=1, le=MAX_BARS_PER_CALL)
 
 
 class _OrderBookArgs(_StrictArgs):
-    symbol: str = Field(min_length=1)
+    symbol: str = Field(
+        min_length=1,
+        description="Symbol with 'US.' prefix, e.g. 'US.NVDA'.",
+    )
     depth: int = Field(default=5, ge=1, le=MAX_BOOK_DEPTH)
 
 
 class _NewsArgs(_StrictArgs):
-    symbol: str = Field(min_length=1)
+    symbol: str = Field(
+        min_length=1,
+        description="Symbol with 'US.' prefix, e.g. 'US.NVDA'.",
+    )
     limit: int = Field(default=5, ge=1, le=MAX_NEWS_ITEMS)
 
 
 class _FundamentalsArgs(_StrictArgs):
-    symbol: str = Field(min_length=1)
+    symbol: str = Field(
+        min_length=1,
+        description="Symbol with 'US.' prefix, e.g. 'US.NVDA'.",
+    )
 
 
 class _CalendarArgs(_StrictArgs):
@@ -140,7 +153,7 @@ class ContextToolbox:
 
         return tool(
             GET_MARKET_CONTEXT,
-            "Read latest quote and recent OHLCV bars for up to 10 US symbols.",
+            "Read latest quote and recent OHLCV bars for up to 10 US.* symbols (e.g. 'US.NVDA').",
             _MarketContextArgs.model_json_schema(),
         )(handle)
 
@@ -155,7 +168,8 @@ class ContextToolbox:
 
         return tool(
             GET_ORDER_BOOK,
-            "Read consolidated top-of-book bid/ask depth and spread for one US symbol.",
+            "Read consolidated top-of-book bid/ask depth and spread for one US.* symbol "
+            "(e.g. 'US.NVDA').",
             _OrderBookArgs.model_json_schema(),
         )(handle)
 
@@ -170,7 +184,8 @@ class ContextToolbox:
 
         return tool(
             GET_NEWS_DIGEST,
-            "Read sanitised recent headlines and short summaries for one US symbol.",
+            "Read sanitised recent headlines and short summaries for one US.* symbol "
+            "(e.g. 'US.NVDA').",
             _NewsArgs.model_json_schema(),
         )(handle)
 
@@ -188,7 +203,8 @@ class ContextToolbox:
 
         return tool(
             GET_FUNDAMENTALS_DIGEST,
-            "Read analyst consensus, price target, P/E and market cap for one US symbol.",
+            "Read analyst consensus, price target, P/E and market cap for one US.* symbol "
+            "(e.g. 'US.NVDA').",
             _FundamentalsArgs.model_json_schema(),
         )(handle)
 

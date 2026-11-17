@@ -33,6 +33,26 @@ class ReflexOutcome:
     order_actions: tuple[OrderAction, ...]
 
 
+async def record_fill_triggers(store: StateStore, fills: Sequence[Fill]) -> None:
+    """Persist `FILL` triggers onto the whiteboard so Lane 2 reviews position changes."""
+    for fill in fills:
+        await asyncio.to_thread(
+            store.add_trigger,
+            PendingTrigger(
+                type=TriggerType.FILL,
+                symbol=fill.symbol,
+                ts=fill.ts,
+                details={
+                    "side": fill.side.value,
+                    "qty": fill.qty,
+                    "price": fill.price,
+                    "order_id": fill.order_id,
+                    "ref": fill.ref,
+                },
+            ),
+        )
+
+
 class Lane0Runner:
     """Runs synchronous, zero-LLM safety and execution checks on every `Ingestor` tick."""
 
@@ -46,7 +66,7 @@ class Lane0Runner:
         self._risk = risk
         self._executor = executor
 
-    async def on_tick(self, update: TickUpdate) -> ReflexOutcome:
+    async def on_tick(self, update: TickUpdate, *, market_open: bool = True) -> ReflexOutcome:
         """Process newly arrived market/account updates and step Lane 0 reflexes."""
         if update.fills:
             await self._record_fill_triggers(update.fills)
@@ -59,21 +79,22 @@ class Lane0Runner:
         extra_fills: list[Fill] = []
 
         if risk_state.mode is PortfolioRiskMode.HALTED:
-            if prior_mode is not PortfolioRiskMode.HALTED:
+            if market_open and prior_mode is not PortfolioRiskMode.HALTED:
                 c_actions, c_fills = await self._executor.cancel_all_open(at=update.at)
                 actions.extend(c_actions)
                 extra_fills.extend(c_fills)
             await self._schedule_halt_flattens(at=update.at, halted_at=risk_state.halted_at)
 
         stop_exits: list[str] = []
-        if risk_state.mode is not PortfolioRiskMode.HALTED:
+        if market_open and risk_state.mode is not PortfolioRiskMode.HALTED:
             stop_exits = await self._check_stops_and_targets(at=update.at)
 
-        conv_actions, conv_fills = await self._executor.converge(
-            at=update.at, risk_mode=risk_state.mode
-        )
-        actions.extend(conv_actions)
-        extra_fills.extend(conv_fills)
+        if market_open:
+            conv_actions, conv_fills = await self._executor.converge(
+                at=update.at, risk_mode=risk_state.mode
+            )
+            actions.extend(conv_actions)
+            extra_fills.extend(conv_fills)
         if extra_fills:
             await self._record_fill_triggers(extra_fills)
 
@@ -84,22 +105,7 @@ class Lane0Runner:
         )
 
     async def _record_fill_triggers(self, fills: Sequence[Fill]) -> None:
-        for fill in fills:
-            await asyncio.to_thread(
-                self._store.add_trigger,
-                PendingTrigger(
-                    type=TriggerType.FILL,
-                    symbol=fill.symbol,
-                    ts=fill.ts,
-                    details={
-                        "side": fill.side.value,
-                        "qty": fill.qty,
-                        "price": fill.price,
-                        "order_id": fill.order_id,
-                        "ref": fill.ref,
-                    },
-                ),
-            )
+        await record_fill_triggers(self._store, fills)
 
     async def _schedule_halt_flattens(self, *, at: datetime, halted_at: datetime | None) -> None:
         positions = await asyncio.to_thread(self._store.positions)
