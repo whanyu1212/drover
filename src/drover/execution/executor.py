@@ -51,6 +51,7 @@ class ActionKind(StrEnum):
     CANCELLED = "CANCELLED"
     SKIPPED_BAND = "SKIPPED_BAND"
     SKIPPED_COLLAR = "SKIPPED_COLLAR"
+    SKIPPED_STALE = "SKIPPED_STALE"
     RATE_LIMITED = "RATE_LIMITED"
     OUTCOME_UNKNOWN = "OUTCOME_UNKNOWN"
     REJECTED = "REJECTED"
@@ -94,8 +95,8 @@ class OrderExecutor:
         self._broker = broker
         self._store = store
         self._config = config
-        # Freshness is judged at the moment of converging, not at the caller's `at`: Lane 0
-        # passes its tick start, which precedes receipts stamped later in the same tick.
+        # Freshness is judged when each decision is made, not at the caller's `at`: Lane 0
+        # passes its tick start, and broker calls during convergence take further time.
         self._clock = clock
         self._unknown_since: dict[str, datetime] = {}
         self._attempt_floor: dict[int, int] = {}
@@ -126,9 +127,6 @@ class OrderExecutor:
         ordered = sorted(
             plans, key=lambda p: _plan_priority(p, positions.get(p.symbol), quotes, equity)
         )
-        freshness = await asyncio.to_thread(
-            InputFreshness.from_store, self._store, self._config, at=self._clock()
-        )
 
         actions: list[OrderAction] = []
         discovered_fills: list[Fill] = []
@@ -138,7 +136,6 @@ class OrderExecutor:
                 plan,
                 at=at,
                 risk_mode=risk_mode,
-                freshness=freshness,
                 stale_blocked=stale_blocked,
             )
             actions.extend(sym_actions)
@@ -152,7 +149,6 @@ class OrderExecutor:
         *,
         at: datetime,
         risk_mode: PortfolioRiskMode,
-        freshness: InputFreshness,
         stale_blocked: dict[str, str],
     ) -> tuple[list[OrderAction], list[Fill]]:
         if await self._awaiting_unknown_sync(plan.symbol):
@@ -175,7 +171,7 @@ class OrderExecutor:
             return actions, fills
 
         sym_open = await self._open_orders_for(plan.symbol)
-        if (buy_block := _buy_block_reason(delta, plan.symbol, risk_mode, freshness)) is not None:
+        if (buy_block := await self._buy_block(delta, plan.symbol, risk_mode)) is not None:
             if buy_block.startswith(STALE_INPUTS_PREFIX):
                 stale_blocked[plan.symbol] = buy_block
             c_act, c_fills = await self._cancel_orders(
@@ -217,9 +213,25 @@ class OrderExecutor:
             plan=plan, side=side, qty=abs(delta), quote=quote, all_orders=all_orders, at=at
         )
         if placed is not None:
+            if placed.kind is ActionKind.SKIPPED_STALE:
+                stale_blocked[plan.symbol] = placed.detail
             await self._record_action(placed, at=at)
             actions.append(placed)
         return actions, fills
+
+    async def _buy_block(self, delta: int, symbol: str, risk_mode: PortfolioRiskMode) -> str | None:
+        if delta <= 0:
+            return None
+        if risk_mode is not PortfolioRiskMode.NORMAL:
+            return f"{risk_mode} blocks open buy orders"
+        return await self._stale_block(symbol)
+
+    async def _stale_block(self, symbol: str) -> str | None:
+        """Why buying `symbol` is blocked by stale inputs as of now, or None."""
+        freshness = await asyncio.to_thread(
+            InputFreshness.from_store, self._store, self._config, at=self._clock()
+        )
+        return freshness.risk_increase_block(symbol)
 
     async def _attempt_counts(self, plan_id: int, all_orders: list[Order]) -> tuple[int, int]:
         """Return the highest attempt number used and the attempts counted against the cap.
@@ -313,6 +325,10 @@ class OrderExecutor:
                 symbol=plan.symbol,
                 detail="order rate cap reached",
             )
+        # Recheck immediately before submitting: cancels and reconciles earlier in this pass
+        # can take long enough for inputs that were fresh to expire.
+        if side is OrderSide.BUY and (stale := await self._stale_block(plan.symbol)) is not None:
+            return OrderAction(kind=ActionKind.SKIPPED_STALE, symbol=plan.symbol, detail=stale)
 
         attempt = used + 1
         ref = make_order_ref(plan.plan_id, attempt)
@@ -479,16 +495,6 @@ def _working_cancel_reason(
     if plan.urgency is Urgency.PASSIVE and age_s >= config.passive_expire_after_s:
         return "PASSIVE order expired"
     return None
-
-
-def _buy_block_reason(
-    delta: int, symbol: str, risk_mode: PortfolioRiskMode, freshness: InputFreshness
-) -> str | None:
-    if delta <= 0:
-        return None
-    if risk_mode is not PortfolioRiskMode.NORMAL:
-        return f"{risk_mode} blocks open buy orders"
-    return freshness.risk_increase_block(symbol)
 
 
 def _plan_priority(

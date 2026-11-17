@@ -847,6 +847,32 @@ async def test_stale_pauses_are_capped(
     assert refs == ["plan-1:1", "plan-1:2", "plan-1:3"]
 
 
+async def test_buy_rechecked_before_submit(tmp_path: Path, clock: Clock) -> None:
+    """A slow reprice cancel lets the quote expire mid-pass; the replacement buy is skipped."""
+
+    class SlowCancelBroker(FakeBroker):
+        async def cancel_order(self, order_id: str) -> None:
+            clock.now += timedelta(seconds=16)
+            await super().cancel_order(order_id)
+
+    broker = SlowCancelBroker(cash=1_000_000.0, clock=clock)
+    _, store, risk, executor, _ = await _environment(broker, tmp_path, clock)
+    risk.evaluate_plan(_target("US.NVDA"), tradable_symbols={"US.NVDA"}, at=clock.now)
+    await executor.converge(at=clock.now)
+    clock.now += timedelta(seconds=21)
+    poller = _poller(broker, store, clock)
+    await poller.poll_quotes()
+    await poller.poll_account()
+
+    actions, _ = await executor.converge(at=clock.now)
+
+    assert [(a.kind, a.detail) for a in actions] == [
+        (ActionKind.CANCELLED, "repricing IMMEDIATE order"),
+        (ActionKind.SKIPPED_STALE, "stale inputs: US.NVDA quote received 16s ago (limit 15s)"),
+    ]
+    assert store.orders(open_only=True) == []
+
+
 async def test_freshness_uses_current_clock(
     env: tuple[FakeBroker, StateStore, RiskEngine, OrderExecutor, Lane0Runner],
     clock: Clock,
