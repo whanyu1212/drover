@@ -19,6 +19,7 @@ from drover.core.models import (
     RiskStateSnapshot,
     SymbolPlan,
     TriggerType,
+    Urgency,
 )
 from drover.core.store import StateStore
 from drover.risk.config import DEFAULT_RISK_CONFIG, RiskConfig
@@ -27,6 +28,7 @@ from drover.risk.freshness import InputFreshness
 logger = logging.getLogger(__name__)
 
 NEW_YORK = ZoneInfo("America/New_York")
+_URGENCY_RANK = {Urgency.PASSIVE: 0, Urgency.NORMAL: 1, Urgency.IMMEDIATE: 2}
 _MODE_RANK = {
     PortfolioRiskMode.NORMAL: 0,
     PortfolioRiskMode.DEFENSIVE: 1,
@@ -186,6 +188,14 @@ class RiskEngine:
             )
             if hold_err is not None:
                 return _reject(hold_err)
+            if (
+                prior_plan is not None
+                and prior_plan.stance is PlanStance.EXIT
+                and _URGENCY_RANK[update.urgency] <= _URGENCY_RANK[prior_plan.urgency]
+            ):
+                # Already exiting at least this urgently: keep the plan so its working order,
+                # attempt count and escalation carry on instead of restarting from scratch.
+                return PlanEvaluation(verdict=PlanVerdict.APPROVED, plan=prior_plan)
             saved = self._store.save_plan(
                 update,
                 approved_weight=0.0,

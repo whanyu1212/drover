@@ -21,8 +21,13 @@ class RiskConfig(BaseModel):
     max_stop_distance_pct: float = Field(default=0.05, gt=0.0, lt=0.5)
     no_trade_band_weight: float = Field(default=0.015, ge=0.0, lt=0.2)
     min_hold_minutes: int = Field(default=20, ge=0)
-    max_orders_per_min: int = Field(default=5, gt=0)
-    max_orders_per_day: int = Field(default=60, gt=0)
+    max_orders_per_min: int = Field(default=8, gt=0)
+    max_orders_per_day: int = Field(default=90, gt=0)
+    # Slices of the order caps that only risk reductions may use, so entries can never spend
+    # the room exits need; entries keep 5/min and 60/day. Moomoo allows 15 placements per 30s
+    # per account, well above these.
+    reserved_exit_orders_per_min: int = Field(default=3, ge=0)
+    reserved_exit_orders_per_day: int = Field(default=30, ge=0)
     sanity_collar_pct: float = Field(default=0.01, gt=0.0, le=0.10)
     marketable_offset_pct: float = Field(default=0.0015, ge=0.0, le=0.05)
     passive_offset_pct: float = Field(default=0.001, ge=0.0, le=0.05)
@@ -42,6 +47,10 @@ class RiskConfig(BaseModel):
             raise ValueError("max_symbol_weight cannot exceed max_gross_exposure")
         if self.marketable_offset_pct > self.sanity_collar_pct:
             raise ValueError("marketable_offset_pct cannot exceed sanity_collar_pct")
+        if self.reserved_exit_orders_per_min >= self.max_orders_per_min:
+            raise ValueError("reserved_exit_orders_per_min must be smaller than max_orders_per_min")
+        if self.reserved_exit_orders_per_day >= self.max_orders_per_day:
+            raise ValueError("reserved_exit_orders_per_day must be smaller than max_orders_per_day")
         return self
 
     def config_hash(self) -> str:

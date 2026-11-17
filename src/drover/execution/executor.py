@@ -4,7 +4,7 @@ import asyncio
 import logging
 import math
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from zoneinfo import ZoneInfo
@@ -39,7 +39,19 @@ logger = logging.getLogger(__name__)
 NEW_YORK = ZoneInfo("America/New_York")
 _PLAN_REF_PREFIX = "plan-"
 _SYNC_MARGIN = timedelta(minutes=5)
-_MAX_EXIT_ATTEMPTS = 5
+# After this many attempts an EXIT stops stepping on a timer and instead rests at the most
+# aggressive price the sanity collar allows, moving only when the market trades through it.
+_EXIT_ESCALATE_AFTER = 5
+# A broker-rejected exit retries with doubling backoff instead of on every pass: rejections
+# are mostly deterministic, and each retry costs broker calls that count against its limits.
+_EXIT_REJECT_BACKOFF = timedelta(minutes=1)
+_EXIT_REJECT_BACKOFF_MAX = timedelta(minutes=15)
+_EXIT_RATE_CAPPED = "EXIT blocked by the order rate cap"
+_REPRICE_IMMEDIATE = "repricing IMMEDIATE order"
+_REPEG_NORMAL = "re-pegging NORMAL order"
+_NORMAL_TIMED_OUT = "NORMAL timed out"
+_PASSIVE_EXPIRED = "PASSIVE order expired"
+_ESCALATED_REPRICE = "escalated EXIT repriced below market"
 # Stale-input cancels refund their attempt at most this often per plan, so a flapping feed
 # cannot spend the shared order-rate caps that exits also depend on.
 _MAX_STALE_PAUSES = 2
@@ -56,6 +68,9 @@ class ActionKind(StrEnum):
     OUTCOME_UNKNOWN = "OUTCOME_UNKNOWN"
     REJECTED = "REJECTED"
     CANCEL_FAILED = "CANCEL_FAILED"
+    # Alert event (never an order action): an EXIT is stuck or its position carried overnight.
+    # Resolved once the position is flat or the symbol is no longer exiting.
+    EXIT_BLOCKED = "EXIT_BLOCKED"
 
 
 @dataclass(frozen=True)
@@ -65,6 +80,14 @@ class OrderAction:
     detail: str
     order_id: str | None = None
     ref: str | None = None
+
+
+@dataclass
+class _PassLog:
+    """What one convergence pass blocked, for logging and event de-duplication."""
+
+    stale_blocked: dict[str, str] = field(default_factory=dict[str, str])
+    rate_limited: set[str] = field(default_factory=set[str])
 
 
 def make_order_ref(plan_id: int, attempt: int) -> str:
@@ -101,6 +124,10 @@ class OrderExecutor:
         self._unknown_since: dict[str, datetime] = {}
         self._attempt_floor: dict[int, int] = {}
         self._stale_blocked: frozenset[str] = frozenset()
+        # Symbols rate-limited on the previous pass: an episode is consecutive limited passes.
+        self._rate_limited: set[str] = set()
+        # plan_id -> (earliest retry, current backoff) after the broker rejected an exit.
+        self._exit_backoff: dict[int, tuple[datetime, timedelta]] = {}
 
     async def cancel_all_open(self, *, at: datetime) -> tuple[list[OrderAction], list[Fill]]:
         open_orders = await asyncio.to_thread(self._store.orders, open_only=True)
@@ -112,35 +139,67 @@ class OrderExecutor:
         """Cancel the specified open orders and reconcile broker fills."""
         return await self._cancel_orders(list(orders), reason=reason, at=at)
 
+    async def flag_residual_exits(self, *, at: datetime) -> list[str]:
+        """Alert on EXIT plans still holding shares after the closing cancel; return symbols."""
+        plans = await asyncio.to_thread(self._store.plans)
+        positions = {p.symbol: p for p in await asyncio.to_thread(self._store.positions)}
+        # Converge does not run after hours, so settle exits that filled into the close here.
+        await self._resolve_exit_alerts(plans, positions, at=at)
+        residual: list[str] = []
+        for plan in plans:
+            held = positions.get(plan.symbol)
+            if plan.stance is not PlanStance.EXIT or held is None or held.qty <= 0:
+                continue
+            await self._flag_exit_blocked(
+                plan.symbol,
+                "EXIT unfilled at session close; position carried overnight",
+                at=at,
+            )
+            residual.append(plan.symbol)
+        return residual
+
     async def converge(
         self, *, at: datetime, risk_mode: PortfolioRiskMode = PortfolioRiskMode.NORMAL
     ) -> tuple[list[OrderAction], list[Fill]]:
         """Step working orders and submit new limit orders toward active `SymbolPlan`s."""
         plans = await asyncio.to_thread(self._store.plans)
         cash = await asyncio.to_thread(self._store.cash)
-        if not plans or cash is None:
+        if cash is None:
+            return [], []
+        positions = {p.symbol: p for p in await asyncio.to_thread(self._store.positions)}
+        await self._resolve_exit_alerts(plans, positions, at=at)
+        if not plans:
             return [], []
 
         quotes = {q.symbol: q for q in await asyncio.to_thread(self._store.quotes)}
-        positions = {p.symbol: p for p in await asyncio.to_thread(self._store.positions)}
         equity = mark_equity(cash, list(positions.values()), quotes)
+        working: dict[str, tuple[int, datetime]] = {}
+        for order in await asyncio.to_thread(self._store.orders, open_only=True):
+            rank = (_order_attempt(order), order.created_at)
+            working[order.symbol] = min(rank, working.get(order.symbol, rank))
+        # Within a priority tier, symbols with nothing working go first, then those with the
+        # fewest attempts (oldest first): covering a position matters more than repricing,
+        # and scarce order slots then rotate round-robin instead of favouring early symbols.
         ordered = sorted(
-            plans, key=lambda p: _plan_priority(p, positions.get(p.symbol), quotes, equity)
+            plans,
+            key=lambda p: (
+                _plan_priority(p, positions.get(p.symbol), quotes, equity),
+                p.symbol in working,
+                working.get(p.symbol, (0, at)),
+            ),
         )
 
         actions: list[OrderAction] = []
         discovered_fills: list[Fill] = []
-        stale_blocked: dict[str, str] = {}
+        log = _PassLog()
         for plan in ordered:
             sym_actions, sym_fills = await self._step_symbol(
-                plan,
-                at=at,
-                risk_mode=risk_mode,
-                stale_blocked=stale_blocked,
+                plan, at=at, risk_mode=risk_mode, log=log
             )
             actions.extend(sym_actions)
             discovered_fills.extend(sym_fills)
-        self._log_stale_blocked_change(stale_blocked)
+        self._log_stale_blocked_change(log.stale_blocked)
+        self._rate_limited = log.rate_limited
         return actions, discovered_fills
 
     async def _step_symbol(
@@ -149,7 +208,7 @@ class OrderExecutor:
         *,
         at: datetime,
         risk_mode: PortfolioRiskMode,
-        stale_blocked: dict[str, str],
+        log: _PassLog,
     ) -> tuple[list[OrderAction], list[Fill]]:
         if await self._awaiting_unknown_sync(plan.symbol):
             return [], []
@@ -173,7 +232,7 @@ class OrderExecutor:
         sym_open = await self._open_orders_for(plan.symbol)
         if (buy_block := await self._buy_block(delta, plan.symbol, risk_mode)) is not None:
             if buy_block.startswith(STALE_INPUTS_PREFIX):
-                stale_blocked[plan.symbol] = buy_block
+                log.stale_blocked[plan.symbol] = buy_block
             c_act, c_fills = await self._cancel_orders(
                 [o for o in sym_open if o.side is OrderSide.BUY], reason=buy_block, at=at
             )
@@ -198,6 +257,14 @@ class OrderExecutor:
             )
             if cancel_why is None:
                 return actions, fills
+            if _expects_replacement(cancel_why, plan) and not self._within_rate_limits(
+                all_orders, at=at, reduces_risk=side is OrderSide.SELL
+            ):
+                # Cancelling now would leave nothing working until a slot frees up; a
+                # resting order at the old price is better than none, above all for exits.
+                if plan.stance is PlanStance.EXIT:
+                    await self._flag_exit_blocked(plan.symbol, _EXIT_RATE_CAPPED, at=at)
+                return actions, fills
             w_act, w_fills = await self._cancel_orders(sym_open, reason=cancel_why, at=at)
             actions.extend(w_act)
             fills.extend(w_fills)
@@ -214,10 +281,67 @@ class OrderExecutor:
         )
         if placed is not None:
             if placed.kind is ActionKind.SKIPPED_STALE:
-                stale_blocked[plan.symbol] = placed.detail
-            await self._record_action(placed, at=at)
+                log.stale_blocked[plan.symbol] = placed.detail
+            await self._record_placement_outcome(placed, log=log, at=at)
             actions.append(placed)
         return actions, fills
+
+    async def _record_placement_outcome(
+        self, action: OrderAction, *, log: _PassLog, at: datetime
+    ) -> None:
+        """Record a placement outcome; a symbol rate-limited on consecutive passes is one
+        episode and is recorded only on its first pass."""
+        if action.kind is ActionKind.RATE_LIMITED:
+            log.rate_limited.add(action.symbol)
+            if action.symbol in self._rate_limited:
+                return
+        await self._record_action(action, at=at)
+
+    async def _back_off_rejected_exit(self, plan: SymbolPlan, *, at: datetime) -> None:
+        prior = self._exit_backoff.get(plan.plan_id)
+        wait = (
+            _EXIT_REJECT_BACKOFF if prior is None else min(prior[1] * 2, _EXIT_REJECT_BACKOFF_MAX)
+        )
+        self._exit_backoff[plan.plan_id] = (at + wait, wait)
+        await self._flag_exit_blocked(
+            plan.symbol, "broker rejected the EXIT order; retrying with backoff", at=at
+        )
+
+    async def _flag_exit_blocked(self, symbol: str, detail: str, *, at: datetime) -> None:
+        """Record an EXIT_BLOCKED alert once per symbol and reason until it is resolved."""
+        open_alerts = await asyncio.to_thread(
+            self._store.unresolved_events, ActionKind.EXIT_BLOCKED.value
+        )
+        if (symbol, detail) in open_alerts:
+            return
+        logger.error("exit blocked for %s: %s", symbol, detail)
+        await asyncio.to_thread(
+            self._store.record_execution_event,
+            ExecutionEvent(kind=ActionKind.EXIT_BLOCKED.value, symbol=symbol, detail=detail, at=at),
+        )
+
+    async def _resolve_exit_alerts(
+        self, plans: Sequence[SymbolPlan], positions: dict[str, Position], *, at: datetime
+    ) -> None:
+        open_alerts = await asyncio.to_thread(
+            self._store.unresolved_events, ActionKind.EXIT_BLOCKED.value
+        )
+        flagged = {symbol for symbol, _ in open_alerts}
+        if not flagged:
+            return
+        still_exiting = {
+            p.symbol
+            for p in plans
+            if p.stance is PlanStance.EXIT
+            and (held := positions.get(p.symbol)) is not None
+            and held.qty > 0
+        }
+        done = flagged - still_exiting
+        if done:
+            logger.info("exit alerts resolved for %s", ", ".join(sorted(done)))
+            await asyncio.to_thread(
+                self._store.resolve_events, ActionKind.EXIT_BLOCKED.value, done, at=at
+            )
 
     async def _buy_block(self, delta: int, symbol: str, risk_mode: PortfolioRiskMode) -> str | None:
         if delta <= 0:
@@ -304,7 +428,13 @@ class OrderExecutor:
         at: datetime,
     ) -> OrderAction | None:
         used, counted = await self._attempt_counts(plan.plan_id, all_orders)
-        if counted >= _max_attempts(plan):
+        exiting = plan.stance is PlanStance.EXIT
+        # Exits are never abandoned for running out of attempts; they escalate instead.
+        escalated = exiting and counted >= _EXIT_ESCALATE_AFTER
+        if not exiting and counted >= _max_attempts(plan):
+            return None
+        backoff = self._exit_backoff.get(plan.plan_id)
+        if backoff is not None and at < backoff[0]:
             return None
         if _chased_past_band(plan, side, quote.last_price):
             return OrderAction(
@@ -312,14 +442,24 @@ class OrderExecutor:
                 symbol=plan.symbol,
                 detail=f"last {quote.last_price} ran past limit_band {plan.limit_band}",
             )
-        price = _compute_limit_price(plan, side, quote.last_price, self._config)
+        price = (
+            _collar_edge_price(side, quote.last_price, self._config)
+            if escalated
+            else _compute_limit_price(plan, side, quote.last_price, self._config)
+        )
         if price is None:
+            if exiting:
+                await self._flag_exit_blocked(
+                    plan.symbol, "EXIT price falls outside the sanity collar", at=at
+                )
             return OrderAction(
                 kind=ActionKind.SKIPPED_COLLAR,
                 symbol=plan.symbol,
                 detail=f"limit_band {plan.limit_band} outside sanity collar at {quote.last_price}",
             )
-        if not self._within_rate_limits(all_orders, at=at):
+        if not self._within_rate_limits(all_orders, at=at, reduces_risk=side is OrderSide.SELL):
+            if exiting:
+                await self._flag_exit_blocked(plan.symbol, _EXIT_RATE_CAPPED, at=at)
             return OrderAction(
                 kind=ActionKind.RATE_LIMITED,
                 symbol=plan.symbol,
@@ -338,6 +478,8 @@ class OrderExecutor:
             order_id = await self._broker.place_limit_order(req)
         except BrokerApiError as err:
             logger.warning("order rejected for %s (%s): %s", plan.symbol, ref, err)
+            if exiting:
+                await self._back_off_rejected_exit(plan, at=at)
             return OrderAction(
                 kind=ActionKind.REJECTED,
                 symbol=plan.symbol,
@@ -371,6 +513,14 @@ class OrderExecutor:
             updated_at=at,
         )
         await asyncio.to_thread(self._store.record_submitted_order, submitted)
+        self._exit_backoff.pop(plan.plan_id, None)
+        if escalated:
+            await self._flag_exit_blocked(
+                plan.symbol,
+                f"EXIT unfilled after {_EXIT_ESCALATE_AFTER} attempts; "
+                "working at the sanity-collar edge",
+                at=at,
+            )
         return OrderAction(
             kind=ActionKind.PLACED,
             symbol=plan.symbol,
@@ -379,14 +529,19 @@ class OrderExecutor:
             ref=ref,
         )
 
-    def _within_rate_limits(self, all_orders: list[Order], *, at: datetime) -> bool:
+    def _within_rate_limits(
+        self, all_orders: list[Order], *, at: datetime, reduces_risk: bool
+    ) -> bool:
+        """Check the order caps; orders that add risk may not use the slices kept for exits."""
+        reserve_min = 0 if reduces_risk else self._config.reserved_exit_orders_per_min
+        reserve_day = 0 if reduces_risk else self._config.reserved_exit_orders_per_day
         plan_orders = [o for o in all_orders if o.ref.startswith(_PLAN_REF_PREFIX)]
         per_min = sum(1 for o in plan_orders if at - o.created_at < timedelta(minutes=1))
-        if per_min >= self._config.max_orders_per_min:
+        if per_min >= self._config.max_orders_per_min - reserve_min:
             return False
         today = at.astimezone(NEW_YORK).date()
         per_day = sum(1 for o in plan_orders if o.created_at.astimezone(NEW_YORK).date() == today)
-        return per_day < self._config.max_orders_per_day
+        return per_day < self._config.max_orders_per_day - reserve_day
 
     async def _cancel_orders(
         self, orders: list[Order], *, reason: str, at: datetime
@@ -482,6 +637,8 @@ def _working_cancel_reason(
 ) -> str | None:
     if order.side is not desired_side:
         return "opposing side"
+    if plan.stance is PlanStance.EXIT and _order_attempt(order) > _EXIT_ESCALATE_AFTER:
+        return _escalated_exit_reason(order, quote)
     if _chased_past_band(plan, order.side, quote.last_price):
         return "price left limit_band"
     if _compute_limit_price(plan, order.side, quote.last_price, config) is None:
@@ -489,11 +646,12 @@ def _working_cancel_reason(
     age_s = (at - order.created_at).total_seconds()
     max_att = _max_attempts(plan)
     if plan.urgency is Urgency.IMMEDIATE and age_s >= config.immediate_reprice_after_s:
-        return "repricing IMMEDIATE order" if used_attempts < max_att else None
+        exiting = plan.stance is PlanStance.EXIT
+        return _REPRICE_IMMEDIATE if used_attempts < max_att or exiting else None
     if plan.urgency is Urgency.NORMAL and age_s >= config.normal_repeg_after_s:
-        return "re-pegging NORMAL order" if used_attempts < max_att else "NORMAL timed out"
+        return _REPEG_NORMAL if used_attempts < max_att else _NORMAL_TIMED_OUT
     if plan.urgency is Urgency.PASSIVE and age_s >= config.passive_expire_after_s:
-        return "PASSIVE order expired"
+        return _PASSIVE_EXPIRED
     return None
 
 
@@ -527,7 +685,7 @@ def _attempts_used(orders: list[Order], plan_id: int) -> int:
 
 def _max_attempts(plan: SymbolPlan) -> int:
     if plan.stance is PlanStance.EXIT:
-        return _MAX_EXIT_ATTEMPTS
+        return _EXIT_ESCALATE_AFTER
     if plan.urgency is Urgency.PASSIVE:
         return 1
     return 2
@@ -541,14 +699,52 @@ def _chased_past_band(plan: SymbolPlan, side: OrderSide, last_price: float) -> b
     return last_price > high if side is OrderSide.BUY else last_price < low
 
 
+def _expects_replacement(cancel_reason: str, plan: SymbolPlan) -> bool:
+    """Whether a working order is cancelled only to be re-placed (a timed reprice), as
+    opposed to a protective cancel that must happen regardless of order capacity."""
+    if cancel_reason in (_REPRICE_IMMEDIATE, _REPEG_NORMAL, _ESCALATED_REPRICE):
+        return True
+    # A timed-out exit escalates rather than stopping, so it is replaced too.
+    return plan.stance is PlanStance.EXIT and cancel_reason in (_NORMAL_TIMED_OUT, _PASSIVE_EXPIRED)
+
+
+def _escalated_exit_reason(order: Order, quote: Quote) -> str | None:
+    """An escalated exit rests at the collar edge and moves only once the market trades
+    through its limit, so its order use follows price moves rather than a timer."""
+    limit = order.limit_price
+    if order.side is OrderSide.SELL and limit is not None and quote.last_price < limit:
+        return _ESCALATED_REPRICE
+    return None
+
+
+def _order_attempt(order: Order) -> int:
+    parsed = parse_order_ref(order.ref)
+    return parsed[1] if parsed is not None else 0
+
+
+def _collar(last_price: float, config: RiskConfig) -> tuple[float, float]:
+    """Cent-rounded sanity collar around `last_price`, rounded inward."""
+    low = math.ceil(last_price * (1.0 - config.sanity_collar_pct) * 100 - 1e-9) / 100
+    high = math.floor(last_price * (1.0 + config.sanity_collar_pct) * 100 + 1e-9) / 100
+    return low, high
+
+
+def _collar_edge_price(side: OrderSide, last_price: float, config: RiskConfig) -> float | None:
+    """Most aggressive limit the sanity collar allows (its low edge to sell, high edge to buy),
+    or None when cent rounding leaves no valid collar."""
+    low, high = _collar(last_price, config)
+    if low <= 0 or low > high:
+        return None
+    return low if side is OrderSide.SELL else high
+
+
 def _compute_limit_price(
     plan: SymbolPlan,
     side: OrderSide,
     last_price: float,
     config: RiskConfig,
 ) -> float | None:
-    collar_low = math.ceil(last_price * (1.0 - config.sanity_collar_pct) * 100 - 1e-9) / 100
-    collar_high = math.floor(last_price * (1.0 + config.sanity_collar_pct) * 100 + 1e-9) / 100
+    collar_low, collar_high = _collar(last_price, config)
     bounds = _intersect_band(plan, collar_low, collar_high)
     if bounds is None:
         return None

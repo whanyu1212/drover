@@ -538,6 +538,11 @@ async def test_pre_close_overnight_gate_session_close_and_preopen_gating(tmp_pat
     assert store.orders(open_only=True) == []
     assert store.last_equity_time() == clock.now
     assert store.last_session_event("session_close") == clock.now
+    # The forced AAPL exit never filled, so its shares carry overnight behind an open alert.
+    alerts = [e for e in store.dashboard_state().execution_events if e.kind == "EXIT_BLOCKED"]
+    assert [(e.symbol, e.detail, e.resolved_at) for e in alerts] == [
+        ("US.AAPL", "EXIT unfilled at session close; position carried overnight", None)
+    ]
 
 
 async def test_concurrent_lane0_stop_wins_over_slow_inflight_llm(tmp_path: Path) -> None:

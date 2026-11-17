@@ -20,7 +20,7 @@ from drover.core.models import (
     Urgency,
 )
 from drover.core.store import StateStore
-from drover.execution import ActionKind, Lane0Runner, OrderExecutor, parse_order_ref
+from drover.execution import ActionKind, Lane0Runner, OrderAction, OrderExecutor, parse_order_ref
 from drover.risk import RiskConfig, RiskEngine
 
 T0 = datetime(2026, 11, 16, 15, 0, tzinfo=UTC)
@@ -553,7 +553,7 @@ async def test_rate_limit_prioritises_exit_ahead_of_new_buy(tmp_path: Path, cloc
 
     store = StateStore(tmp_path / "rate.db")
     await Ingestor(broker, store, ["US.AAPL", "US.NVDA"], clock=clock, regime_symbols=()).rebuild()
-    cfg = RiskConfig(max_orders_per_min=1)
+    cfg = RiskConfig(max_orders_per_min=1, reserved_exit_orders_per_min=0)
     risk = RiskEngine(store, cfg)
     executor = OrderExecutor(broker, store, cfg, clock=clock)
 
@@ -920,3 +920,379 @@ async def test_stale_inputs_still_place_exits(
     assert sell.kind is ActionKind.PLACED
     [order] = store.orders(open_only=True)
     assert (order.side, order.qty) == (OrderSide.SELL, 1000)
+
+
+def _exit(symbol: str = "US.NVDA", urgency: Urgency = Urgency.IMMEDIATE) -> PlanUpdate:
+    return PlanUpdate(
+        symbol=symbol,
+        stance=PlanStance.EXIT,
+        urgency=urgency,
+        confidence=1.0,
+        thesis="Exit.",
+        invalidation="Reversal.",
+        reason="Exit.",
+    )
+
+
+async def _held_env(
+    tmp_path: Path, clock: Clock, cfg: RiskConfig
+) -> tuple[FakeBroker, StateStore, RiskEngine, OrderExecutor, Ingestor]:
+    """Hold 500 NVDA (seeded outside any plan) with AAPL and MSFT quoted for entries."""
+    broker = FakeBroker(cash=1_000_000.0, clock=clock)
+    for sym, price in (("US.NVDA", 100.0), ("US.AAPL", 200.0), ("US.MSFT", 400.0)):
+        broker.set_quote(_quote(sym, price, clock.now))
+    seed = await broker.place_limit_order(
+        OrderRequest(symbol="US.NVDA", side=OrderSide.BUY, qty=500, limit_price=100.0, ref="seed")
+    )
+    broker.fill(seed, 500, 100.0)
+    store = StateStore(tmp_path / "held.db")
+    symbols = ["US.NVDA", "US.AAPL", "US.MSFT"]
+    ingestor = Ingestor(broker, store, symbols, clock=clock, regime_symbols=())
+    await ingestor.rebuild()
+    return (
+        broker,
+        store,
+        RiskEngine(store, cfg),
+        OrderExecutor(broker, store, cfg, clock=clock),
+        ingestor,
+    )
+
+
+def _exit_alerts(store: StateStore) -> list[tuple[str, str, bool]]:
+    return [
+        (e.symbol, e.detail, e.resolved_at is None)
+        for e in store.dashboard_state().execution_events
+        if e.kind == "EXIT_BLOCKED"
+    ]
+
+
+@pytest.mark.parametrize(
+    "cfg",
+    [
+        RiskConfig(max_orders_per_min=2, reserved_exit_orders_per_min=1),
+        RiskConfig(max_orders_per_day=2, reserved_exit_orders_per_day=1),
+    ],
+    ids=["per-minute", "per-day"],
+)
+async def test_entries_leave_exit_reserve(tmp_path: Path, clock: Clock, cfg: RiskConfig) -> None:
+    _, _, risk, executor, _ = await _held_env(tmp_path, clock, cfg)
+    tradable = {"US.NVDA", "US.AAPL", "US.MSFT"}
+    risk.evaluate_plan(
+        _target("US.AAPL", stop_price=192.0), tradable_symbols=tradable, at=clock.now
+    )
+    risk.evaluate_plan(
+        _target("US.MSFT", stop_price=390.0), tradable_symbols=tradable, at=clock.now
+    )
+    entries, _ = await executor.converge(at=clock.now)
+    risk.evaluate_plan(_exit(), tradable_symbols=tradable, at=clock.now, bypass_min_hold=True)
+
+    with_exit, _ = await executor.converge(at=clock.now)
+
+    # Entries stop at the unreserved slot even though the cap has room left...
+    assert [(a.symbol, a.kind) for a in entries] == [
+        ("US.AAPL", ActionKind.PLACED),
+        ("US.MSFT", ActionKind.RATE_LIMITED),
+    ]
+    # ...so a later exit still finds the reserved slot free.
+    assert [(a.symbol, a.kind) for a in with_exit] == [
+        ("US.NVDA", ActionKind.PLACED),
+        ("US.MSFT", ActionKind.RATE_LIMITED),
+    ]
+
+
+async def test_blocked_exit_alerts_once(tmp_path: Path, clock: Clock) -> None:
+    """An exit held back by the full cap raises one alert, cleared once the position is flat."""
+    cfg = RiskConfig(max_orders_per_min=1, reserved_exit_orders_per_min=0)
+    broker, store, risk, executor, ingestor = await _held_env(tmp_path, clock, cfg)
+    tradable = {"US.NVDA", "US.AAPL"}
+    risk.evaluate_plan(
+        _target("US.AAPL", stop_price=192.0), tradable_symbols=tradable, at=clock.now
+    )
+    await executor.converge(at=clock.now)
+    risk.evaluate_plan(_exit(), tradable_symbols=tradable, at=clock.now, bypass_min_hold=True)
+
+    for _ in range(3):
+        blocked, _ = await executor.converge(at=clock.now)
+        assert [(a.symbol, a.kind) for a in blocked] == [("US.NVDA", ActionKind.RATE_LIMITED)]
+        clock.now += timedelta(seconds=5)
+    rate_events = [e for e in store.dashboard_state().execution_events if e.kind == "RATE_LIMITED"]
+    assert len(rate_events) == 1
+    assert _exit_alerts(store) == [("US.NVDA", "EXIT blocked by the order rate cap", True)]
+    assert store.dashboard_state().unresolved_execution_count == 1
+
+    clock.now += timedelta(minutes=1)
+    actions, _ = await executor.converge(at=clock.now)
+    [sell] = [a for a in actions if a.symbol == "US.NVDA"]
+    assert sell.kind is ActionKind.PLACED and sell.order_id is not None
+    broker.fill(sell.order_id, 500, 100.0)
+    await ingestor.poll_account()
+    await executor.converge(at=clock.now)
+
+    assert _exit_alerts(store) == [("US.NVDA", "EXIT blocked by the order rate cap", False)]
+
+
+@pytest.mark.parametrize(
+    ("urgency", "step_s"),
+    [(Urgency.IMMEDIATE, 21), (Urgency.NORMAL, 46), (Urgency.PASSIVE, 901)],
+)
+async def test_unfilled_exit_escalates_to_collar(
+    tmp_path: Path, clock: Clock, urgency: Urgency, step_s: int
+) -> None:
+    """After five timed attempts an exit rests at the collar edge instead of stopping, and
+    moves again only when the market trades through its limit."""
+    broker, store, risk, executor, ingestor = await _held_env(tmp_path, clock, RiskConfig())
+    risk.evaluate_plan(
+        _exit(urgency=urgency), tradable_symbols={"US.NVDA"}, at=clock.now, bypass_min_hold=True
+    )
+    placed: list[OrderAction] = []
+    for _ in range(6):
+        actions, _ = await executor.converge(at=clock.now)
+        placed.extend(a for a in actions if a.kind is ActionKind.PLACED)
+        clock.now += timedelta(seconds=step_s)
+    assert [a.ref for a in placed] == [f"plan-1:{n}" for n in range(1, 7)]
+    [escalated] = store.orders(open_only=True)
+    assert escalated.limit_price == 99.0  # 1% collar edge below the 100.00 last price
+    alert = ("US.NVDA", "EXIT unfilled after 5 attempts; working at the sanity-collar edge")
+    assert _exit_alerts(store) == [(*alert, True)]
+
+    # It rests while the market stays above its limit, however long that takes.
+    clock.now += timedelta(hours=1)
+    assert (await executor.converge(at=clock.now))[0] == []
+
+    # A partial fill, then the market trades through the limit: only the remainder is re-placed.
+    broker.fill(escalated.order_id, 200, 99.0)
+    await ingestor.poll_account()
+    broker.set_quote(_quote("US.NVDA", 98.5, clock.now))
+    await ingestor.poll_quotes()
+    repriced, _ = await executor.converge(at=clock.now)
+
+    assert [a.kind for a in repriced] == [ActionKind.CANCELLED, ActionKind.PLACED]
+    assert repriced[0].detail == "escalated EXIT repriced below market"
+    [working] = store.orders(open_only=True)
+    assert (working.ref, working.limit_price, working.qty) == ("plan-1:7", 97.52, 300)
+    assert _exit_alerts(store) == [(*alert, True)]
+
+
+async def test_residual_flag_skips_flat_exits(tmp_path: Path, clock: Clock) -> None:
+    broker, store, risk, executor, ingestor = await _held_env(tmp_path, clock, RiskConfig())
+    tradable = {"US.NVDA", "US.AAPL"}
+    for symbol in ("US.NVDA", "US.AAPL"):  # AAPL was never held
+        risk.evaluate_plan(
+            _exit(symbol), tradable_symbols=tradable, at=clock.now, bypass_min_hold=True
+        )
+    [sell], _ = await executor.converge(at=clock.now)
+
+    assert await executor.flag_residual_exits(at=clock.now) == ["US.NVDA"]
+
+    assert sell.order_id is not None
+    broker.fill(sell.order_id, 500, 100.0)
+    await ingestor.poll_account()
+    assert await executor.flag_residual_exits(at=clock.now) == []
+    # The close settles alerts itself, since converge does not run again until the open.
+    assert _exit_alerts(store) == [
+        ("US.NVDA", "EXIT unfilled at session close; position carried overnight", False)
+    ]
+
+
+async def test_entry_rests_after_last_attempt(
+    env: tuple[FakeBroker, StateStore, RiskEngine, OrderExecutor, Lane0Runner],
+    clock: Clock,
+) -> None:
+    """Unlike exits, an IMMEDIATE entry stops repricing once its two attempts are used."""
+    broker, store, risk, executor, _ = env
+    risk.evaluate_plan(_target("US.NVDA"), tradable_symbols={"US.NVDA"}, at=clock.now)
+    poller = _poller(broker, store, clock)
+    for _ in range(2):
+        await executor.converge(at=clock.now)
+        clock.now += timedelta(seconds=21)
+        await poller.poll_quotes()
+        await poller.poll_account()
+
+    rested, _ = await executor.converge(at=clock.now)
+
+    assert rested == []
+    assert [o.ref for o in store.orders(open_only=True)] == ["plan-1:2"]
+
+
+async def test_flatten_never_strands_exits(tmp_path: Path, clock: Clock) -> None:
+    """With more exits than the per-minute cap, a timed reprice keeps its working order
+    when no slot is free to replace it, so no held symbol is ever left without a sell."""
+    symbols = ["US.AAPL", "US.AMZN", "US.META", "US.MSFT", "US.NVDA", "US.TSLA"]
+    broker = FakeBroker(cash=1_000_000.0, clock=clock)
+    for sym in symbols:
+        broker.set_quote(_quote(sym, 100.0, clock.now))
+        seed = await broker.place_limit_order(
+            OrderRequest(symbol=sym, side=OrderSide.BUY, qty=100, limit_price=100.0, ref=f"s{sym}")
+        )
+        broker.fill(seed, 100, 100.0)
+    store = StateStore(tmp_path / "flatten.db")
+    ingestor = Ingestor(broker, store, symbols, clock=clock, regime_symbols=())
+    await ingestor.rebuild()
+    cfg = RiskConfig(max_orders_per_min=5, reserved_exit_orders_per_min=1)  # fewer than 6 exits
+    risk = RiskEngine(store, cfg)
+    executor = OrderExecutor(broker, store, cfg, clock=clock)
+    for sym in symbols:
+        risk.evaluate_plan(
+            _exit(sym), tradable_symbols=set(symbols), at=clock.now, bypass_min_hold=True
+        )
+
+    covered: set[str] = set()
+    for _ in range(6):
+        await executor.converge(at=clock.now)
+        working = {o.symbol for o in store.orders(open_only=True) if o.side is OrderSide.SELL}
+        assert covered <= working, f"exits stranded: {sorted(covered - working)}"
+        covered = working
+        clock.now += timedelta(seconds=21)
+        await ingestor.poll_quotes()
+        await ingestor.poll_account()
+
+    assert covered == set(symbols)
+
+
+async def test_exit_alerts_keep_each_reason(tmp_path: Path, clock: Clock) -> None:
+    """A rate-cap alert must not hide the later escalation alert for the same symbol."""
+    cfg = RiskConfig(max_orders_per_min=1, reserved_exit_orders_per_min=0)
+    _, store, risk, executor, _ = await _held_env(tmp_path, clock, cfg)
+    tradable = {"US.NVDA", "US.AAPL"}
+    risk.evaluate_plan(
+        _target("US.AAPL", stop_price=192.0), tradable_symbols=tradable, at=clock.now
+    )
+    await executor.converge(at=clock.now)
+    risk.evaluate_plan(_exit(), tradable_symbols=tradable, at=clock.now, bypass_min_hold=True)
+
+    refs: list[str | None] = []
+    for _ in range(7):  # one rate-limited pass, then one order a minute up to the escalation
+        actions, _ = await executor.converge(at=clock.now)
+        refs.extend(a.ref for a in actions if a.kind is ActionKind.PLACED)
+        clock.now += timedelta(seconds=61)
+
+    assert refs == [f"plan-2:{n}" for n in range(1, 7)]
+    assert sorted(_exit_alerts(store)) == [
+        ("US.NVDA", "EXIT blocked by the order rate cap", True),
+        ("US.NVDA", "EXIT unfilled after 5 attempts; working at the sanity-collar edge", True),
+    ]
+
+
+async def test_rejected_exit_backs_off(tmp_path: Path, clock: Clock) -> None:
+    """A broker that keeps rejecting an exit is retried with doubling backoff, not every pass."""
+
+    class RejectingSells(FakeBroker):
+        sell_calls = 0
+
+        async def place_limit_order(self, request: OrderRequest) -> str:
+            if request.side is OrderSide.SELL:
+                self.sell_calls += 1
+                raise BrokerApiError("place_order", -1, "rejected")
+            return await super().place_limit_order(request)
+
+    broker = RejectingSells(cash=1_000_000.0, clock=clock)
+    broker.set_quote(_quote("US.NVDA", 100.0, clock.now))
+    seed = await broker.place_limit_order(
+        OrderRequest(symbol="US.NVDA", side=OrderSide.BUY, qty=500, limit_price=100.0, ref="seed")
+    )
+    broker.fill(seed, 500, 100.0)
+    store = StateStore(tmp_path / "reject.db")
+    await Ingestor(broker, store, ["US.NVDA"], clock=clock, regime_symbols=()).rebuild()
+    risk = RiskEngine(store)
+    executor = OrderExecutor(broker, store, clock=clock)
+    risk.evaluate_plan(_exit(), tradable_symbols={"US.NVDA"}, at=clock.now, bypass_min_hold=True)
+
+    for _ in range(42):  # 3.5 minutes of 5s passes
+        await executor.converge(at=clock.now)
+        clock.now += timedelta(seconds=5)
+
+    assert broker.sell_calls == 3  # at 0s, after 1 minute, then after 2 more
+    assert _exit_alerts(store) == [
+        ("US.NVDA", "broker rejected the EXIT order; retrying with backoff", True)
+    ]
+
+
+async def test_capped_reprice_alerts(tmp_path: Path, clock: Clock) -> None:
+    """A reprice held back for lack of a slot keeps the order working and raises an alert."""
+    cfg = RiskConfig(max_orders_per_min=1, reserved_exit_orders_per_min=0)
+    _, store, risk, executor, _ = await _held_env(tmp_path, clock, cfg)
+    risk.evaluate_plan(_exit(), tradable_symbols={"US.NVDA"}, at=clock.now, bypass_min_hold=True)
+    [placed], _ = await executor.converge(at=clock.now)
+    clock.now += timedelta(seconds=21)
+
+    held_back, _ = await executor.converge(at=clock.now)
+
+    assert held_back == []
+    assert [o.order_id for o in store.orders(open_only=True)] == [placed.order_id]
+    assert _exit_alerts(store) == [("US.NVDA", "EXIT blocked by the order rate cap", True)]
+
+
+async def test_rate_limit_episodes_restart(tmp_path: Path, clock: Clock) -> None:
+    """A symbol that stops being rate-limited starts a new episode next time it is limited."""
+    cfg = RiskConfig(max_orders_per_min=1, reserved_exit_orders_per_min=0)
+    _, store, risk, executor, _ = await _held_env(tmp_path, clock, cfg)
+    tradable = {"US.AAPL", "US.MSFT"}
+    risk.evaluate_plan(
+        _target("US.AAPL", stop_price=192.0, urgency=Urgency.PASSIVE),
+        tradable_symbols=tradable,
+        at=clock.now,
+    )
+    msft = _target("US.MSFT", stop_price=390.0)
+    keep = PlanUpdate(
+        symbol="US.MSFT",
+        stance=PlanStance.KEEP,
+        confidence=0.5,
+        thesis="Wait.",
+        invalidation="None.",
+        reason="Hold off.",
+    )
+    for update in (msft, msft, keep, msft):
+        risk.evaluate_plan(update, tradable_symbols=tradable, at=clock.now)
+        await executor.converge(at=clock.now)
+        clock.now += timedelta(seconds=5)
+
+    limited = [
+        e.symbol for e in store.dashboard_state().execution_events if e.kind == "RATE_LIMITED"
+    ]
+    assert limited == ["US.MSFT", "US.MSFT"]
+
+
+async def test_flatten_rotates_reprices(tmp_path: Path, clock: Clock) -> None:
+    """Scarce order slots go to the oldest working exits, so no symbol falls behind."""
+    symbols = ["US.AAPL", "US.AMZN", "US.META", "US.MSFT", "US.NVDA", "US.TSLA", "US.UBER"]
+    broker = FakeBroker(cash=1_000_000.0, clock=clock)
+    for sym in symbols:
+        broker.set_quote(_quote(sym, 100.0, clock.now))
+        seed = await broker.place_limit_order(
+            OrderRequest(symbol=sym, side=OrderSide.BUY, qty=100, limit_price=100.0, ref=f"s{sym}")
+        )
+        broker.fill(seed, 100, 100.0)
+    store = StateStore(tmp_path / "rotate.db")
+    await Ingestor(broker, store, symbols, clock=clock, regime_symbols=()).rebuild()
+    cfg = RiskConfig(max_orders_per_min=5, reserved_exit_orders_per_min=1)  # fewer than 7 exits
+    risk = RiskEngine(store, cfg)
+    executor = OrderExecutor(broker, store, cfg, clock=clock)
+    for sym in symbols:
+        risk.evaluate_plan(
+            _exit(sym), tradable_symbols=set(symbols), at=clock.now, bypass_min_hold=True
+        )
+
+    for _ in range(40):  # 200s of 5s passes
+        await executor.converge(at=clock.now)
+        attempts = [_order_attempt_of(o.ref) for o in store.orders(open_only=True)]
+        if len(attempts) == len(symbols):
+            assert max(attempts) - min(attempts) <= 1, sorted(attempts)
+        clock.now += timedelta(seconds=5)
+
+
+def _order_attempt_of(ref: str) -> int:
+    parsed = parse_order_ref(ref)
+    assert parsed is not None
+    return parsed[1]
+
+
+async def test_exit_outside_collar_alerts(tmp_path: Path, clock: Clock) -> None:
+    broker, store, risk, executor, ingestor = await _held_env(tmp_path, clock, RiskConfig())
+    broker.set_quote(_quote("US.NVDA", 0.105, clock.now))
+    await ingestor.poll_quotes()
+    risk.evaluate_plan(_exit(), tradable_symbols={"US.NVDA"}, at=clock.now, bypass_min_hold=True)
+
+    [skipped], _ = await executor.converge(at=clock.now)
+
+    assert skipped.kind is ActionKind.SKIPPED_COLLAR
+    assert _exit_alerts(store) == [("US.NVDA", "EXIT price falls outside the sanity collar", True)]
