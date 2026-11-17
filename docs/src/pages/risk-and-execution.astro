@@ -152,17 +152,17 @@ const toc = [
     <div class="ed-steps">
       <div class="ed-card">
         <h3 class="ed-serif">Data freshness</h3>
-        <p class="ed-p"><strong>Current:</strong> Risk and execution can use cached quotes without an age gate.</p>
-        <p class="ed-p"><strong>Planned requirement &amp; evidence:</strong> Initial proposed limits: quote age ≤15s and account sync age ≤45s for risk increases. Record source and receipt times. On expiry, block adds, cancel outstanding buys when reachable, and flag degraded operation. Resume only after a complete account reconciliation and fresh quotes. Test partial-symbol outages and recovery.</p>
+        <p class="ed-p"><strong>Current:</strong> StateStore records per-symbol quote receipt times, account refresh times, and core heartbeats (surfaced via dashboard <span class="ed-mono">/readyz</span> and SSE staleness), and <span class="ed-mono">scripts/measure_polling.py</span> measures receipt gaps and quote ages; risk and execution do not yet enforce a hard age gate.</p>
+        <p class="ed-p"><strong>Planned requirement &amp; evidence:</strong> Initial proposed limits (pending market-hours polling validation): quote age ≤15s and account sync age ≤45s for risk increases. On expiry, block adds, cancel outstanding buys when reachable, and flag degraded operation. Resume only after a complete account reconciliation and fresh quotes. Test partial-symbol outages and recovery.</p>
       </div>
       <div class="ed-card">
         <h3 class="ed-serif">Emergency reductions</h3>
-        <p class="ed-p"><strong>Current:</strong> EXIT is prioritized but shares order-rate and attempt caps.</p>
+        <p class="ed-p"><strong>Current:</strong> EXIT is prioritized and unresolved order-action failures are persisted in <span class="ed-mono">execution_events</span>, but emergency exits still share order-rate and attempt caps.</p>
         <p class="ed-p"><strong>Planned requirement &amp; evidence:</strong> Reserve capacity for emergency reductions; exhausted discretionary budgets must not silently strand exposure. Respect hard broker limits, reconcile ambiguous outcomes before retrying, persist residual exposure, and alert on blocked exits. Test cap exhaustion, partial fills and unavailable quotes; stale prices must never be represented as fresh executable prices.</p>
       </div>
       <div class="ed-card">
         <h3 class="ed-serif">Latency</h3>
-        <p class="ed-p"><strong>Current:</strong> Nominal quote/account polls are 5s/15s. Lane 0 awaits network calls; no end-to-end latency bound is measured.</p>
+        <p class="ed-p"><strong>Current:</strong> Nominal quote/account polls are 5s/15s, with a read-only probe harness (<span class="ed-mono">drover.diagnostics</span>) measuring per-tool MCP latency, account-refresh duration, receipt gaps, and broker <span class="ed-mono">data_time</span> age. Lane 0 awaits network calls; market-hours distributions and end-to-end fill bounds remain unestablished.</p>
         <p class="ed-p"><strong>Planned requirement &amp; evidence:</strong> Measure quote age, detection delay, pure decision compute, submit/acknowledgement and fill separately, including p50/p95/p99 and outages. &lt;10ms is only a proposed local computation target. Set acknowledgement and alert thresholds from retained paper-session measurements.</p>
       </div>
       <div class="ed-card">

@@ -68,7 +68,7 @@ const slides = [
           <p class="deck-eyebrow">03 / The architecture</p>
           <h2 id="system-title">One shared plan.<br />Two different speeds.</h2>
           <div class="deck-diagram">
-            <div class="deck-node"><p class="deck-label">Slow brain · Lanes 1 &amp; 2</p><h3>Decision agent</h3><p>Reads fresh context.<br />Proposes a plan.</p></div>
+            <div class="deck-node"><p class="deck-label">Slow brain · Lanes 1 &amp; 2</p><h3>Shortlist &amp; Decision</h3><p>Curates watchlist.<br />Proposes plans.</p></div>
             <span class="deck-connector" aria-hidden="true">→</span>
             <div class="deck-node deck-emphasis"><p class="deck-label">Shared whiteboard</p><h3>SQLite state</h3><p>Risk-approved targets,<br />stops and thesis.</p></div>
             <span class="deck-connector" aria-hidden="true">→</span>
@@ -107,20 +107,20 @@ const slides = [
           <p class="deck-eyebrow">06 / Where we are</p>
           <h2 id="progress-title">The core is built.<br />The evidence comes next.</h2>
           <div class="deck-status">
-            <div><p class="deck-label">Implemented · locally tested</p><ul><li>Broker + persistent state</li><li>Decision &amp; Shortlist agents</li><li>Risk, convergence + live SSE telemetry</li></ul></div>
-            <div><p class="deck-label">Planned</p><ul><li>Historical replay + backtest</li><li>Recorded replay in terminal</li><li>Supervised session validation</li></ul></div>
+            <div><p class="deck-label">Implemented · locally tested</p><ul><li>Broker, SQLite state &amp; polling probe</li><li>Two-pass screener, Shortlist &amp; Decision</li><li>Risk, convergence &amp; live SSE terminal</li></ul></div>
+            <div><p class="deck-label">Planned / pending validation</p><ul><li>Trading freshness gates (post-probe)</li><li>Historical replay, backtest &amp; UI replay</li><li>Supervised session validation</li></ul></div>
           </div>
-          <p class="deck-note">Local unit and closed-loop tests pass; local tests do not establish full-session live reliability.</p>
+          <p class="deck-note">325 Python and 18 frontend tests pass locally; local tests and interface probes do not establish full-session live reliability.</p>
           <a class="deck-mobile-detail" href={withBase(slides[5].detail)}>Read the detail ↗</a>
         </section>
 
         <section class="deck-slide" tabindex="-1" id="next-step" aria-labelledby="next-title">
           <p class="deck-eyebrow">07 / What comes next</p>
           <h2 id="next-title">Earn the right<br />to run unattended.</h2>
-          <p class="deck-lede">First: a supervised paper session with visible live telemetry, freshness gates, and tested recovery.</p>
+          <p class="deck-lede">First: calibrate market-hours freshness gates and run supervised paper sessions with live telemetry and tested recovery.</p>
           <div class="deck-flow"><span>Freshness gates</span><span aria-hidden="true">→</span><span>Supervised sessions</span><span aria-hidden="true">→</span><span>Replay &amp; recovery</span></div>
-          <div class="deck-next-links"><a href={withBase('operations/#release-gates')}>Explore the release gates ↗</a><a href={dashboardUrl} target="_blank" rel="noopener noreferrer">View the cockpit concept ↗</a></div>
-          <p class="deck-note">The terminal frontend and read-only FastAPI SSE backend exist; recorded-session replay and full-session validation remain planned.</p>
+          <div class="deck-next-links"><a href={withBase('operations/#release-gates')}>Explore the release gates ↗</a><a href={dashboardUrl} target="_blank" rel="noopener noreferrer">Open Quant Terminal ↗</a></div>
+          <p class="deck-note">Dynamic discovery, the chart-first terminal, the read-only FastAPI SSE backend, and polling diagnostics are built; execution freshness gates, recorded replay, and full-session validation remain ahead.</p>
           <a class="deck-mobile-detail" href={withBase(slides[6].detail)}>Read the detail ↗</a>
         </section>
       </main>
