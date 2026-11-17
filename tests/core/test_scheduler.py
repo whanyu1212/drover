@@ -1,5 +1,6 @@
 import asyncio
 import sqlite3
+import time
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -61,6 +62,18 @@ class Clock:
 
     def __call__(self) -> datetime:
         return self.now
+
+
+class _RunningClock:
+    """Starts at a fixed instant and advances with real elapsed time, so polls and retry
+    backoffs still progress while the session time no longer depends on the wall clock."""
+
+    def __init__(self, start: datetime) -> None:
+        self._start = start
+        self._began = time.monotonic()
+
+    def __call__(self) -> datetime:
+        return self._start + timedelta(seconds=time.monotonic() - self._began)
 
 
 def _quote(symbol: str, price: float, at: datetime) -> Quote:
@@ -1780,7 +1793,9 @@ async def test_runner_failures_back_off_preserve_triggers_and_preclose_gate(tmp_
 
 async def test_core_run_contains_runner_error_while_lane0_keeps_running(tmp_path: Path) -> None:
     """DroverCore.run keeps Lane 0 alive on runner crashes and propagates BrokerAuthError."""
-    clock = Clock(T_OPEN_1012)
+    # Every component shares one in-session clock; on the wall clock the outcome depended on
+    # whether the real market was inside a session window when the test ran.
+    clock = _RunningClock(T_OPEN_1012)
     stop = asyncio.Event()
     calls = 0
 
@@ -1792,7 +1807,7 @@ async def test_core_run_contains_runner_error_while_lane0_keeps_running(tmp_path
         async def get_quotes(self, symbols: Sequence[str]) -> list[Quote]:
             self.ticks += 1
             if self.ticks >= 2:
-                crash = _quote("US.NVDA", 130.0, clock.now)
+                crash = _quote("US.NVDA", 130.0, clock())
                 self.set_quote(crash)
             return await super().get_quotes(symbols)
 
@@ -1820,8 +1835,8 @@ async def test_core_run_contains_runner_error_while_lane0_keeps_running(tmp_path
         return AgentRun(num_turns=1, credits=0.02)
 
     broker = SteppingQuoteBroker()
-    broker.set_quote(_quote("US.SPY", 600.0, clock.now))
-    broker.set_quote(_quote("US.NVDA", 141.0, clock.now))
+    broker.set_quote(_quote("US.SPY", 600.0, clock()))
+    broker.set_quote(_quote("US.NVDA", 141.0, clock()))
     oid = await broker.place_limit_order(
         OrderRequest(symbol="US.NVDA", side=OrderSide.BUY, qty=100, limit_price=141.0, ref="seed")
     )
@@ -1832,6 +1847,7 @@ async def test_core_run_contains_runner_error_while_lane0_keeps_running(tmp_path
         store,
         ("US.NVDA",),
         IngestionConfig(quote_every_s=0.0, account_every_s=0.0, bar_delay_s=5.0),
+        clock=clock,
         regime_symbols=("US.SPY",),
     )
     risk = RiskEngine(store, DEFAULT_RISK_CONFIG)
@@ -1845,6 +1861,7 @@ async def test_core_run_contains_runner_error_while_lane0_keeps_running(tmp_path
         runner,
         ingestor.tradable_symbols,
         ingestor.regime_symbols,
+        clock,
         cooldown_s=0.0,
         execution_lock=execution_lock,
         retry_backoff_s=0.02,
@@ -1860,6 +1877,7 @@ async def test_core_run_contains_runner_error_while_lane0_keeps_running(tmp_path
         detector=TriggerDetector(store, broker, DEFAULT_TRIGGER_CONFIG),
         scheduler=scheduler,
         execution_lock=execution_lock,
+        clock=clock,
     )
     await core.startup()
     risk.evaluate_plan(
@@ -1874,7 +1892,7 @@ async def test_core_run_contains_runner_error_while_lane0_keeps_running(tmp_path
             reason="Seed.",
         ),
         tradable_symbols=("US.NVDA",),
-        at=datetime.now(UTC),
+        at=clock(),
     )
     store.add_trigger(
         PendingTrigger(type=TriggerType.PRICE_BREAK, symbol="US.NVDA", ts=T_OPEN_1012)
@@ -1886,6 +1904,8 @@ async def test_core_run_contains_runner_error_while_lane0_keeps_running(tmp_path
     assert calls >= 2
     active = store.plan("US.NVDA")
     assert active is not None and active.stance is PlanStance.EXIT
+    # Lane 0 kept running through the crash: its stop fired on the drop to 130.
+    assert active.reason.startswith("Lane 0 stop_loss triggered at 130.0")
     assert store.pending_triggers() == []
 
     # BrokerAuthError inside decision_runner still propagates and forces HALTED.
@@ -1903,6 +1923,7 @@ async def test_core_run_contains_runner_error_while_lane0_keeps_running(tmp_path
         auth_fail_runner,
         ingestor.tradable_symbols,
         ingestor.regime_symbols,
+        clock,
         cooldown_s=0.0,
         execution_lock=execution_lock,
     )
@@ -1916,6 +1937,7 @@ async def test_core_run_contains_runner_error_while_lane0_keeps_running(tmp_path
         detector=TriggerDetector(store, broker, DEFAULT_TRIGGER_CONFIG),
         scheduler=scheduler2,
         execution_lock=execution_lock,
+        clock=clock,
     )
     store.add_trigger(
         PendingTrigger(type=TriggerType.PRICE_BREAK, symbol="US.NVDA", ts=T_OPEN_1012)
