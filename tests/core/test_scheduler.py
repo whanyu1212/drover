@@ -14,6 +14,7 @@ from drover.agent.shortlist import SUBMIT_WATCHLIST
 from drover.broker.base import BrokerApiError, BrokerAuthError, BrokerTransportError
 from drover.broker.fake import FakeBroker
 from drover.core.ingestion import IngestionConfig, Ingestor, TickUpdate
+from drover.core.market_calendar import UnsupportedCalendarDateError
 from drover.core.models import (
     Bar,
     BarInterval,
@@ -137,6 +138,127 @@ def test_us_session_calendar_boundaries() -> None:
     assert is_intraday_entry_window(datetime(2026, 11, 16, 20, 44, tzinfo=UTC)) is True
     assert is_intraday_entry_window(datetime(2026, 11, 16, 20, 45, tzinfo=UTC)) is False
     assert is_regular_session(datetime(2026, 11, 16, 21, 0, tzinfo=UTC)) is False
+
+
+@pytest.mark.parametrize(
+    ("at", "regular", "entry"),
+    [
+        # Friday 27 Nov 2026 closes at 13:00 ET (18:00 UTC); the gate starts at 12:45 ET.
+        (datetime(2026, 11, 27, 17, 44, tzinfo=UTC), True, True),
+        (datetime(2026, 11, 27, 17, 45, tzinfo=UTC), True, False),
+        (datetime(2026, 11, 27, 18, 0, tzinfo=UTC), False, False),
+        (datetime(2026, 11, 27, 20, 50, tzinfo=UTC), False, False),
+    ],
+)
+def test_early_close_session_windows(at: datetime, regular: bool, entry: bool) -> None:
+    assert is_regular_session(at) is regular
+    assert is_intraday_entry_window(at) is entry
+
+
+async def test_early_close_gate_and_close(tmp_path: Path) -> None:
+    """On an early-close day the overnight gate runs from 12:45 ET, and close housekeeping
+    that a restart missed runs once on restart rather than waiting for 16:00 ET."""
+    clock = Clock(datetime(2026, 11, 27, 17, 46, tzinfo=UTC))  # 12:46 ET
+    prompts: list[str] = []
+
+    async def runner(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]) -> AgentRun:
+        prompts.append(prompt)
+        return AgentRun(num_turns=1)
+
+    broker, store, core = _make_core(tmp_path, clock, runner)
+    seed = await broker.place_limit_order(
+        OrderRequest(symbol="US.NVDA", side=OrderSide.BUY, qty=100, limit_price=141.0, ref="s1")
+    )
+    broker.fill(seed, 100, 141.0)
+    await core.startup()
+
+    await core.step()
+
+    assert any("OVERNIGHT GATE (12:45 ET) (early close today)" in p for p in prompts)
+    assert any("flatten automatically before 13:00 ET" in p for p in prompts)
+    gate_exit = store.plan("US.NVDA")
+    assert gate_exit is not None and gate_exit.stance is PlanStance.EXIT
+    assert gate_exit.reason.startswith("12:45 ET overnight gate")
+
+    # The core was down through 13:00 ET; a fresh core at 15:00 ET runs the close once.
+    clock.now = datetime(2026, 11, 27, 20, 0, tzinfo=UTC)
+    restarted = DroverCore.build(
+        store=store,
+        broker=broker,
+        ingestor=Ingestor(
+            broker,
+            store,
+            ("US.NVDA",),
+            IngestionConfig(quote_every_s=0.0, account_every_s=0.0, bar_delay_s=5.0),
+            clock=clock,
+            regime_symbols=("US.SPY",),
+        ),
+        decision_runner=runner,
+        clock=clock,
+    )
+    await restarted.startup()
+    await restarted.step()
+    assert store.last_session_event("session_close") == clock.now
+    assert store.orders(open_only=True) == []
+
+    closed_at = clock.now
+    clock.now = datetime(2026, 11, 27, 21, 1, tzinfo=UTC)  # 16:01 ET
+    await restarted.step()
+    assert store.last_session_event("session_close") == closed_at
+
+
+@pytest.mark.parametrize(
+    ("at", "bootstraps"),
+    [
+        (datetime(2026, 11, 27, 17, 40, tzinfo=UTC), True),  # 12:40 ET, before the 12:45 gate
+        (datetime(2026, 11, 27, 17, 50, tzinfo=UTC), False),  # 12:50 ET, gate already open
+    ],
+)
+async def test_early_close_bootstrap_window(tmp_path: Path, at: datetime, bootstraps: bool) -> None:
+    clock = Clock(at)
+
+    async def runner(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]) -> AgentRun:
+        return AgentRun()
+
+    broker = FakeBroker(cash=1_000_000.0, clock=clock)
+    broker.set_quote(_quote("US.SPY", 600.0, clock.now))
+    broker.set_quote(_quote("US.NVDA", 141.0, clock.now))
+    store = StateStore(tmp_path / "early_bootstrap.db")
+    ingestor = Ingestor(
+        broker,
+        store,
+        ("US.NVDA",),
+        IngestionConfig(quote_every_s=0.0, account_every_s=0.0),
+        clock=clock,
+        regime_symbols=("US.SPY",),
+    )
+    core = DroverCore.build(
+        store=store,
+        broker=broker,
+        ingestor=ingestor,
+        decision_runner=runner,
+        clock=clock,
+        enable_discovery=True,
+    )
+
+    await core.startup()
+
+    screens = [t for t in store.pending_triggers() if t.type is TriggerType.SCREEN]
+    assert bool(screens) is bootstraps
+
+
+async def test_startup_refuses_uncovered_calendar(tmp_path: Path) -> None:
+    clock = Clock(datetime(2028, 12, 15, 15, 0, tzinfo=UTC))  # 30-day horizon passes 2028
+
+    async def runner(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]) -> AgentRun:
+        return AgentRun()
+
+    _, store, core = _make_core(tmp_path, clock, runner)
+
+    with pytest.raises(UnsupportedCalendarDateError, match="2029-01-14"):
+        await core.startup()
+    runtime = store.dashboard_state().runtime
+    assert runtime is not None and runtime.status == "failed"
 
 
 async def test_coalescing_burst_and_mid_turn_trigger_preservation(tmp_path: Path) -> None:

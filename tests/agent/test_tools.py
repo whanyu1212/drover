@@ -14,6 +14,7 @@ from drover.agent.tools import (
 )
 from drover.broker.base import BrokerTransportError
 from drover.broker.fake import FakeBroker
+from drover.core import market_calendar
 from drover.core.models import (
     Bar,
     BarInterval,
@@ -590,6 +591,37 @@ async def test_backtest_daily_lookback_matches_across_sources(
         assert warm_post == cold_post
     finally:
         warm_store.close()
+
+
+async def test_backtest_counts_early_close_daily_bar(store: StateStore) -> None:
+    """At 14:00 ET on an early-close day the session is over, so its daily bar is complete."""
+    days: list[date] = []
+    cursor = date(2026, 10, 1)
+    while cursor <= date(2026, 11, 27):
+        if market_calendar.is_trading_day(cursor):
+            days.append(cursor)
+        cursor += timedelta(days=1)
+    bars = [
+        Bar(
+            symbol="US.AMD",
+            interval=BarInterval.DAY,
+            end=datetime.combine(day, time(0, 0), tzinfo=NEW_YORK).astimezone(UTC),
+            open=100.0,
+            high=102.0,
+            low=98.0,
+            close=100.0,
+            volume=1_000_000,
+        )
+        for day in days
+    ]
+    broker = _CountingHistoryBroker()
+    broker.set_bars("US.AMD", BarInterval.DAY, bars)
+    now = datetime(2026, 11, 27, 19, 0, tzinfo=UTC)  # 14:00 ET, after the 13:00 ET close
+    tool = ContextToolbox(store, broker, clock=lambda: now).run_backtest_tool()
+
+    reply = await tool.handler({"symbol": "US.AMD", "preset": "momentum_swing", "days": 5})
+
+    assert "to 2026-11-27 00:00 ET" in reply["content"][0]["text"]
 
 
 def _make_m15_session(

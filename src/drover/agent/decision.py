@@ -19,6 +19,7 @@ from drover.agent.tools import (
     sanitize_untrusted_text,
     validate_us_read_args,
 )
+from drover.core import market_calendar
 from drover.core.models import (
     Bar,
     BarInterval,
@@ -262,6 +263,21 @@ def _describe_plan(plan: PlanUpdate) -> str:
     return f"{plan.stance} {plan.symbol}"
 
 
+def _overnight_gate_line(at: datetime) -> str:
+    session = market_calendar.session_at(at)
+    gate, close = (
+        (f"{session.pre_close_start:%H:%M} ET", f"{session.close:%H:%M} ET")
+        if session is not None
+        else ("the pre-close gate", "the close")
+    )
+    early = " (early close today)" if session is not None and session.early_close else ""
+    return (
+        f"OVERNIGHT GATE ({gate}){early}: Every held position MUST set hold_overnight=True with "
+        'a valid stop_price below market, or stance="EXIT" — unapproved positions flatten '
+        f"automatically before {close}."
+    )
+
+
 def build_prompt(
     contexts: Sequence[SymbolContext],
     *,
@@ -305,11 +321,7 @@ def build_prompt(
         strip = ", ".join(_format_regime_chip(q, bars_map.get(q.symbol, ())) for q in regime_quotes)
         lines.append(f"Market regime: {strip}")
     if overnight_gate_warning:
-        lines.append(
-            "OVERNIGHT GATE (15:45 ET): Every held position MUST set hold_overnight=True with a "
-            'valid stop_price below market, or stance="EXIT" — unapproved positions flatten '
-            "automatically before 16:00 ET."
-        )
+        lines.append(_overnight_gate_line(at))
 
     for ctx in contexts:
         lines.extend(["", _format_symbol_block(ctx, held_by_sym.get(ctx.symbol), equity)])
