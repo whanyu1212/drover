@@ -4,7 +4,7 @@ import logging
 from collections.abc import Collection, Mapping, Sequence
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from drover.broker.base import BrokerAdapter, BrokerAuthError, BrokerError
 from drover.core.models import (
@@ -30,6 +30,7 @@ class ScreenPassResult(BaseModel):
     universe_count: int
     candidates: tuple[RankedCandidate, ...]
     sector_movers: tuple[SectorMover, ...]
+    snapshot_prices: dict[str, float] = Field(default_factory=dict)
 
 
 async def run_quant_screen(
@@ -110,6 +111,7 @@ async def run_quant_screen(
         universe_count=len(screened),
         candidates=tuple(ranked),
         sector_movers=tuple(sector_movers),
+        snapshot_prices={row.symbol: round(row.effective_price, 4) for row in rows},
     )
 
 
@@ -147,6 +149,7 @@ def reconcile_watchlist(
     pinned_symbols: Collection[str],
     quotes_by_symbol: Mapping[str, float],
     phase: Literal["pre_open", "post_open"],
+    bootstrap: bool = False,
     config: ScreenerConfig = DEFAULT_SCREENER_CONFIG,
     fallback_candidates: Sequence[RankedCandidate] = (),
 ) -> list[WatchlistEntry]:
@@ -189,7 +192,7 @@ def reconcile_watchlist(
         key=lambda e: (-e.screen_score, e.symbol),
     )
 
-    if phase == "post_open" and prior_flat:
+    if phase == "post_open" and not bootstrap and prior_flat:
         selected_flat = _reconcile_post_open_flat(
             prior_flat=prior_flat,
             proposed_by_sym=proposed_by_sym,
@@ -201,7 +204,7 @@ def reconcile_watchlist(
             max_replacements=config.max_post_open_replacements,
         )
     else:
-        selected_flat = _reconcile_pre_open_flat(
+        selected_flat = _reconcile_unrestricted_flat(
             proposed_flat=proposed_flat,
             fallback_by_sym=fallback_by_sym,
             pinned=pinned_entries,
@@ -509,7 +512,7 @@ def _dedupe_entries(
     return result
 
 
-def _reconcile_pre_open_flat(
+def _reconcile_unrestricted_flat(
     *,
     proposed_flat: Sequence[WatchlistEntry],
     fallback_by_sym: Mapping[str, WatchlistEntry],

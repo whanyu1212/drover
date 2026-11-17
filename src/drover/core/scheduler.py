@@ -370,7 +370,14 @@ class ThreeLaneScheduler:
             key=lambda t: (_LANE1_PRIORITY.get(t.type, 9), t.ts, t.trigger_id or 0),
         )
         phase = lead.details.get("phase")
-        batch = [t for t in lane1 if t.type is lead.type and t.details.get("phase") == phase]
+        bootstrap = bool(lead.details.get("bootstrap"))
+        batch = [
+            t
+            for t in lane1
+            if t.type is lead.type
+            and t.details.get("phase") == phase
+            and bool(t.details.get("bootstrap")) == bootstrap
+        ]
         consumed_ids = [t.trigger_id for t in batch if t.trigger_id is not None]
 
         if lead.type is TriggerType.SCREEN:
@@ -1104,7 +1111,7 @@ class DroverCore:
                         PendingTrigger(
                             type=TriggerType.SCREEN,
                             ts=now,
-                            details={"phase": "pre_open", "bootstrap": True},
+                            details={"phase": "post_open", "bootstrap": True},
                         ),
                         since_utc=day_start_utc,
                     )

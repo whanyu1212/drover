@@ -2730,7 +2730,7 @@ async def test_fixed_watchlist_ignores_db_and_stale_watchlist_bootstraps_day2(
     pending = disc_store.pending_triggers()
     assert len(pending) == 1
     assert pending[0].type is TriggerType.SCREEN
-    assert pending[0].details == {"phase": "pre_open", "bootstrap": True}
+    assert pending[0].details == {"phase": "post_open", "bootstrap": True}
     disc_store.close()
 
 
@@ -2814,4 +2814,498 @@ async def test_pre_open_commit_validates_stops_against_premarket_price(tmp_path:
     [entry] = store.watchlist()
     # Stop at 148.0 is valid below pre-market price 155.0 and must NOT be cleared by stale 140.0!
     assert entry.stop_price == pytest.approx(148.0)
+    store.close()
+
+
+async def test_midsession_bootstrap_uses_cash_metrics_and_unrestricted_replacement(
+    tmp_path: Path,
+) -> None:
+    day1 = datetime(2026, 11, 16, 14, 0, tzinfo=UTC)
+    day2_midsession = datetime(2026, 11, 17, 16, 15, tzinfo=UTC)  # 11:15 ET Day 2
+
+    class _SectorCaptureBroker(FakeBroker):
+        def __init__(self) -> None:
+            super().__init__(cash=1_000_000.0, clock=lambda: day2_midsession)
+            self.sector_pre_market_calls: list[bool] = []
+
+        async def get_sector_movers(
+            self, limit: int = 8, leaders_per_sector: int = 3, *, pre_market: bool = False
+        ) -> list[SectorMover]:
+            self.sector_pre_market_calls.append(pre_market)
+            return await super().get_sector_movers(
+                limit=limit, leaders_per_sector=leaders_per_sector, pre_market=pre_market
+            )
+
+    db_path = tmp_path / "midsession_bootstrap.db"
+    seed_store = StateStore(db_path)
+    seed_store.replace_watchlist(
+        [
+            WatchlistEntry(
+                symbol=sym,
+                thesis=f"Day 1 pick {sym}.",
+                watch_levels=(105.0,),
+                screen_score=0.9,
+            )
+            for sym in ("US.HELD", "US.OLD0", "US.OLD1", "US.OLD2", "US.OLD3")
+        ],
+        updated_at=day1,
+    )
+    # Seed a stale Day-1 stored quote for US.NEW0 at $100 to verify fresh cash price ($130) wins.
+    seed_store.upsert_quotes([_quote("US.NEW0", 100.0, day1)], received_at=day1)
+    seed_store.close()
+
+    broker = _SectorCaptureBroker()
+    broker.set_quote(_quote("US.SPY", 600.0, day2_midsession))
+    for sym in ("US.HELD", "US.OLD0", "US.OLD1", "US.OLD2", "US.OLD3"):
+        broker.set_quote(_quote(sym, 130.0, day2_midsession))
+    for sym in ("US.NEW0", "US.NEW1", "US.NEW2", "US.NEW3"):
+        broker.set_quote(_quote(sym, 130.0, day2_midsession))
+
+    oid = await broker.place_limit_order(
+        OrderRequest(symbol="US.HELD", side=OrderSide.BUY, qty=100, limit_price=130.0, ref="held")
+    )
+    broker.fill(oid, 100, 130.0)
+
+    screened_syms = ("US.HELD", "US.NEW0", "US.NEW1", "US.NEW2", "US.NEW3")
+    broker.set_screened_stocks(
+        [
+            ScreenedStock(
+                symbol=sym,
+                name=sym.removeprefix("US."),
+                last_price=130.0,
+                market_cap=80_000_000_000.0,
+                change_1d_pct=8.33,
+                turnover_1d=1_000_000_000.0,
+                avg_turnover_20d=500_000_000.0,
+            )
+            for sym in screened_syms
+        ]
+    )
+    broker.set_market_snapshots(
+        [
+            MarketSnapshot(
+                symbol=sym,
+                name=sym.removeprefix("US."),
+                last_price=130.0,
+                prev_close=120.0,
+                open=125.0,
+                high=131.0,
+                low=124.0,
+                volume=5_000_000,
+                turnover=650_000_000.0,
+                amplitude_pct=5.8,
+                volume_ratio=3.5,
+                market_cap=80_000_000_000.0,
+                pre_price=100.0,
+                pre_change_pct=1.0,
+                pre_turnover=5_000_000.0,
+                pre_amplitude_pct=1.5,
+            )
+            for sym in screened_syms
+        ]
+    )
+
+    shortlist_prompts: list[str] = []
+
+    async def runner(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]) -> AgentRun:
+        if role.name != "shortlist":
+            await _submit(
+                tools,
+                {
+                    "symbol": "US.HELD",
+                    "stance": "KEEP",
+                    "stop_price": 118.0,
+                    "confidence": 0.8,
+                    "thesis": "Held position.",
+                    "invalidation": "Below 118.",
+                    "reason": "Acknowledge fill.",
+                },
+            )
+            return AgentRun(num_turns=1, credits=0.01, duration_s=0.1)
+        shortlist_prompts.append(prompt)
+        submit = next(t for t in tools if t.name == SUBMIT_WATCHLIST)
+        reply = await submit.handler(
+            {
+                "entries": [
+                    {
+                        "symbol": sym,
+                        "thesis": f"Cash-session leader {sym}.",
+                        "watch_levels": [132.0],
+                        "stop_price": 122.0 if sym == "US.NEW0" else 118.0,
+                        "screen_score": 0.95 - idx * 0.02,
+                    }
+                    for idx, sym in enumerate(screened_syms)
+                ]
+            }
+        )
+        assert not reply.get("is_error"), reply
+        return AgentRun(num_turns=1, credits=0.02, duration_s=0.4)
+
+    store = StateStore(db_path)
+    ingestor = Ingestor(
+        broker,
+        store,
+        ("US.HELD",),
+        IngestionConfig(quote_every_s=0.0, account_every_s=0.0, bar_delay_s=5.0),
+        clock=lambda: day2_midsession,
+        regime_symbols=("US.SPY",),
+    )
+    core = DroverCore.build(
+        store=store,
+        broker=broker,
+        ingestor=ingestor,
+        decision_runner=runner,
+        clock=lambda: day2_midsession,
+        enable_discovery=True,
+        screener_config=ScreenerConfig(
+            min_watchlist_size=5,
+            max_watchlist_size=5,
+            max_post_open_replacements=1,
+        ),
+    )
+    await core.startup()
+    await core.step()
+
+    assert broker.sector_pre_market_calls == [False]
+    assert len(shortlist_prompts) == 1
+    assert "Run: SCREEN:POST_OPEN_BOOTSTRAP" in shortlist_prompts[0]
+    assert "BOOTSTRAP RULE:" in shortlist_prompts[0]
+    assert "replace at most" not in shortlist_prompts[0]
+    assert "US.NEW0 (NEW0): last $130.00" in shortlist_prompts[0]
+    assert "last $100.00" not in shortlist_prompts[0]
+
+    watchlist = store.watchlist()
+    assert {w.symbol for w in watchlist} == set(screened_syms)
+    new0 = next(w for w in watchlist if w.symbol == "US.NEW0")
+    # Stop at 122.0 is valid below cash $130.0 and must not be cleared by stale $100.0 prices.
+    assert new0.stop_price == pytest.approx(122.0)
+    store.close()
+
+
+async def test_commit_watchlist_ignores_zombie_quotes_and_applies_post_snapshot_quotes(
+    tmp_path: Path,
+) -> None:
+    day1 = datetime(2026, 11, 16, 14, 0, tzinfo=UTC)
+    t0 = datetime(2026, 11, 17, 16, 10, tzinfo=UTC)  # 11:10 ET Day 2
+
+    async def _run_case(
+        db_name: str,
+        *,
+        phase: str,
+        start_time: datetime,
+        fail_missing_snap: bool,
+    ) -> dict[str, WatchlistEntry]:
+        clock = Clock(start_time)
+        db_path = tmp_path / db_name
+        seed_store = StateStore(db_path)
+        seed_store.upsert_quotes([_quote("US.PLTR", 100.0, day1)], received_at=day1)
+        seed_store.close()
+
+        store = StateStore(db_path)
+
+        class _LiveScreenBroker(FakeBroker):
+            async def get_sector_movers(
+                self, limit: int = 8, leaders_per_sector: int = 3, *, pre_market: bool = False
+            ) -> list[SectorMover]:
+                # Simulate an Ingestor poll firing mid-screen (before get_market_snapshots).
+                stale_mid_ts = clock.now + timedelta(seconds=1)
+                store.upsert_quotes(
+                    [_quote("US.AMD", 95.0, stale_mid_ts)], received_at=stale_mid_ts
+                )
+                clock.now += timedelta(seconds=3)
+                return await super().get_sector_movers(
+                    limit=limit, leaders_per_sector=leaders_per_sector, pre_market=pre_market
+                )
+
+            async def get_market_snapshots(self, symbols: Sequence[str]) -> list[MarketSnapshot]:
+                if fail_missing_snap and list(symbols) == ["US.PLTR"]:
+                    raise BrokerTransportError("missing snapshot timeout")
+                return await super().get_market_snapshots(symbols)
+
+        broker = _LiveScreenBroker(cash=1_000_000.0, clock=clock)
+        broker.set_quote(_quote("US.SPY", 600.0, clock.now))
+        broker.set_quote(_quote("US.NVDA", 150.0, clock.now))
+        broker.set_quote(_quote("US.AMD", 140.0, clock.now))
+        broker.set_quote(_quote("US.PLTR", 130.0, clock.now))
+        broker.set_screened_stocks(
+            [
+                ScreenedStock(
+                    symbol="US.NVDA",
+                    name="NVIDIA",
+                    last_price=150.0,
+                    market_cap=100e9,
+                    change_1d_pct=6.0,
+                    turnover_1d=2e9,
+                    avg_turnover_20d=500e6,
+                ),
+                ScreenedStock(
+                    symbol="US.AMD",
+                    name="AMD",
+                    last_price=140.0,
+                    market_cap=80e9,
+                    change_1d_pct=1.0,
+                    turnover_1d=500e6,
+                    avg_turnover_20d=500e6,
+                ),
+            ]
+        )
+        broker.set_market_snapshots(
+            [
+                MarketSnapshot(
+                    symbol="US.NVDA",
+                    name="NVIDIA",
+                    last_price=150.0,
+                    prev_close=141.0,
+                    open=145.0,
+                    high=151.0,
+                    low=144.0,
+                    volume=5_000_000,
+                    turnover=750e6,
+                    amplitude_pct=4.5,
+                    volume_ratio=3.5,
+                    market_cap=100e9,
+                    pre_price=155.0,
+                    pre_change_pct=9.9,
+                    pre_turnover=30e6,
+                    pre_amplitude_pct=2.0,
+                ),
+                MarketSnapshot(
+                    symbol="US.AMD",
+                    name="AMD",
+                    last_price=140.0,
+                    prev_close=138.0,
+                    open=139.0,
+                    high=141.0,
+                    low=138.0,
+                    volume=2_000_000,
+                    turnover=280e6,
+                    amplitude_pct=2.0,
+                    volume_ratio=1.2,
+                    market_cap=80e9,
+                    pre_price=142.0,
+                    pre_change_pct=2.9,
+                    pre_turnover=10e6,
+                    pre_amplitude_pct=1.5,
+                ),
+                MarketSnapshot(
+                    symbol="US.PLTR",
+                    name="Palantir",
+                    last_price=130.0,
+                    prev_close=125.0,
+                    open=126.0,
+                    high=131.0,
+                    low=125.0,
+                    volume=3_000_000,
+                    turnover=390e6,
+                    amplitude_pct=4.8,
+                    volume_ratio=2.4,
+                    market_cap=70e9,
+                ),
+            ]
+        )
+
+        async def runner(
+            role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]
+        ) -> AgentRun:
+            # Post-snapshot quote arrives while the Shortlist agent runs.
+            clock.now += timedelta(seconds=2)
+            store.upsert_quotes([_quote("US.NVDA", 115.0, clock.now)], received_at=clock.now)
+            submit = next(t for t in tools if t.name == SUBMIT_WATCHLIST)
+            reply = await submit.handler(
+                {
+                    "entries": [
+                        {
+                            "symbol": "US.NVDA",
+                            "thesis": "Leader.",
+                            "watch_levels": [156.0],
+                            "stop_price": 122.0,
+                            "screen_score": 0.95,
+                        },
+                        {
+                            "symbol": "US.AMD",
+                            "thesis": "Outside top-1 shortlist_candidates.",
+                            "watch_levels": [145.0],
+                            "stop_price": 130.0,
+                            "screen_score": 0.90,
+                        },
+                        {
+                            "symbol": "US.PLTR",
+                            "thesis": "Off-universe mover.",
+                            "watch_levels": [132.0],
+                            "stop_price": 122.0,
+                            "screen_score": 0.85,
+                        },
+                    ]
+                }
+            )
+            assert not reply.get("is_error"), reply
+            return AgentRun(num_turns=1, credits=0.02, duration_s=0.4)
+
+        ingestor = Ingestor(
+            broker,
+            store,
+            ("US.NVDA",),
+            IngestionConfig(quote_every_s=0.0, account_every_s=0.0),
+            clock=clock,
+            regime_symbols=("US.SPY",),
+        )
+        core = DroverCore.build(
+            store=store,
+            broker=broker,
+            ingestor=ingestor,
+            decision_runner=runner,
+            clock=clock,
+            enable_discovery=True,
+            screener_config=ScreenerConfig(
+                shortlist_candidates=1,
+                min_watchlist_size=3,
+                max_watchlist_size=3,
+            ),
+        )
+        await core.startup()
+        store.consume_triggers(
+            [t.trigger_id for t in store.pending_triggers() if t.trigger_id is not None]
+        )
+        store.add_trigger(
+            PendingTrigger(type=TriggerType.SCREEN, ts=clock.now, details={"phase": phase})
+        )
+        assert await core.scheduler.step_once() is True
+        result = {e.symbol: e for e in store.watchlist()}
+        store.close()
+        return result
+
+    post_res = await _run_case(
+        "post_fresh.db", phase="post_open", start_time=t0, fail_missing_snap=False
+    )
+    assert post_res["US.NVDA"].stop_price is None
+    assert post_res["US.AMD"].stop_price == pytest.approx(130.0)
+    assert post_res["US.PLTR"].stop_price == pytest.approx(122.0)
+
+    fallback_res = await _run_case(
+        "post_snap_err.db", phase="post_open", start_time=t0, fail_missing_snap=True
+    )
+    assert fallback_res["US.PLTR"].stop_price == pytest.approx(122.0)
+
+    pre_res = await _run_case(
+        "pre_open.db", phase="pre_open", start_time=T_PREOPEN, fail_missing_snap=False
+    )
+    assert pre_res["US.NVDA"].stop_price == pytest.approx(122.0)
+
+
+async def test_regular_post_open_unrestricted_on_stale_watchlist_then_capped_when_fresh(
+    tmp_path: Path,
+) -> None:
+    day1 = datetime(2026, 11, 16, 14, 0, tzinfo=UTC)
+    day2_1010 = datetime(2026, 11, 17, 15, 10, tzinfo=UTC)  # 10:10 ET (regular post_open)
+    clock = Clock(day2_1010)
+    db_path = tmp_path / "regular_post_open.db"
+
+    seed_store = StateStore(db_path)
+    seed_store.replace_watchlist(
+        [
+            WatchlistEntry(
+                symbol=f"US.OLD{i}",
+                thesis=f"Day 1 pick OLD{i}.",
+                watch_levels=(105.0,),
+                screen_score=0.90 - i * 0.02,
+            )
+            for i in range(4)
+        ],
+        updated_at=day1,
+    )
+    seed_store.close()
+
+    all_syms = [*(f"US.NEW{i}" for i in range(4)), *(f"US.LATE{i}" for i in range(4))]
+    broker = FakeBroker(cash=1_000_000.0, clock=clock)
+    broker.set_quote(_quote("US.SPY", 600.0, clock.now))
+    for sym in all_syms:
+        broker.set_quote(_quote(sym, 120.0, clock.now))
+    broker.set_screened_stocks(
+        [
+            ScreenedStock(
+                symbol=sym,
+                name=sym.removeprefix("US."),
+                last_price=120.0,
+                market_cap=80e9,
+                change_1d_pct=3.0,
+                turnover_1d=1e9,
+                avg_turnover_20d=500e6,
+            )
+            for sym in all_syms
+        ]
+    )
+
+    shortlist_prompts: list[str] = []
+    submitted_batches = [
+        [f"US.NEW{i}" for i in range(4)],
+        [f"US.LATE{i}" for i in range(4)],
+    ]
+
+    async def runner(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]) -> AgentRun:
+        shortlist_prompts.append(prompt)
+        picks = submitted_batches[len(shortlist_prompts) - 1]
+        submit = next(t for t in tools if t.name == SUBMIT_WATCHLIST)
+        reply = await submit.handler(
+            {
+                "entries": [
+                    {
+                        "symbol": sym,
+                        "thesis": f"Post-open candidate {sym}.",
+                        "watch_levels": [125.0],
+                        "stop_price": 112.0,
+                        "screen_score": 0.95 - i * 0.02,
+                    }
+                    for i, sym in enumerate(picks)
+                ]
+            }
+        )
+        assert not reply.get("is_error"), reply
+        return AgentRun(num_turns=1, credits=0.02, duration_s=0.3)
+
+    store = StateStore(db_path)
+    ingestor = Ingestor(
+        broker,
+        store,
+        ("US.DUMMY",),
+        IngestionConfig(quote_every_s=0.0, account_every_s=0.0),
+        clock=clock,
+        regime_symbols=("US.SPY",),
+    )
+    core = DroverCore.build(
+        store=store,
+        broker=broker,
+        ingestor=ingestor,
+        decision_runner=runner,
+        clock=clock,
+        enable_discovery=True,
+        screener_config=ScreenerConfig(
+            min_watchlist_size=4,
+            max_watchlist_size=4,
+            max_post_open_replacements=1,
+        ),
+    )
+    await core.startup()
+    await core.step()  # Enqueues and processes regular screen_post_open (Day-1 watchlist is stale)
+
+    assert len(shortlist_prompts) == 1
+    assert "Run: SCREEN:POST_OPEN_BOOTSTRAP" in shortlist_prompts[0]
+    assert "BOOTSTRAP RULE:" in shortlist_prompts[0]
+    first_syms = {w.symbol for w in store.watchlist()}
+    assert first_syms == {f"US.NEW{i}" for i in range(4)}
+    assert store.watchlist_updated_at() == day2_1010
+
+    # Second regular post_open run on the same NY day must respect max_post_open_replacements=1.
+    clock.now = day2_1010 + timedelta(minutes=5)
+    store.add_trigger(
+        PendingTrigger(type=TriggerType.SCREEN, ts=clock.now, details={"phase": "post_open"})
+    )
+    assert await core.scheduler.step_once() is True
+
+    assert len(shortlist_prompts) == 2
+    assert "Run: SCREEN:POST_OPEN at " in shortlist_prompts[1]
+    assert "POST_OPEN RULE:" in shortlist_prompts[1]
+    assert "replace at most 1 flat symbols" in shortlist_prompts[1]
+    second_syms = {w.symbol for w in store.watchlist()}
+    assert len(second_syms & first_syms) == 3
+    assert len(second_syms - first_syms) == 1
     store.close()

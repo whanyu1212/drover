@@ -349,3 +349,31 @@ async def test_pre_open_dormant_stock_does_not_inherit_cash_rvol() -> None:
     assert pre.candidates[0].rvol == pytest.approx(0.05)
     assert pre.candidates[1].rvol == 0.0
     assert pre.candidates[1].move_pct == 0.0
+
+
+def test_reconcile_post_open_bootstrap_allows_unrestricted_flat_replacement() -> None:
+    cfg = ScreenerConfig(
+        min_watchlist_size=4,
+        max_watchlist_size=4,
+        max_post_open_replacements=1,
+    )
+    prior = [_entry("US.HELD", 0.8), *(_entry(f"US.OLD{i}", 0.9 - i * 0.05) for i in range(3))]
+    proposed = [_entry(f"US.NEW{i}", 0.95 - i * 0.02, stop=90.0 if i else 110.0) for i in range(4)]
+
+    reconciled = reconcile_watchlist(
+        proposed,
+        prior_watchlist=prior,
+        pinned_symbols={"US.HELD"},
+        quotes_by_symbol={
+            "US.HELD": 100.0,
+            **{f"US.OLD{i}": 100.0 for i in range(3)},
+            **{f"US.NEW{i}": 100.0 for i in range(4)},
+        },
+        phase="post_open",
+        bootstrap=True,
+        config=cfg,
+    )
+
+    assert {e.symbol for e in reconciled} == {"US.HELD", "US.NEW0", "US.NEW1", "US.NEW2"}
+    new0 = next(e for e in reconciled if e.symbol == "US.NEW0")
+    assert new0.stop_price is None

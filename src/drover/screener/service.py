@@ -3,7 +3,7 @@
 import asyncio
 import contextlib
 import logging
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, Literal
 
@@ -11,6 +11,7 @@ from qoder_agent_sdk import SdkMcpTool
 
 from drover.agent.runtime import AgentRole, AgentRun
 from drover.agent.shortlist import (
+    NEW_YORK,
     build_shortlist_prompt,
     shortlist_role,
     submit_watchlist_tool,
@@ -85,8 +86,11 @@ class DiscoveryService:
             "post_open" if trigger.details.get("phase") == "post_open" else "pre_open"
         )
         quant = await run_quant_screen(self._broker, self._config, phase=phase)
+        snapshots_at = self._clock()
 
         prior_watchlist = await asyncio.to_thread(self._store.watchlist)
+        bootstrap = bool(trigger.details.get("bootstrap"))
+        watchlist_at = await asyncio.to_thread(self._store.watchlist_updated_at)
         positions = await asyncio.to_thread(self._store.positions)
         open_orders = await asyncio.to_thread(self._store.orders, open_only=True)
         cash = await asyncio.to_thread(self._store.cash)
@@ -105,11 +109,16 @@ class DiscoveryService:
         effective_min = min(self._config.min_watchlist_size, max(1, pool_size))
 
         prompt_at = self._clock()
+        unrestricted = bootstrap or (
+            phase == "post_open"
+            and not _watchlist_fresh_today(prior_watchlist, watchlist_at, prompt_at)
+        )
         prompt = build_shortlist_prompt(
             phase=phase,
             at=prompt_at,
             universe_count=quant.universe_count,
             candidates=quant.candidates,
+            bootstrap=unrestricted,
             sector_movers=quant.sector_movers,
             prior_watchlist=prior_watchlist,
             pinned_symbols=pinned_initial,
@@ -179,10 +188,20 @@ class DiscoveryService:
             )
             return []
 
+        reference_prices = await self._resolve_reference_prices(
+            quant_prices=quant.snapshot_prices,
+            candidate_entries=candidate_entries,
+            prior_watchlist=prior_watchlist,
+            pinned_symbols=pinned_initial,
+            phase=phase,
+        )
         final_entries, prior_syms = await self._commit_watchlist(
             candidate_entries,
             quant_candidates=quant.candidates,
             phase=phase,
+            bootstrap=unrestricted,
+            reference_prices=reference_prices,
+            snapshots_at=snapshots_at,
         )
         await self._record_run(
             role=role,
@@ -250,37 +269,87 @@ class DiscoveryService:
             )
         return accepted, rejected, run, started_at, False
 
+    async def _resolve_reference_prices(
+        self,
+        *,
+        quant_prices: Mapping[str, float],
+        candidate_entries: Sequence[WatchlistEntry],
+        prior_watchlist: Sequence[WatchlistEntry],
+        pinned_symbols: Collection[str],
+        phase: Literal["pre_open", "post_open"],
+    ) -> dict[str, float]:
+        prices = dict(quant_prices)
+        missing = sorted(
+            (
+                {e.symbol for e in candidate_entries}
+                | {e.symbol for e in prior_watchlist}
+                | set(pinned_symbols)
+            )
+            - set(prices)
+        )
+        if not missing:
+            return prices
+        try:
+            snapshots = await self._broker.get_market_snapshots(missing)
+        except BrokerAuthError:
+            raise
+        except BrokerError:
+            logger.warning("reference snapshot lookup failed for %s", missing, exc_info=True)
+            return prices
+        for snap in snapshots:
+            if phase == "pre_open" and snap.pre_price is not None and snap.pre_price > 0:
+                prices[snap.symbol] = snap.pre_price
+            elif snap.last_price > 0:
+                prices[snap.symbol] = snap.last_price
+        return prices
+
     async def _commit_watchlist(
         self,
         candidate_entries: Sequence[WatchlistEntry],
         *,
         quant_candidates: Sequence[Any],
         phase: Literal["pre_open", "post_open"],
+        bootstrap: bool = False,
+        reference_prices: Mapping[str, float],
+        snapshots_at: datetime,
     ) -> tuple[list[WatchlistEntry], set[str]]:
         async with self._lock_ctx():
             positions = await asyncio.to_thread(self._store.positions)
             open_orders = await asyncio.to_thread(self._store.orders, open_only=True)
             prior_watchlist = await asyncio.to_thread(self._store.watchlist)
+            watchlist_at = await asyncio.to_thread(self._store.watchlist_updated_at)
             stored_quotes = await asyncio.to_thread(self._store.quotes)
             prior_syms = {entry.symbol for entry in prior_watchlist}
             pinned = {p.symbol for p in positions if p.qty > 0} | {o.symbol for o in open_orders}
+            commit_at = self._clock()
+            commit_ny_date = commit_at.astimezone(NEW_YORK).date()
+            today_stored = [
+                q for q in stored_quotes if q.ts.astimezone(NEW_YORK).date() == commit_ny_date
+            ]
             if phase == "pre_open":
-                quotes_by_symbol = {q.symbol: q.last_price for q in stored_quotes}
-                quotes_by_symbol.update({c.symbol: c.last_price for c in quant_candidates})
+                quotes_by_symbol = {q.symbol: q.last_price for q in today_stored}
+                quotes_by_symbol.update(reference_prices)
             else:
-                quotes_by_symbol = {c.symbol: c.last_price for c in quant_candidates}
-                quotes_by_symbol.update({q.symbol: q.last_price for q in stored_quotes})
+                quotes_by_symbol = {q.symbol: q.last_price for q in today_stored}
+                quotes_by_symbol.update(reference_prices)
+                quotes_by_symbol.update(
+                    {q.symbol: q.last_price for q in today_stored if q.ts >= snapshots_at}
+                )
 
+            effective_bootstrap = bootstrap or (
+                phase == "post_open"
+                and not _watchlist_fresh_today(prior_watchlist, watchlist_at, commit_at)
+            )
             final_entries = reconcile_watchlist(
                 candidate_entries,
                 prior_watchlist=prior_watchlist,
                 pinned_symbols=pinned,
                 quotes_by_symbol=quotes_by_symbol,
                 phase=phase,
+                bootstrap=effective_bootstrap,
                 config=self._config,
                 fallback_candidates=quant_candidates,
             )
-            commit_at = self._clock()
             await asyncio.to_thread(
                 self._store.replace_watchlist, final_entries, updated_at=commit_at
             )
@@ -362,3 +431,15 @@ class DiscoveryService:
         if quotes:
             await self._detector.prime_quotes(quotes, tradable)
         await self._detector.prime_news(added_syms, at=self._clock())
+
+
+def _watchlist_fresh_today(
+    watchlist: Sequence[WatchlistEntry],
+    updated_at: datetime | None,
+    at: datetime,
+) -> bool:
+    return (
+        bool(watchlist)
+        and updated_at is not None
+        and updated_at.astimezone(NEW_YORK).date() == at.astimezone(NEW_YORK).date()
+    )

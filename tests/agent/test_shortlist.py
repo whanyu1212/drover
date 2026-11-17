@@ -188,3 +188,32 @@ def test_build_shortlist_prompt_renders_candidates_sectors_and_pins() -> None:
     assert "Initial Jobless Claims" in prompt
     assert "Semiconductors (US.SEMI): +2.20%" in prompt
     assert "US.NVDA (NVIDIA): last $156.14 (+3.45%)" in prompt
+
+
+def test_build_shortlist_prompt_renders_bootstrap_mode() -> None:
+    prompt = build_shortlist_prompt(
+        phase="post_open",
+        at=OPEN_0845,
+        universe_count=100,
+        bootstrap=True,
+        candidates=[
+            RankedCandidate(
+                symbol="US.NVDA",
+                name="NVIDIA",
+                last_price=156.14,
+                move_pct=3.45,
+                change_20d_pct=12.5,
+                rvol=2.8,
+                range_pct=4.1,
+                avg_turnover_20d=40e9,
+                market_cap=3.76e12,
+                screen_score=0.92,
+                seed_watch_levels=(159.0,),
+                seed_stop_price=151.0,
+            )
+        ],
+    )
+
+    assert "Run: SCREEN:POST_OPEN_BOOTSTRAP" in prompt
+    assert "BOOTSTRAP RULE:" in prompt
+    assert "replace at most" not in prompt
