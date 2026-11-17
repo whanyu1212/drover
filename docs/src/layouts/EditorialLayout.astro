@@ -25,7 +25,7 @@ const { title, active, toc, prev, next } = Astro.props;
 const dashboardUrl = import.meta.env.PUBLIC_DASHBOARD_URL || 'https://drover-web.vercel.app';
 
 const chapters = [
-  { id: 'architecture', label: '01 Architecture', href: withBase('') },
+  { id: 'architecture', label: '01 Architecture', href: withBase('architecture/') },
   { id: 'risk', label: '02 Risk & Execution', href: withBase('risk-and-execution/') },
   { id: 'operations', label: '03 Operations & Replay', href: withBase('operations/') },
 ] as const;
@@ -66,7 +66,7 @@ const chapters = [
               </svg>
               <span class="ed-brand-name">drover</span>
             </a>
-            <span class="ed-badge">Design Spec · v1.0</span>
+            <span class="ed-badge">Design Spec · v1.1</span>
           </div>
 
           <div class="ed-mast-controls">
@@ -83,6 +83,7 @@ const chapters = [
 
         <div class="ed-nav-row">
           <nav class="ed-nav" aria-label="Specification chapters">
+            <a href={withBase('')} class="ed-nav-link">← Presentation</a>
             {chapters.map((ch) => (
               <a href={ch.href} class="ed-nav-link" aria-current={active === ch.id ? 'page' : undefined}>
                 {ch.label}
@@ -134,7 +135,7 @@ const chapters = [
 
     <footer class="ed-footer">
       <div class="ed-container ed-footer-inner">
-        <span>drover · Plan-driven mediated paper trading architecture (v1.0)</span>
+        <span>drover · Design reference · v1.1</span>
         <span class="ed-mono">GitHub Pages Docs · Paper &amp; Night Editions</span>
       </div>
     </footer>

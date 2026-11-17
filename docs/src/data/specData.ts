@@ -1,4 +1,4 @@
-/** Structured technical specification fixtures sourced from AI Trading Agent Design Spec.md (v1.0). */
+/** Design specification v1.1: implementation baseline reviewed 17 Nov 2026 at 9eb2c88. Planned requirements are not implementation claims. */
 
 export interface InvariantCard {
   num: string;
@@ -75,7 +75,7 @@ export const ARCHITECTURAL_INVARIANTS: readonly InvariantCard[] = [
   {
     num: '02',
     title: 'Mediated context, zero credential exposure',
-    body: 'The agent subprocess mounts only Drover’s in-process MCP server (drover), never mcp.moomoo.com. OAuth tokens never enter agent env, HTML news is stripped in code, and replay runs with zero lookahead.',
+    body: 'The agent subprocess mounts only Drover’s in-process MCP server (drover), never mcp.moomoo.com. OAuth tokens never enter agent env, HTML news is stripped in code. Zero-lookahead replay is a planned requirement, not yet implemented.',
   },
   {
     num: '03',
@@ -93,14 +93,14 @@ export const THREE_LANES: readonly LaneSpec[] = [
   {
     lane: 'Lane 0 · Fast Reflexes',
     runs: 'Pure Python on every quote (5s) and account poll (15s)',
-    budget: '< 10 ms · 0 credits',
+    budget: '0 LLM credits · latency unmeasured',
     responsibility: 'Reconciles fills, evaluates NORMAL / DEFENSIVE / HALTED state machine, fires stop_price & take_profit exits, steps limit order convergence.',
   },
   {
     lane: 'Lane 1 · Portfolio Runs',
     runs: 'Qoder SDK (scheduled or risk-escalated)',
     budget: '75s timeout · 12 turns',
-    responsibility: 'Runs 08:45 & 10:05 ET SCREEN, 09:35 & 15:45 ET PORTFOLIO_REVIEW (overnight gate), and RISK_REVIEW on DEFENSIVE entry.',
+    responsibility: 'Implemented: 09:35 & 15:45 ET PORTFOLIO_REVIEW and DEFENSIVE RISK_REVIEW. Planned: 08:45 & 10:05 ET SCREEN; no handler is wired into run_core.py.',
   },
   {
     lane: 'Lane 2 · Symbol Mailbox',
@@ -117,19 +117,19 @@ export const TRIGGER_CATALOGUE: readonly TriggerSpec[] = [
   { trigger: 'NEWS', lane: 'Lane 2 (med)', condition: 'Unseen headline on held or watched symbol', purpose: 'Assess catalyst impact before or during a move' },
   { trigger: 'VOL_SPIKE', lane: 'Lane 2 (med)', condition: 'Bar volume/range exceeds k× rolling 20-bar baseline', purpose: 'Catch unscheduled momentum or institutional flow' },
   { trigger: 'BAR_CLOSE', lane: 'Lane 2 (low)', condition: '15m bar closes outside quiet dead-band', purpose: 'Routine check; quiet bars skip wake-up to save credits' },
-  { trigger: 'SCREEN', lane: 'Lane 1', condition: '08:45 ET (pre-open) and 10:05 ET (post-open)', purpose: 'Rank universe after macro prints and opening rotation' },
+  { trigger: 'SCREEN (planned)', lane: 'Lane 1', condition: '08:45 ET (pre-open) and 10:05 ET (post-open)', purpose: 'Rank universe after macro prints and opening rotation' },
   { trigger: 'PORTFOLIO_REVIEW', lane: 'Lane 1', condition: '09:35 ET (open) and 15:45 ET (pre-close gate)', purpose: 'Review full book; enforce mandatory overnight hold gate' },
   { trigger: 'RISK_REVIEW', lane: 'Lane 1', condition: 'Portfolio transitions into DEFENSIVE mode', purpose: 'Selectively trim weakest theses before hard halt' },
 ];
 
 export const SESSION_CADENCE: readonly CadenceStep[] = [
-  { time: '08:45 ET', event: 'SCREEN (pre-open)', action: 'Absorb 08:30 macro releases (CPI/NFP/Claims), build watchlist, seed initial watch_levels' },
-  { time: '09:30 ET', event: 'SESSION_OPEN', action: 'Enable Lane 0 tick-level virtual stops, order convergence, and intraday trigger detection' },
+  { time: '08:45 ET', event: 'SCREEN (pre-open, planned)', action: 'Absorb 08:30 macro releases (CPI/NFP/Claims), build watchlist, seed initial watch_levels' },
+  { time: '09:30 ET', event: 'SESSION_OPEN', action: 'Enable Lane 0 poll-driven virtual stops, order convergence, and intraday trigger detection' },
   { time: '09:35 ET', event: 'PORTFOLIO_REVIEW', action: 'Re-evaluate overnight holdings once opening auction volatility clears' },
-  { time: '10:05 ET', event: 'SCREEN (post-open)', action: 'Re-rank on cash-session volume; rotate up to 4 flat picks for opening-range leaders' },
+  { time: '10:05 ET', event: 'SCREEN (post-open, planned)', action: 'Re-rank on cash-session volume; rotate up to 4 flat picks for opening-range leaders' },
   { time: '09:30–15:45', event: 'Intraday loop', action: 'Lane 0 polls continuously; Lane 2 evaluates coalesced symbol triggers' },
   { time: '15:45 ET', event: 'PORTFOLIO_REVIEW', action: 'Overnight gate: positions lacking hold_overnight=True + valid stop_price flip to EXIT' },
-  { time: '16:00 ET', event: 'SESSION_CLOSE', action: 'Cancel leftover working orders, snapshot equity, emit daily drift & attribution report' },
+  { time: '16:00 ET', event: 'SESSION_CLOSE', action: 'Implemented: cancel/reconcile working orders, snapshot equity, refresh daily bars. Planned: daily drift & attribution report' },
 ];
 
 export const PLAN_CONTRACT_SNIPPET = `class PlanUpdate(BaseModel):
@@ -148,23 +148,23 @@ export const PLAN_CONTRACT_SNIPPET = `class PlanUpdate(BaseModel):
     reason: str`;
 
 export const ROLE_TOOLSETS: readonly McpToolSpec[] = [
-  { tool: 'get_market_context(symbols, interval, count)', decision: 'Yes (<=100 bars)', shortlist: 'Yes', backend: 'StateStore SQLite cache first, BrokerAdapter fallback' },
+  { tool: 'get_market_context(symbols, interval, count)', decision: 'Yes (<=100 bars)', shortlist: 'Planned', backend: 'StateStore SQLite cache first, BrokerAdapter fallback' },
   { tool: 'get_order_book(symbol)', decision: 'Yes (top 5 + bps)', shortlist: 'No', backend: 'BrokerAdapter (quote_order_book)' },
-  { tool: 'get_news_digest(symbol, limit=5)', decision: 'Yes', shortlist: 'Yes', backend: 'BrokerAdapter (news_search), HTML-stripped, 5-min cache' },
-  { tool: 'get_fundamentals_digest(symbol)', decision: 'Yes', shortlist: 'Yes', backend: 'Consensus, target price, P/E, short interest, earnings' },
-  { tool: 'get_macro_calendar()', decision: 'Yes', shortlist: 'Yes', backend: 'quote_economic_calendar_hot + quote_market_state' },
-  { tool: 'screen_market(filters)', decision: 'No', shortlist: 'Yes', backend: 'BrokerAdapter (quote_stock_screen)' },
-  { tool: 'get_sector_movers()', decision: 'No', shortlist: 'Yes', backend: 'quote_plate_list + quote_plate_stock' },
-  { tool: 'run_backtest(symbol, preset)', decision: 'No', shortlist: 'Yes', backend: 'Local 15m/1d bar harness (zero credits)' },
+  { tool: 'get_news_digest(symbol, limit=5)', decision: 'Yes', shortlist: 'Planned', backend: 'BrokerAdapter (news_search), HTML-stripped, 5-min cache' },
+  { tool: 'get_fundamentals_digest(symbol)', decision: 'Yes', shortlist: 'Planned', backend: 'Consensus, target price, P/E and market cap; short-interest/earnings expansion planned' },
+  { tool: 'get_macro_calendar()', decision: 'Yes', shortlist: 'Planned', backend: 'Economic calendar adapter; session calendar handled separately' },
+  { tool: 'screen_market(filters)', decision: 'No', shortlist: 'Planned', backend: 'BrokerAdapter (quote_stock_screen)' },
+  { tool: 'get_sector_movers()', decision: 'No', shortlist: 'Planned', backend: 'quote_plate_list + quote_plate_stock' },
+  { tool: 'run_backtest(symbol, preset)', decision: 'No', shortlist: 'Planned', backend: 'Local 15m/1d bar harness (zero credits)' },
   { tool: 'submit_plan(...)', decision: 'Sole output', shortlist: 'No', backend: 'Pydantic PlanUpdate validator → Risk Engine' },
-  { tool: 'submit_watchlist(...)', decision: 'No', shortlist: 'Sole output', backend: 'Pydantic WatchlistSubmission → StateStore' },
+  { tool: 'submit_watchlist(...)', decision: 'No', shortlist: 'Planned output', backend: 'Pydantic WatchlistSubmission → StateStore' },
 ];
 
 export const RISK_STATES: readonly RiskStateSpec[] = [
   {
     mode: 'NORMAL',
     tone: 'up',
-    trigger: 'Session start · Day P&L > −2.0% and Drawdown > −2.5%',
+    trigger: 'Initial mode when loss thresholds are not breached; modes only escalate within the NY date',
     behaviour: 'Approves entries and weight adds within dynamic 15% single-name and 100% unlevered gross exposure caps.',
     details: [
       'New TARGET entries & adds allowed inside single-name cap',
@@ -187,11 +187,11 @@ export const RISK_STATES: readonly RiskStateSpec[] = [
     mode: 'HALTED',
     tone: 'down',
     trigger: 'Day P&L ≤ −3.5%, kill switch file, or unrecoverable broker 4xx auth loss',
-    behaviour: 'Cancels all open orders immediately, flattens open positions via marketable limits if reachable, and locks out new orders for the session.',
+    behaviour: 'Records HALTED, cancels non-halt working orders and attempts marketable-limit flattening during regular hours. Fills are not guaranteed; current rate and attempt caps can delay or prevent completion.',
     details: [
-      'Immediate cancel-all across resting working orders',
+      'Regular-session cancellation and reconciliation of non-halt working orders',
       'Marketable limit flatten on remaining long exposure',
-      'Requires next session reset or explicit owner intervention',
+      'Resets on NY date change or explicit owner reset; an active kill switch reasserts HALTED',
     ],
   },
 ];
@@ -200,7 +200,7 @@ export const VALIDATION_RULES: readonly ValidationRule[] = [
   { rule: 'Tradable symbols', defaultVal: 'Active watchlist + holdings', enforcement: 'Off-list PlanUpdate rejected & logged' },
   { rule: 'Long-only cash equity', defaultVal: '0 ≤ w ≤ 15% · gross ≤ 100%', enforcement: 'Oversized weights clamped down proportionally, logged' },
   { rule: 'Mandatory stop on exposure', defaultVal: 'stop_price < ref (≤ 5%)', enforcement: 'Missing/wide stops clamped to max stop distance' },
-  { rule: 'Asymmetric no-trade band', defaultVal: '1.5% on risk increases only', enforcement: 'Small adds skipped; trims & EXIT always pass' },
+  { rule: 'Asymmetric no-trade band', defaultVal: '1.5% on risk increases only', enforcement: 'Small adds skipped; reductions bypass this band, not all other gates' },
   { rule: 'Asymmetric min hold', defaultVal: '20 min discretionary flips', enforcement: 'Exempts STOP_EXIT, DEFENSIVE/HALTED, and RISK_REVIEW' },
   { rule: 'Order rate & sanity collar', defaultVal: '5/min · 60/day · ±1.0% last', enforcement: 'Hard pre-trade gate in Executor before broker call' },
 ];
@@ -208,7 +208,7 @@ export const VALIDATION_RULES: readonly ValidationRule[] = [
 export const SESSION_WALKTHROUGH: readonly WalkthroughStep[] = [
   {
     time: '08:45 ET',
-    title: 'Morning discovery (Lane 1 · SCREEN)',
+    title: 'Planned morning discovery (Lane 1 · SCREEN)',
     summary: 'Quant ranker narrows ~1,000 liquid US stocks to top 25. Shortlist Agent checks macro calendar, news digest, and run_backtest(), then seeds US.NVDA flat with watch_levels=[142.00, 137.50]. Zero orders sent.',
   },
   {
@@ -229,12 +229,12 @@ export const SESSION_WALKTHROUGH: readonly WalkthroughStep[] = [
   {
     time: '14:20 ET',
     title: 'Fast reversal & DEFENSIVE protection',
-    summary: 'If NVDA ticks to $143.40, Lane 0 cancels resting orders and fires an IMMEDIATE exit in <10 ms without waiting for an LLM. If session P&L hits −2.1%, DEFENSIVE blocks new buys and wakes Lane 1 RISK_REVIEW.',
+    summary: 'If NVDA ticks to $143.40, Lane 0 detects the stop on a subsequent poll and attempts an IMMEDIATE exit without waiting for an LLM; detection, broker and fill latency are separate. If session P&L hits −2.1%, DEFENSIVE blocks new buys and wakes Lane 1 RISK_REVIEW.',
   },
   {
     time: '15:45 ET',
     title: 'Pre-close overnight gate (Lane 1)',
-    summary: 'Every holding is reviewed 15 minutes before the bell; any position lacking hold_overnight=True and a valid stop_price flips automatically to EXIT and flattens before 16:00 ET.',
+    summary: 'Every holding is reviewed 15 minutes before the bell; any position lacking hold_overnight=True and a valid stop_price flips automatically to EXIT; confirmed flattening before close is an acceptance target, not a guaranteed fill.',
   },
 ];
 
@@ -272,12 +272,12 @@ export const EMPIRICAL_PROBES: readonly EmpiricalProbe[] = [
 ];
 
 export const MODULE_MAP: readonly ModuleStatusRow[] = [
-  { pkg: 'drover.core', role: 'StateStore (SQLite WAL), two-tier ingestion, trigger detector, 3-lane scheduler', status: 'built · v1.0', tone: 'up' },
-  { pkg: 'drover.broker', role: 'BrokerAdapter protocol, guarded moomoo MCP client, PKCE OAuth, FakeBroker', status: 'built', tone: 'up' },
-  { pkg: 'drover.agent', role: 'Qoder SDK runtime sandbox, mediated drover MCP tools, PlanUpdate loop', status: 'built · mediated', tone: 'up' },
-  { pkg: 'drover.risk', role: 'Graduated NORMAL / DEFENSIVE / HALTED machine, weight clamping, hysteresis', status: 'built', tone: 'up' },
-  { pkg: 'drover.execution', role: 'Urgency-aware limit convergence, ref-idempotent retries, Lane 0 virtual stops', status: 'built', tone: 'up' },
+  { pkg: 'drover.core', role: 'StateStore (SQLite WAL), two-tier ingestion, trigger detector, 3-lane scheduler', status: 'implemented · local tests', tone: 'up' },
+  { pkg: 'drover.broker', role: 'BrokerAdapter protocol, guarded moomoo MCP client, PKCE OAuth, FakeBroker', status: 'implemented · local tests', tone: 'up' },
+  { pkg: 'drover.agent', role: 'Qoder SDK runtime sandbox, mediated drover MCP tools, PlanUpdate loop', status: 'decision role implemented', tone: 'up' },
+  { pkg: 'drover.risk', role: 'Graduated NORMAL / DEFENSIVE / HALTED machine, weight clamping, hysteresis', status: 'implemented · local tests', tone: 'up' },
+  { pkg: 'drover.execution', role: 'Urgency-aware limit convergence, ref-idempotent retries, Lane 0 virtual stops', status: 'implemented · local tests', tone: 'up' },
   { pkg: 'drover.screener', role: 'Two-pass US universe filter, quantitative factor ranker, shortlist seeding', status: 'planned', tone: 'muted' },
   { pkg: 'drover.research', role: 'Historical 15m/1d bar backtest harness, ReplayBroker, nightly drift report', status: 'planned', tone: 'muted' },
-  { pkg: 'drover.dashboard', role: 'Read-only FastAPI SSE stream wired into Vercel Quant Terminal & GitHub Pages Docs', status: 'split UI built', tone: 'accent' },
+  { pkg: 'drover.dashboard', role: 'Terminal frontend and SSE client implemented; FastAPI stream and recorded replay planned', status: 'UI only · backend planned', tone: 'accent' },
 ];

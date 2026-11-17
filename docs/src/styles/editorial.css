@@ -15,8 +15,8 @@ html[data-edition="paper"] {
   --ed-ink-rule: #1b1917;
   --ed-fg: #181614;
   --ed-muted: #635d53;
-  --ed-accent: #b45309;
-  --ed-accent-soft: #f7e6d0;
+  --ed-accent: #426148;
+  --ed-accent-soft: #e9ede2;
   --ed-up: #0c6b45;
   --ed-up-soft: #dfefe7;
   --ed-down: #b93126;
@@ -35,8 +35,8 @@ html[data-edition="night"] {
   --ed-ink-rule: #e8e3d9;
   --ed-fg: #efece6;
   --ed-muted: #8e8a82;
-  --ed-accent: #f0a35e;
-  --ed-accent-soft: rgba(240, 163, 94, 0.14);
+  --ed-accent: #b1c6a3;
+  --ed-accent-soft: #1c231d;
   --ed-up: #3ccb84;
   --ed-up-soft: rgba(60, 203, 132, 0.14);
   --ed-down: #f26457;

@@ -12,6 +12,7 @@ const toc = [
   { id: 'risk-machine', label: 'Three-State Risk Machine' },
   { id: 'asymmetric-rules', label: 'Asymmetric Guardrails' },
   { id: 'convergence', label: 'Order Convergence' },
+  { id: 'operating-contract', label: 'Planned Safety Requirements' },
   { id: 'walkthrough', label: '$1M Session Walkthrough' },
 ];
 ---
@@ -20,8 +21,8 @@ const toc = [
   title="Risk & Execution"
   active="risk"
   toc={toc}
-  prev={{ label: 'Chapter 01', title: 'Architecture & Whiteboard', path: '' }}
-  next={{ label: 'Chapter 03', title: 'Sim-to-Live Replay & Operations', path: 'operations/' }}
+  prev={{ label: 'Chapter 01', title: 'Architecture & Whiteboard', path: 'architecture/' }}
+  next={{ label: 'Chapter 03', title: 'Operations & Planned Replay', path: 'operations/' }}
 >
   <header id="mediated-mcp" class="ed-hero">
     <div class="ed-kicker">Chapter 02 · Risk Boundary &amp; Execution</div>
@@ -34,8 +35,9 @@ const toc = [
   <section class="ed-section">
     <h2 class="ed-h2">Role Toolsets on In-Process <span class="ed-mono">drover</span> MCP</h2>
     <p class="ed-p">
-      Python tool handlers strip raw HTML from news payloads, wrap external prose in <span class="ed-mono">&lt;untrusted_market_text&gt;</span> tags, and serve cached SQLite state in milliseconds—hitting moomoo only on depth or fresh news misses.
+      Python tool handlers strip raw HTML from news payloads, wrap external prose in <span class="ed-mono">&lt;untrusted_market_text&gt;</span> tags, and serve cached SQLite context with broker fallback for missing or stale market data, depth, news, fundamentals and calendar reads. Tool latency has not been benchmarked.
     </p>
+    <p class="ed-p">The Decision role and its five read tools are implemented. The Shortlist role, screening, sector-mover, backtest and watchlist-submission tools are planned.</p>
     <div class="ed-ledger">
       <div class="ed-table-wrap">
         <table class="ed-table">
@@ -60,7 +62,7 @@ const toc = [
   <section id="risk-machine" class="ed-section">
     <h2 class="ed-h2">Three-State Portfolio Risk Machine</h2>
     <p class="ed-p">
-      Evaluated on every Lane 0 tick, the graduated state machine avoids dumping the entire portfolio on a minor morning pullback while guaranteeing hard loss ceilings. Inspect each state below:
+      Evaluated on every Lane 0 tick, the graduated state machine avoids dumping the entire portfolio on a minor morning pullback with deterministic escalation thresholds. Polling delays, gaps, outages and unfilled orders mean these thresholds do not guarantee a maximum realised loss. Inspect each state below:
     </p>
 
     <div class="ed-card">
@@ -97,7 +99,7 @@ const toc = [
   <section id="asymmetric-rules" class="ed-section">
     <h2 class="ed-h2">Deterministic Plan Validation &amp; Asymmetric Rules</h2>
     <p class="ed-p">
-      Anti-churn protections apply strictly to <strong>risk increases</strong>; defensive trims, stop exits, and <span class="ed-mono">DEFENSIVE</span> reductions always pass immediately.
+      The no-trade band suppresses small risk increases. Minimum-hold rules can still reject discretionary exits; stop and risk-driven exits bypass that hold rule. Approval does not bypass broker availability, order-rate limits or fill constraints.
     </p>
     <div class="ed-ledger">
       <div class="ed-table-wrap">
@@ -144,8 +146,41 @@ const toc = [
     </div>
   </section>
 
+  <section id="operating-contract" class="ed-section">
+    <h2 class="ed-h2">Planned Safety Requirements &amp; Acceptance Gates</h2>
+    <p class="ed-p">The following are proposed release requirements, not current guarantees. Values must be versioned in configuration and validated in supervised paper sessions before unattended operation.</p>
+    <div class="ed-steps">
+      <div class="ed-card">
+        <h3 class="ed-serif">Data freshness</h3>
+        <p class="ed-p"><strong>Current:</strong> Risk and execution can use cached quotes without an age gate.</p>
+        <p class="ed-p"><strong>Planned requirement &amp; evidence:</strong> Initial proposed limits: quote age ≤15s and account sync age ≤45s for risk increases. Record source and receipt times. On expiry, block adds, cancel outstanding buys when reachable, and flag degraded operation. Resume only after a complete account reconciliation and fresh quotes. Test partial-symbol outages and recovery.</p>
+      </div>
+      <div class="ed-card">
+        <h3 class="ed-serif">Emergency reductions</h3>
+        <p class="ed-p"><strong>Current:</strong> EXIT is prioritized but shares order-rate and attempt caps.</p>
+        <p class="ed-p"><strong>Planned requirement &amp; evidence:</strong> Reserve capacity for emergency reductions; exhausted discretionary budgets must not silently strand exposure. Respect hard broker limits, reconcile ambiguous outcomes before retrying, persist residual exposure, and alert on blocked exits. Test cap exhaustion, partial fills and unavailable quotes; stale prices must never be represented as fresh executable prices.</p>
+      </div>
+      <div class="ed-card">
+        <h3 class="ed-serif">Latency</h3>
+        <p class="ed-p"><strong>Current:</strong> Nominal quote/account polls are 5s/15s. Lane 0 awaits network calls; no end-to-end latency bound is measured.</p>
+        <p class="ed-p"><strong>Planned requirement &amp; evidence:</strong> Measure quote age, detection delay, pure decision compute, submit/acknowledgement and fill separately, including p50/p95/p99 and outages. &lt;10ms is only a proposed local computation target. Set acknowledgement and alert thresholds from retained paper-session measurements.</p>
+      </div>
+      <div class="ed-card">
+        <h3 class="ed-serif">Session calendar</h3>
+        <p class="ed-p"><strong>Current:</strong> 2026 holiday list; fixed 09:30–16:00 session and 15:45 gate.</p>
+        <p class="ed-p"><strong>Planned requirement &amp; evidence:</strong> Use versioned exchange sessions including early closes and DST; derive the gate as close minus 15 minutes. Reject unsupported calendar dates. Test holidays, early closes, year rollover and restart across boundaries.</p>
+      </div>
+      <div class="ed-card">
+        <h3 class="ed-serif">Overnight and restart</h3>
+        <p class="ed-p"><strong>Current:</strong> Hold approval is a persisted boolean. Stops run only during regular-session processing while the core is available.</p>
+        <p class="ed-p"><strong>Planned requirement &amp; evidence:</strong> Scope overnight approval to a session and require renewal before the next close. Document gap exposure and unavailable-process behavior. After restart, reconcile broker orders/positions before new exposure; test stale approvals and late fills. Never describe virtual stops as broker-resident protection.</p>
+      </div>
+    </div>
+  </section>
+
   <section id="walkthrough" class="ed-section">
-    <h2 class="ed-h2">End-to-End Session Walkthrough (<span class="ed-mono">$1,000,000</span> Book)</h2>
+    <h2 class="ed-h2">Illustrative Target Session (<span class="ed-mono">$1,000,000</span> Book)</h2>
+    <p class="ed-p">This example combines implemented execution behavior with planned discovery. It is not a recorded session or performance result; quantities, prices and timing are illustrative.</p>
     <ol class="ed-steps">
       {SESSION_WALKTHROUGH.map((step) => (
         <li class="ed-step-item">
