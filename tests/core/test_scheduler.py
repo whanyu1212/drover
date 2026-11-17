@@ -9,12 +9,13 @@ from qoder_agent_sdk import SdkMcpTool
 
 from drover.agent.decision import SUBMIT_PLAN
 from drover.agent.runtime import AgentRole, AgentRun, ToolCall, drover_tool
-from drover.broker.base import BrokerAuthError, BrokerTransportError
+from drover.broker.base import BrokerApiError, BrokerAuthError, BrokerTransportError
 from drover.broker.fake import FakeBroker
 from drover.core.ingestion import IngestionConfig, Ingestor, TickUpdate
 from drover.core.models import (
     Bar,
     BarInterval,
+    CashBalance,
     OrderRequest,
     OrderSide,
     PendingTrigger,
@@ -1777,3 +1778,265 @@ async def test_core_run_contains_runner_error_while_lane0_keeps_running(tmp_path
         await asyncio.wait_for(core2.run(stop2), timeout=5.0)
     risk_after = store.risk_state()
     assert risk_after is not None and risk_after.mode is PortfolioRiskMode.HALTED
+
+
+async def test_account_poll_serializes_with_executor_reconciliation(tmp_path: Path) -> None:
+    """Ingestor.poll_account shares execution_lock with OrderExecutor reconciliation."""
+    clock = Clock(T_OPEN_1012)
+
+    class PausingCashBroker(FakeBroker):
+        def __init__(self) -> None:
+            super().__init__(cash=1_000_000.0, clock=clock)
+            self.pause_entered: asyncio.Event | None = None
+            self.pause_release: asyncio.Event | None = None
+            self.fill_on_cancel_order_id: str | None = None
+
+        async def cancel_order(self, order_id: str) -> None:
+            if order_id == self.fill_on_cancel_order_id:
+                self.fill_on_cancel_order_id = None
+                self.fill(order_id, 100, 141.0)
+                raise BrokerApiError("sim_trade_cancel_order", 1, "order already filled")
+            await super().cancel_order(order_id)
+
+        async def get_cash(self) -> CashBalance:
+            if self.pause_entered is not None and self.pause_release is not None:
+                entered, release = self.pause_entered, self.pause_release
+                self.pause_entered = None
+                self.pause_release = None
+                entered.set()
+                await release.wait()
+            return await super().get_cash()
+
+    async def noop_runner(
+        role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]
+    ) -> AgentRun:
+        return AgentRun()
+
+    broker = PausingCashBroker()
+    broker.set_quote(_quote("US.SPY", 600.0, clock.now))
+    broker.set_quote(_quote("US.NVDA", 141.0, clock.now))
+    store = StateStore(tmp_path / "sync_lock.db")
+    ingestor = Ingestor(
+        broker,
+        store,
+        ("US.NVDA",),
+        IngestionConfig(quote_every_s=0.0, account_every_s=0.0, daily_backfill_bars=0),
+        clock=clock,
+        regime_symbols=("US.SPY",),
+    )
+    core = DroverCore.build(
+        store=store,
+        broker=broker,
+        ingestor=ingestor,
+        decision_runner=noop_runner,
+        clock=clock,
+    )
+    await core.startup()
+
+    # Seed a plan and resting BUY order that fills when cancelled during converge().
+    order_id = await broker.place_limit_order(
+        OrderRequest(
+            symbol="US.NVDA", side=OrderSide.BUY, qty=100, limit_price=141.0, ref="plan-9:1"
+        )
+    )
+    await ingestor.poll_account()
+    store.save_plan(
+        PlanUpdate(
+            symbol="US.NVDA",
+            stance=PlanStance.KEEP,
+            stop_price=135.0,
+            confidence=0.8,
+            thesis="Switch to KEEP.",
+            invalidation="Below 135.",
+            reason="Cancel stale buy.",
+        ),
+        approved_weight=None,
+        updated_at=clock.now,
+    )
+
+    # Direction A: executor reconciliation holds execution_lock paused in get_cash(); concurrent
+    # poll_account() must wait for execution_lock rather than reading/writing stale state.
+    conv_entered = asyncio.Event()
+    conv_release = asyncio.Event()
+    broker.fill_on_cancel_order_id = order_id
+    broker.pause_entered = conv_entered
+    broker.pause_release = conv_release
+
+    conv_task = asyncio.create_task(core.scheduler.converge_if_market_open())
+    await conv_entered.wait()
+
+    poll_task = asyncio.create_task(ingestor.poll_account())
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert not poll_task.done()
+
+    conv_release.set()
+    await conv_task
+    await poll_task
+    assert [(p.symbol, p.qty) for p in store.positions()] == [("US.NVDA", 100)]
+
+    # Direction B: poll_account() holds execution_lock paused in get_cash(); concurrent
+    # converge_if_market_open() must wait for execution_lock instead of interleaving.
+    poll_entered = asyncio.Event()
+    poll_release = asyncio.Event()
+    broker.pause_entered = poll_entered
+    broker.pause_release = poll_release
+
+    poll_task2 = asyncio.create_task(ingestor.poll_account())
+    await poll_entered.wait()
+
+    conv_task2 = asyncio.create_task(core.scheduler.converge_if_market_open())
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert not conv_task2.done()
+
+    poll_release.set()
+    await poll_task2
+    await conv_task2
+
+
+async def test_daily_bars_refresh_across_sessions_and_respect_holidays(tmp_path: Path) -> None:
+    """_build_contexts refreshes DAY bars once a new session completes, with error fallback."""
+    clock = Clock(T_OPEN_1012)  # Mon 2026-11-16 10:12 ET
+    prompts: list[str] = []
+
+    class DailySpyBroker(FakeBroker):
+        def __init__(self) -> None:
+            super().__init__(cash=1_000_000.0, clock=clock)
+            self.day_fetches = 0
+            self.day_error: Exception | None = None
+
+        async def get_bars(self, symbol: str, interval: BarInterval, count: int) -> list[Bar]:
+            if interval is BarInterval.DAY:
+                self.day_fetches += 1
+                if self.day_error is not None:
+                    raise self.day_error
+            return await super().get_bars(symbol, interval, count)
+
+    async def runner(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]) -> AgentRun:
+        prompts.append(prompt)
+        await _submit(
+            tools,
+            {
+                "symbol": "US.NVDA",
+                "stance": "KEEP",
+                "confidence": 0.7,
+                "thesis": "Monitor.",
+                "invalidation": "Below 90.",
+                "reason": "Evaluated.",
+            },
+        )
+        return AgentRun(num_turns=1, credits=0.01)
+
+    friday_close = datetime(2026, 11, 13, 21, 0, tzinfo=UTC)  # Fri 16:00 ET
+    daily_through_fri = [
+        Bar(
+            symbol="US.NVDA",
+            interval=BarInterval.DAY,
+            end=friday_close - timedelta(days=64 - i),
+            open=100.0,
+            high=101.0,
+            low=99.0,
+            close=100.0 if i < 60 else 110.0,
+            volume=1_000_000,
+        )
+        for i in range(65)
+    ]
+
+    broker = DailySpyBroker()
+    broker.set_quote(_quote("US.SPY", 600.0, clock.now))
+    broker.set_quote(_quote("US.NVDA", 110.0, clock.now))
+    broker.set_bars("US.NVDA", BarInterval.DAY, daily_through_fri)
+    store = StateStore(tmp_path / "daily_refresh.db")
+    ingestor = Ingestor(
+        broker,
+        store,
+        ("US.NVDA",),
+        IngestionConfig(quote_every_s=0.0, account_every_s=0.0, bar_delay_s=5.0),
+        clock=clock,
+        regime_symbols=("US.SPY",),
+    )
+    core = DroverCore.build(
+        store=store,
+        broker=broker,
+        ingestor=ingestor,
+        decision_runner=runner,
+        trigger_config=TriggerConfig(cooldown_s=0.0),
+        clock=clock,
+    )
+    await core.startup()
+    fetches_after_startup = broker.day_fetches
+
+    # Same Monday session: Friday 2026-11-13 bar is fresh -> zero extra DAY fetches.
+    store.add_trigger(PendingTrigger(type=TriggerType.PRICE_BREAK, symbol="US.NVDA", ts=clock.now))
+    assert await core.scheduler.step_once() is True
+    assert broker.day_fetches == fetches_after_startup
+    assert "20d +10.00%, 60d +10.00%" in prompts[-1]
+
+    # Tuesday 2026-11-17 10:12 ET: Monday bar is expected; transient error preserves cached +10%.
+    clock.now = datetime(2026, 11, 17, 15, 12, tzinfo=UTC)
+    mon_close = datetime(2026, 11, 16, 21, 0, tzinfo=UTC)
+    daily_through_mon = [
+        *daily_through_fri[1:],
+        Bar(
+            symbol="US.NVDA",
+            interval=BarInterval.DAY,
+            end=mon_close,
+            open=110.0,
+            high=126.0,
+            low=109.0,
+            close=125.0,
+            volume=1_500_000,
+        ),
+    ]
+    broker.set_bars("US.NVDA", BarInterval.DAY, daily_through_mon)
+    broker.day_error = BrokerTransportError("kline down")
+    store.add_trigger(PendingTrigger(type=TriggerType.PRICE_BREAK, symbol="US.NVDA", ts=clock.now))
+    assert await core.scheduler.step_once() is True
+    assert "20d +10.00%, 60d +10.00%" in prompts[-1]
+
+    # Error clears -> refreshes DAY bars cleanly into SQLite and updates 20d/60d returns to +25%.
+    broker.day_error = None
+    store.add_trigger(PendingTrigger(type=TriggerType.PRICE_BREAK, symbol="US.NVDA", ts=clock.now))
+    assert await core.scheduler.step_once() is True
+    assert "20d +25.00%, 60d +25.00%" in prompts[-1]
+    assert broker.day_fetches == fetches_after_startup + 2
+
+    # Subsequent Tuesday evaluation stays cached without extra broker DAY calls.
+    clock.now += timedelta(minutes=30)
+    store.add_trigger(PendingTrigger(type=TriggerType.PRICE_BREAK, symbol="US.NVDA", ts=clock.now))
+    assert await core.scheduler.step_once() is True
+    assert broker.day_fetches == fetches_after_startup + 2
+
+    # When broker still lags after market close (16:05 ET), 5m cooldown prevents repeated DAY calls.
+    clock.now = datetime(2026, 11, 17, 21, 5, tzinfo=UTC)
+    store.add_trigger(PendingTrigger(type=TriggerType.PRICE_BREAK, symbol="US.NVDA", ts=clock.now))
+    assert await core.scheduler.step_once() is True
+    assert broker.day_fetches == fetches_after_startup + 3
+    clock.now += timedelta(minutes=2)
+    store.add_trigger(PendingTrigger(type=TriggerType.PRICE_BREAK, symbol="US.NVDA", ts=clock.now))
+    assert await core.scheduler.step_once() is True
+    assert broker.day_fetches == fetches_after_startup + 3
+
+    # Holiday lookback: Friday 2026-11-27 10:00 ET treats Wednesday 2026-11-25 bars as fresh
+    # (skipping Thanksgiving 2026-11-26).
+    wed_close = datetime(2026, 11, 25, 21, 0, tzinfo=UTC)
+    store.upsert_bars(
+        [
+            Bar(
+                symbol="US.NVDA",
+                interval=BarInterval.DAY,
+                end=wed_close,
+                open=125.0,
+                high=130.0,
+                low=124.0,
+                close=128.0,
+                volume=1_200_000,
+            )
+        ],
+        now=wed_close,
+    )
+    clock.now = datetime(2026, 11, 27, 15, 0, tzinfo=UTC)
+    store.add_trigger(PendingTrigger(type=TriggerType.PRICE_BREAK, symbol="US.NVDA", ts=clock.now))
+    assert await core.scheduler.step_once() is True
+    assert broker.day_fetches == fetches_after_startup + 3

@@ -50,6 +50,7 @@ NEW_YORK = ZoneInfo("America/New_York")
 HEARTBEAT_EVERY = timedelta(seconds=60)
 _CONTEXT_INTRADAY_BARS = 52
 _CONTEXT_DAILY_BARS = 65
+_DAILY_REFRESH_COOLDOWN = timedelta(minutes=5)
 
 NYSE_HOLIDAYS_2026: frozenset[date] = frozenset(
     {
@@ -171,6 +172,7 @@ class ThreeLaneScheduler:
         self._retry_backoff_s = retry_backoff_s
         self._max_retry_backoff_s = max_retry_backoff_s
         self._last_symbol_eval: dict[str, datetime] = {}
+        self._last_daily_refresh: dict[str, datetime] = {}
         self._consecutive_failures = 0
         self._retry_not_before: datetime | None = None
 
@@ -383,7 +385,7 @@ class ThreeLaneScheduler:
         if self.in_retry_backoff(at):
             return False
 
-        contexts, pulled_map = await self._build_contexts(reviewed, triggers_by_sym={})
+        contexts, pulled_map = await self._build_contexts(reviewed, triggers_by_sym={}, at=at)
         run_label = f"{lead.type.value}:{phase.upper()}" if phase else lead.type.value
         prompt = await self._render_prompt(
             contexts,
@@ -562,7 +564,7 @@ class ThreeLaneScheduler:
             return await self._retire_if_dropped(symbol, consumed_ids)
 
         contexts, pulled_map = await self._build_contexts(
-            [symbol], triggers_by_sym={symbol: triggers}
+            [symbol], triggers_by_sym={symbol: triggers}, at=at
         )
         pre_close_held = _is_pre_close_window(at) and symbol in held_syms
         prompt = await self._render_prompt(
@@ -628,6 +630,7 @@ class ThreeLaneScheduler:
         symbols: Sequence[str],
         *,
         triggers_by_sym: Mapping[str, Sequence[PendingTrigger]],
+        at: datetime,
     ) -> tuple[list[SymbolContext], dict[str, _PulledSymbol]]:
         watchlist_by_sym = {w.symbol: w for w in await asyncio.to_thread(self._store.watchlist)}
         contexts: list[SymbolContext] = []
@@ -640,8 +643,8 @@ class ThreeLaneScheduler:
             daily_bars = await asyncio.to_thread(
                 self._store.bars, symbol, BarInterval.DAY, _CONTEXT_DAILY_BARS
             )
-            if not daily_bars:
-                daily_bars = await self._fetch_missing_daily_bars(symbol)
+            if not _daily_bars_fresh(daily_bars, at=at):
+                daily_bars = await self._refresh_daily_bars(symbol, cached=daily_bars, at=at)
             prior_plan = await asyncio.to_thread(self._store.plan, symbol)
             sym_triggers = tuple(triggers_by_sym.get(symbol, ()))
             contexts.append(
@@ -662,17 +665,26 @@ class ThreeLaneScheduler:
             )
         return contexts, pulled
 
-    async def _fetch_missing_daily_bars(self, symbol: str) -> list[Bar]:
+    async def _refresh_daily_bars(
+        self, symbol: str, *, cached: list[Bar], at: datetime
+    ) -> list[Bar]:
+        last_try = self._last_daily_refresh.get(symbol)
+        if cached and last_try is not None and at - last_try < _DAILY_REFRESH_COOLDOWN:
+            return cached
         try:
             fetched = await self._broker.get_bars(symbol, BarInterval.DAY, _CONTEXT_DAILY_BARS)
         except BrokerAuthError:
             raise
         except BrokerError:
-            logger.warning("daily bar backfill failed for %s", symbol, exc_info=True)
-            return []
-        if fetched:
-            await asyncio.to_thread(self._store.upsert_bars, fetched, self._clock())
-        return fetched
+            logger.warning("daily bar refresh failed for %s", symbol, exc_info=True)
+            return cached
+        self._last_daily_refresh[symbol] = at
+        if not fetched:
+            return cached
+        await asyncio.to_thread(self._store.upsert_bars, fetched, at)
+        return await asyncio.to_thread(
+            self._store.bars, symbol, BarInterval.DAY, _CONTEXT_DAILY_BARS
+        )
 
     async def _render_prompt(
         self,
@@ -909,6 +921,7 @@ class DroverCore:
         self._detector = detector
         self._scheduler = scheduler
         self._execution_lock = execution_lock
+        self._ingestor.set_account_lock(execution_lock)
         self._clock = clock
         self._on_heartbeat = on_heartbeat
         self._has_screen_handler = has_screen_handler
@@ -1099,10 +1112,12 @@ class DroverCore:
             poll_fills = await self._ingestor.poll_account()
             if poll_fills:
                 await record_fill_triggers(self._store, poll_fills)
-            cash = await asyncio.to_thread(self._store.cash)
-            last_pt = await asyncio.to_thread(self._store.last_equity_time)
-            if cash is not None and last_pt != at:
-                await asyncio.to_thread(self._store.save_cash, cash, at, snapshot=True)
+            async with self._execution_lock:
+                cash = await asyncio.to_thread(self._store.cash)
+                last_pt = await asyncio.to_thread(self._store.last_equity_time)
+                if cash is not None and last_pt != at:
+                    await asyncio.to_thread(self._store.save_cash, cash, at, snapshot=True)
+            await self._ingestor.poll_daily_bars()
             await asyncio.to_thread(self._store.record_session_event, "session_close", at)
             logger.info("completed 16:00 ET session_close housekeeping")
         except BrokerAuthError:
@@ -1120,6 +1135,24 @@ class DroverCore:
                 await self._on_heartbeat(at)
             except Exception:
                 logger.exception("on_heartbeat callback failed")
+
+
+def _latest_completed_session_date(at: datetime) -> date:
+    ny = at.astimezone(NEW_YORK)
+    ny_date = ny.date()
+    if is_trading_day(at) and ny.time() >= _MARKET_CLOSE:
+        return ny_date
+    cursor = ny_date - timedelta(days=1)
+    while cursor.weekday() >= 5 or cursor in NYSE_HOLIDAYS_2026:
+        cursor -= timedelta(days=1)
+    return cursor
+
+
+def _daily_bars_fresh(daily_bars: Sequence[Bar], *, at: datetime) -> bool:
+    if not daily_bars:
+        return False
+    latest_date = daily_bars[-1].end.astimezone(NEW_YORK).date()
+    return latest_date >= _latest_completed_session_date(at)
 
 
 def _lane1_reviewed_symbols(
