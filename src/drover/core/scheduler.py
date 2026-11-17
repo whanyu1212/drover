@@ -153,6 +153,8 @@ class ThreeLaneScheduler:
         execution_lock: asyncio.Lock | None = None,
         screen_handler: ScreenHandler | None = None,
         toolbox: ContextToolbox | None = None,
+        retry_backoff_s: float = 5.0,
+        max_retry_backoff_s: float = 60.0,
     ) -> None:
         self._store = store
         self._broker = broker
@@ -166,7 +168,28 @@ class ThreeLaneScheduler:
         self._execution_lock = execution_lock
         self._screen_handler = screen_handler
         self._toolbox = toolbox or ContextToolbox(store, broker, clock=clock)
+        self._retry_backoff_s = retry_backoff_s
+        self._max_retry_backoff_s = max_retry_backoff_s
         self._last_symbol_eval: dict[str, datetime] = {}
+        self._consecutive_failures = 0
+        self._retry_not_before: datetime | None = None
+
+    def _lock_ctx(self) -> contextlib.AbstractAsyncContextManager[Any]:
+        return (
+            self._execution_lock if self._execution_lock is not None else contextlib.nullcontext()
+        )
+
+    def in_retry_backoff(self, at: datetime) -> bool:
+        """Whether agent invocations are paused waiting for post-error backoff."""
+        return self._retry_not_before is not None and at < self._retry_not_before
+
+    def _note_runner_failure(self, at: datetime) -> None:
+        self._consecutive_failures += 1
+        delay = min(
+            self._retry_backoff_s * (2 ** (self._consecutive_failures - 1)),
+            self._max_retry_backoff_s,
+        )
+        self._retry_not_before = at + timedelta(seconds=delay)
 
     async def step_once(self) -> bool:
         """Process the highest-priority ready Lane 1 or Lane 2 work item, if any."""
@@ -186,18 +209,32 @@ class ThreeLaneScheduler:
         return await self._process_lane2(by_symbol, at=now)
 
     def next_ready_in(self, at: datetime) -> float | None:
-        """Seconds until the earliest cooldown-blocked pending symbol becomes eligible."""
+        """Seconds until the earliest pending work item is eligible after cooldown/backoff."""
         pending = self._store.pending_triggers()
-        if any(t.symbol is None or t.type in _URGENT_LANE2 for t in pending):
-            return 0.0
+        if not pending:
+            return None
+        backoff = (
+            max(0.0, (self._retry_not_before - at).total_seconds())
+            if self._retry_not_before is not None
+            else 0.0
+        )
+        lane1 = [t for t in pending if t.symbol is None]
+        if lane1:
+            lead = min(
+                lane1,
+                key=lambda t: (_LANE1_PRIORITY.get(t.type, 9), t.ts, t.trigger_id or 0),
+            )
+            return 0.0 if lead.type is TriggerType.SCREEN else backoff
+        if any(t.type in _URGENT_LANE2 for t in pending):
+            return backoff
         waits: list[float] = []
         for sym in {t.symbol for t in pending if t.symbol is not None}:
             last = self._last_symbol_eval.get(sym)
             if last is None:
-                return 0.0
+                return backoff
             remaining = self._cooldown_s - (at - last).total_seconds()
             waits.append(max(remaining, 0.0))
-        return min(waits) if waits else None
+        return max(min(waits), backoff) if waits else None
 
     async def run(self, stop: asyncio.Event, *, wake: asyncio.Event | None = None) -> None:
         """Drain ready triggers until `stop` is set, sleeping cleanly between bursts."""
@@ -227,46 +264,49 @@ class ThreeLaneScheduler:
 
     async def enforce_overnight_gate(self, *, at: datetime) -> list[str]:
         """Flatten holdings and cancel targets missing overnight approval (spec section 7)."""
-        positions = await asyncio.to_thread(self._store.positions)
-        plans = await asyncio.to_thread(self._store.plans)
-        quotes = {q.symbol: q for q in await asyncio.to_thread(self._store.quotes)}
-        held_syms = {p.symbol for p in positions if p.qty > 0}
-        plan_by_sym = {p.symbol: p for p in plans}
-        flattened: list[str] = []
-        cfg_hash = self._risk.config.config_hash()
+        async with self._lock_ctx():
+            positions = await asyncio.to_thread(self._store.positions)
+            plans = await asyncio.to_thread(self._store.plans)
+            quotes = {q.symbol: q for q in await asyncio.to_thread(self._store.quotes)}
+            held_syms = {p.symbol for p in positions if p.qty > 0}
+            plan_by_sym = {p.symbol: p for p in plans}
+            flattened: list[str] = []
+            cfg_hash = self._risk.config.config_hash()
 
-        for sym in sorted(held_syms):
-            plan = plan_by_sym.get(sym)
-            if _valid_overnight_plan(plan, quotes.get(sym)) or _already_immediate_exit(plan):
-                continue
-            await self._save_gate_exit(
-                sym,
-                thesis=plan.thesis if plan is not None else "Pre-close overnight gate exit.",
-                reason="15:45 ET overnight gate: hold_overnight/stop_price not satisfied.",
-                at=at,
-                cfg_hash=cfg_hash,
-            )
-            flattened.append(sym)
-            logger.warning("15:45 ET overnight gate forced EXIT on %s", sym)
+            for sym in sorted(held_syms):
+                plan = plan_by_sym.get(sym)
+                if _valid_overnight_plan(plan, quotes.get(sym)) or _already_immediate_exit(plan):
+                    continue
+                await self._save_gate_exit(
+                    sym,
+                    thesis=plan.thesis if plan is not None else "Pre-close overnight gate exit.",
+                    reason="15:45 ET overnight gate: hold_overnight/stop_price not satisfied.",
+                    at=at,
+                    cfg_hash=cfg_hash,
+                )
+                flattened.append(sym)
+                logger.warning("15:45 ET overnight gate forced EXIT on %s", sym)
 
-        for plan in plans:
-            if (
-                plan.symbol in held_syms
-                or plan.stance is not PlanStance.TARGET
-                or plan.hold_overnight
-            ):
-                continue
-            await self._save_gate_exit(
-                plan.symbol,
-                thesis=plan.thesis,
-                reason="15:45 ET overnight gate: cancel non-overnight target before close.",
-                at=at,
-                cfg_hash=cfg_hash,
-            )
-            flattened.append(plan.symbol)
-            logger.warning("15:45 ET overnight gate cancelled non-overnight target %s", plan.symbol)
+            for plan in plans:
+                if (
+                    plan.symbol in held_syms
+                    or plan.stance is not PlanStance.TARGET
+                    or plan.hold_overnight
+                ):
+                    continue
+                await self._save_gate_exit(
+                    plan.symbol,
+                    thesis=plan.thesis,
+                    reason="15:45 ET overnight gate: cancel non-overnight target before close.",
+                    at=at,
+                    cfg_hash=cfg_hash,
+                )
+                flattened.append(plan.symbol)
+                logger.warning(
+                    "15:45 ET overnight gate cancelled non-overnight target %s", plan.symbol
+                )
 
-        return flattened
+            return flattened
 
     async def _save_gate_exit(
         self,
@@ -340,6 +380,8 @@ class ThreeLaneScheduler:
         if not reviewed:
             await asyncio.to_thread(self._store.consume_triggers, consumed_ids)
             return True
+        if self.in_retry_backoff(at):
+            return False
 
         contexts, pulled_map = await self._build_contexts(reviewed, triggers_by_sym={})
         run_label = f"{lead.type.value}:{phase.upper()}" if phase else lead.type.value
@@ -353,7 +395,26 @@ class ThreeLaneScheduler:
             overnight_gate_warning=is_pre_close,
         )
         role = decision_role(tradable, lane=1)
-        accepted, rejected, run, started_at = await self._invoke_decision(role, prompt)
+        accepted, rejected, run, started_at, runner_failed = await self._invoke_decision(
+            role, prompt
+        )
+        if runner_failed:
+            await self._record_run(
+                lane=1,
+                role=role,
+                symbols=tuple(reviewed),
+                prompt=prompt,
+                run=run,
+                applied_count=0,
+                rejected=rejected,
+                started_at=started_at,
+                consumed_ids=(),
+            )
+            if is_pre_close:
+                flattened = await self.enforce_overnight_gate(at=self._clock())
+                if flattened:
+                    await self.converge_if_market_open()
+            return False
         ordered = await self._order_lane1_updates(accepted, reviewed, positions, cash.total_assets)
 
         applied_count = await self._apply_updates(
@@ -413,6 +474,8 @@ class ThreeLaneScheduler:
 
         if await self._retire_ineligible(by_symbol, tradable, held_syms, open_syms, at=at):
             return True
+        if self.in_retry_backoff(at):
+            return False
 
         symbol = self._pick_ready_symbol(by_symbol, at=at)
         if symbol is None:
@@ -431,15 +494,30 @@ class ThreeLaneScheduler:
         pre_close = _is_pre_close_window(at)
         for symbol, triggers in list(by_symbol.items()):
             ids = [t.trigger_id for t in triggers if t.trigger_id is not None]
-            if symbol not in tradable and symbol not in held_syms and symbol not in open_syms:
-                await asyncio.to_thread(self._store.remove_plan, symbol)
-                await asyncio.to_thread(self._store.consume_triggers, ids)
+            if (
+                symbol not in tradable
+                and symbol not in held_syms
+                and symbol not in open_syms
+                and await self._retire_if_dropped(symbol, ids)
+            ):
                 return True
             has_urgent = any(t.type in _URGENT_LANE2 for t in triggers)
             if pre_close and not has_urgent and symbol not in held_syms and symbol not in open_syms:
                 await asyncio.to_thread(self._store.consume_triggers, ids)
                 return True
         return False
+
+    async def _retire_if_dropped(self, symbol: str, trigger_ids: Sequence[int]) -> bool:
+        async with self._lock_ctx():
+            positions = await asyncio.to_thread(self._store.positions)
+            open_orders = await asyncio.to_thread(self._store.orders, open_only=True)
+            held_syms = {p.symbol for p in positions if p.qty > 0}
+            tradable = set(self._tradable_symbols_fn()) | held_syms
+            if symbol in tradable or any(o.symbol == symbol for o in open_orders):
+                return False
+            await asyncio.to_thread(self._store.remove_plan, symbol)
+            await asyncio.to_thread(self._store.consume_triggers, trigger_ids)
+            return True
 
     def _pick_ready_symbol(
         self, by_symbol: Mapping[str, Sequence[PendingTrigger]], *, at: datetime
@@ -481,9 +559,7 @@ class ThreeLaneScheduler:
             and symbol not in held_syms
             and all(o.symbol != symbol for o in open_orders)
         ):
-            await asyncio.to_thread(self._store.remove_plan, symbol)
-            await asyncio.to_thread(self._store.consume_triggers, consumed_ids)
-            return True
+            return await self._retire_if_dropped(symbol, consumed_ids)
 
         contexts, pulled_map = await self._build_contexts(
             [symbol], triggers_by_sym={symbol: triggers}
@@ -499,7 +575,22 @@ class ThreeLaneScheduler:
             overnight_gate_warning=pre_close_held,
         )
         role = decision_role(tradable, lane=2)
-        accepted, rejected, run, started_at = await self._invoke_decision(role, prompt)
+        accepted, rejected, run, started_at, runner_failed = await self._invoke_decision(
+            role, prompt
+        )
+        if runner_failed:
+            await self._record_run(
+                lane=2,
+                role=role,
+                symbols=(symbol,),
+                prompt=prompt,
+                run=run,
+                applied_count=0,
+                rejected=rejected,
+                started_at=started_at,
+                consumed_ids=(),
+            )
+            return False
 
         eval_at = self._clock()
         bypass = any(t.type is TriggerType.STOP_EXIT for t in triggers) or _is_pre_close_window(
@@ -622,13 +713,30 @@ class ThreeLaneScheduler:
 
     async def _invoke_decision(
         self, role: AgentRole, prompt: str
-    ) -> tuple[list[PlanUpdate], list[str], AgentRun, datetime]:
+    ) -> tuple[list[PlanUpdate], list[str], AgentRun, datetime, bool]:
         accepted: list[PlanUpdate] = []
         rejected: list[str] = []
         tools = [*self._toolbox.read_tools(), submit_plan_tool(accepted, rejected)]
         started_at = self._clock()
-        run = await self._decision_runner(role, prompt, tools)
-        return accepted, rejected, run, started_at
+        try:
+            run = await self._decision_runner(role, prompt, tools)
+        except (BrokerAuthError, asyncio.CancelledError):
+            raise
+        except Exception as exc:
+            logger.exception("decision runner failed for role=%s", role.name)
+            failed_at = self._clock()
+            duration = max(0.0, (failed_at - started_at).total_seconds())
+            self._note_runner_failure(failed_at)
+            return (
+                [],
+                [f"decision runner error: {type(exc).__name__}: {exc}"],
+                AgentRun(duration_s=duration),
+                started_at,
+                True,
+            )
+        self._consecutive_failures = 0
+        self._retry_not_before = None
+        return accepted, rejected, run, started_at, False
 
     async def _apply_updates(
         self,
@@ -656,21 +764,22 @@ class ThreeLaneScheduler:
             return 0
 
         applied = 0
-        eval_at = self._clock()
-        for update in updates:
-            err = await self._evaluate_update(
-                update,
-                pulled_map=pulled_map,
-                consumed_ids=consumed_ids,
-                tradable=tradable,
-                eval_at=eval_at,
-                bypass_min_hold=bypass_min_hold,
-                reject_non_overnight_target=reject_non_overnight_target,
-            )
-            if err is not None:
-                rejected.append(err)
-            else:
-                applied += 1
+        async with self._lock_ctx():
+            eval_at = self._clock()
+            for update in updates:
+                err = await self._evaluate_update(
+                    update,
+                    pulled_map=pulled_map,
+                    consumed_ids=consumed_ids,
+                    tradable=tradable,
+                    eval_at=eval_at,
+                    bypass_min_hold=bypass_min_hold,
+                    reject_non_overnight_target=reject_non_overnight_target,
+                )
+                if err is not None:
+                    rejected.append(err)
+                else:
+                    applied += 1
         return applied
 
     async def _evaluate_update(
@@ -757,11 +866,8 @@ class ThreeLaneScheduler:
         now = self._clock()
         if not is_regular_session(now):
             return
-        lock_ctx = (
-            self._execution_lock if self._execution_lock is not None else contextlib.nullcontext()
-        )
         try:
-            async with lock_ctx:
+            async with self._lock_ctx():
                 risk_state = await asyncio.to_thread(self._store.risk_state)
                 mode = risk_state.mode if risk_state is not None else PortfolioRiskMode.NORMAL
                 if mode is PortfolioRiskMode.HALTED:
@@ -976,7 +1082,9 @@ class DroverCore:
         if last_pre_close is None or last_pre_close.astimezone(NEW_YORK).date() != ny_date:
             return
         pending = await asyncio.to_thread(self._store.pending_triggers)
-        if any(t.type is TriggerType.PORTFOLIO_REVIEW for t in pending):
+        if any(
+            t.type is TriggerType.PORTFOLIO_REVIEW for t in pending
+        ) and not self._scheduler.in_retry_backoff(at):
             return
         flattened = await self._scheduler.enforce_overnight_gate(at=at)
         if flattened:

@@ -11,7 +11,7 @@ from drover.agent.decision import SUBMIT_PLAN
 from drover.agent.runtime import AgentRole, AgentRun, ToolCall, drover_tool
 from drover.broker.base import BrokerAuthError, BrokerTransportError
 from drover.broker.fake import FakeBroker
-from drover.core.ingestion import IngestionConfig, Ingestor
+from drover.core.ingestion import IngestionConfig, Ingestor, TickUpdate
 from drover.core.models import (
     Bar,
     BarInterval,
@@ -27,14 +27,18 @@ from drover.core.models import (
 )
 from drover.core.scheduler import (
     DroverCore,
+    ThreeLaneScheduler,
     is_intraday_entry_window,
     is_regular_session,
     is_trading_day,
     qoder_decision_runner,
 )
 from drover.core.store import StateStore
-from drover.core.triggers import TriggerConfig
+from drover.core.triggers import DEFAULT_TRIGGER_CONFIG, TriggerConfig, TriggerDetector
+from drover.execution.executor import OrderExecutor
+from drover.execution.reflex import Lane0Runner
 from drover.risk.config import DEFAULT_RISK_CONFIG, RiskConfig
+from drover.risk.engine import RiskEngine
 
 # Mon 16 Nov 2026 10:12:00 ET = 15:12:00 UTC (inside regular US session).
 T_OPEN_1012 = datetime(2026, 11, 16, 15, 12, tzinfo=UTC)
@@ -1390,3 +1394,386 @@ async def test_lazy_daily_backfill_caches_mid_session_symbol_and_handles_errors(
     broker.day_error = BrokerAuthError("expired oauth token")
     with pytest.raises(BrokerAuthError):
         await core.scheduler.step_once()
+
+
+async def test_execution_lock_serializes_apply_with_lane0_stop_exit(tmp_path: Path) -> None:
+    """_apply_updates waits for execution_lock so a stale TARGET never overwrites a Lane 0 EXIT."""
+    clock = Clock(T_OPEN_1012)
+    agent_entered = asyncio.Event()
+    agent_release = asyncio.Event()
+
+    async def runner(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]) -> AgentRun:
+        agent_entered.set()
+        await agent_release.wait()
+        await _submit(
+            tools,
+            {
+                "symbol": "US.NVDA",
+                "stance": "TARGET",
+                "target_weight": 0.12,
+                "urgency": "IMMEDIATE",
+                "stop_price": 136.0,
+                "confidence": 0.8,
+                "thesis": "Add above 141.",
+                "invalidation": "Below 136.",
+                "reason": "Stale target.",
+            },
+        )
+        return AgentRun(num_turns=1, credits=0.02)
+
+    broker = FakeBroker(cash=1_000_000.0, clock=clock)
+    broker.set_quote(_quote("US.SPY", 600.0, clock.now))
+    broker.set_quote(_quote("US.NVDA", 141.0, clock.now))
+    oid = await broker.place_limit_order(
+        OrderRequest(symbol="US.NVDA", side=OrderSide.BUY, qty=500, limit_price=141.0, ref="seed")
+    )
+    broker.fill(oid, 500, 141.0)
+    store = StateStore(tmp_path / "lock.db")
+    ingestor = Ingestor(
+        broker,
+        store,
+        ("US.NVDA",),
+        IngestionConfig(quote_every_s=0.0, account_every_s=0.0),
+        clock=clock,
+        regime_symbols=("US.SPY",),
+    )
+    await ingestor.rebuild()
+
+    risk = RiskEngine(store, DEFAULT_RISK_CONFIG)
+    risk.update_risk_mode(at=clock.now)
+    executor = OrderExecutor(broker, store, DEFAULT_RISK_CONFIG)
+    lane0 = Lane0Runner(store, risk, executor)
+    lock = asyncio.Lock()
+    scheduler = ThreeLaneScheduler(
+        store,
+        broker,
+        risk,
+        executor,
+        runner,
+        ingestor.tradable_symbols,
+        ingestor.regime_symbols,
+        clock=clock,
+        execution_lock=lock,
+    )
+
+    seed_eval = risk.evaluate_plan(
+        PlanUpdate(
+            symbol="US.NVDA",
+            stance=PlanStance.TARGET,
+            target_weight=0.10,
+            stop_price=135.0,
+            confidence=0.8,
+            thesis="Initial.",
+            invalidation="Below 135.",
+            reason="Seed.",
+        ),
+        tradable_symbols=("US.NVDA",),
+        at=clock.now,
+    )
+    assert seed_eval.plan is not None
+    clock.now += timedelta(minutes=25)
+    store.add_trigger(PendingTrigger(type=TriggerType.PRICE_BREAK, symbol="US.NVDA", ts=clock.now))
+
+    step_task = asyncio.create_task(scheduler.step_once())
+    await agent_entered.wait()
+
+    # Hold the execution lock before releasing the decision runner; step_task must block on the lock
+    # until Lane 0 writes its stop EXIT and releases it, then reject the stale TARGET.
+    async with lock:
+        agent_release.set()
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not step_task.done()
+
+        crash = _quote("US.NVDA", 130.0, clock.now)
+        broker.set_quote(crash)
+        store.upsert_quotes([crash])
+        outcome = await lane0.on_tick(TickUpdate(at=clock.now, quotes=(crash,)), market_open=True)
+        assert outcome.stop_exits == ("US.NVDA",)
+
+    assert await step_task is True
+    active = store.plan("US.NVDA")
+    assert active is not None and active.stance is PlanStance.EXIT
+    assert any(
+        "superseded by Lane 0" in err for err in store.agent_runs(limit=1)[0].rejected_errors
+    )
+
+
+async def test_runner_failures_back_off_preserve_triggers_and_preclose_gate(tmp_path: Path) -> None:
+    """Runner errors record audit rows, back off retries, and keep pre-close exits active."""
+    clock = Clock(datetime(2026, 11, 16, 20, 46, tzinfo=UTC))  # 15:46 ET
+    attempts = 0
+
+    async def runner(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]) -> AgentRun:
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 2:
+            raise RuntimeError(f"sdk failure #{attempts}")
+        for call_sym in ("US.NVDA",):
+            await _submit(
+                tools,
+                {
+                    "symbol": call_sym,
+                    "stance": "EXIT",
+                    "urgency": "IMMEDIATE",
+                    "confidence": 0.9,
+                    "thesis": "Flatten.",
+                    "invalidation": "None.",
+                    "reason": "Recovered review.",
+                },
+            )
+        return AgentRun(num_turns=1, credits=0.02)
+
+    broker, store, core = _make_core(tmp_path, clock, runner, watchlist=("US.NVDA",))
+    oid = await broker.place_limit_order(
+        OrderRequest(symbol="US.NVDA", side=OrderSide.BUY, qty=100, limit_price=141.0, ref="seed")
+    )
+    broker.fill(oid, 100, 141.0)
+    await core.startup()
+    store.consume_triggers(
+        [t.trigger_id for t in store.pending_triggers() if t.trigger_id is not None]
+    )
+    # Save non-overnight TARGET plan so 15:46 ET review/gate needs to flatten NVDA.
+    store.save_plan(
+        PlanUpdate(
+            symbol="US.NVDA",
+            stance=PlanStance.TARGET,
+            target_weight=0.05,
+            stop_price=135.0,
+            hold_overnight=False,
+            confidence=0.8,
+            thesis="Day trade.",
+            invalidation="Below 135.",
+            reason="Entry.",
+        ),
+        approved_weight=0.05,
+        updated_at=clock.now - timedelta(minutes=25),
+    )
+    # Run step() in 15:46 ET pre-close window: PORTFOLIO_REVIEW:pre_close fails, backs off 5s,
+    # leaves trigger pending, AND enforces overnight gate immediately without waiting for LLM.
+    await core.step()
+    assert attempts == 1
+    assert core.scheduler.in_retry_backoff(clock.now) is True
+    assert core.scheduler.next_ready_in(clock.now) == pytest.approx(5.0)
+    assert len(store.pending_triggers()) == 1
+    runs = store.agent_runs(limit=5)
+    assert runs[0].lane == 1
+    assert runs[0].accepted_count == 0
+    assert "RuntimeError: sdk failure #1" in runs[0].rejected_errors[0]
+    active = store.plan("US.NVDA")
+    assert active is not None and active.stance is PlanStance.EXIT
+
+    # During backoff, continuous overnight gate via step() still flattens any newly unapproved plan
+    # even while PORTFOLIO_REVIEW remains queued and backed off, without calling runner.
+    store.save_plan(
+        PlanUpdate(
+            symbol="US.NVDA",
+            stance=PlanStance.TARGET,
+            target_weight=0.05,
+            stop_price=135.0,
+            hold_overnight=False,
+            confidence=0.8,
+            thesis="Day trade.",
+            invalidation="Below 135.",
+            reason="Re-seed during backoff.",
+        ),
+        approved_weight=0.05,
+        updated_at=clock.now,
+    )
+    clock.now += timedelta(seconds=3)
+    await core.step()
+    assert attempts == 1
+    rechecked = store.plan("US.NVDA")
+    assert rechecked is not None and rechecked.stance is PlanStance.EXIT
+
+    # At +5s total, retry runs and doubles exponential backoff to 10s.
+    clock.now += timedelta(seconds=2)
+    assert core.scheduler.in_retry_backoff(clock.now) is False
+    assert await core.scheduler.step_once() is False
+    assert attempts == 2
+    assert core.scheduler.next_ready_in(clock.now) == pytest.approx(10.0)
+    assert len(store.pending_triggers()) == 1
+
+    # At +10s, retry succeeds, resets failure streak, and consumes the trigger.
+    clock.now += timedelta(seconds=10)
+    assert await core.scheduler.step_once() is True
+    assert attempts == 3
+    assert core.scheduler.in_retry_backoff(clock.now) is False
+    assert store.pending_triggers() == []
+
+    # After a successful recovery, a subsequent Lane 2 failure resets backoff to 5s (not 20s)
+    # and _process_lane2 respects retry backoff while leaving triggers pending.
+    attempts = 0
+    store.add_trigger(
+        PendingTrigger(
+            type=TriggerType.PRICE_BREAK, symbol="US.NVDA", ts=clock.now + timedelta(seconds=50)
+        )
+    )
+    clock.now += timedelta(seconds=50)
+    assert await core.scheduler.step_once() is False
+    assert attempts == 1
+    assert core.scheduler.next_ready_in(clock.now) == pytest.approx(5.0)
+    lane2_runs = store.agent_runs(limit=1)
+    assert lane2_runs[0].lane == 2 and lane2_runs[0].accepted_count == 0
+    assert await core.scheduler.step_once() is False
+    assert attempts == 1
+
+    # Complete attempt 2 (failure -> 10s backoff) and attempt 3 (success), then check cooldown math.
+    clock.now += timedelta(seconds=5)
+    assert await core.scheduler.step_once() is False
+    assert attempts == 2
+    clock.now += timedelta(seconds=10)
+    assert await core.scheduler.step_once() is True
+    assert attempts == 3
+    assert store.pending_triggers() == []
+
+    # Triggering again 12s after Lane 2 eval yields 45 - 12 = 33s exact remaining cooldown.
+    clock.now += timedelta(seconds=12)
+    store.add_trigger(PendingTrigger(type=TriggerType.PRICE_BREAK, symbol="US.NVDA", ts=clock.now))
+    assert core.scheduler.next_ready_in(clock.now) == pytest.approx(33.0)
+
+
+async def test_core_run_contains_runner_error_while_lane0_keeps_running(tmp_path: Path) -> None:
+    """DroverCore.run keeps Lane 0 alive on runner crashes and propagates BrokerAuthError."""
+    clock = Clock(T_OPEN_1012)
+    stop = asyncio.Event()
+    calls = 0
+
+    class SteppingQuoteBroker(FakeBroker):
+        def __init__(self) -> None:
+            super().__init__(cash=1_000_000.0, clock=clock)
+            self.ticks = 0
+
+        async def get_quotes(self, symbols: Sequence[str]) -> list[Quote]:
+            self.ticks += 1
+            if self.ticks >= 2:
+                crash = _quote("US.NVDA", 130.0, clock.now)
+                self.set_quote(crash)
+            return await super().get_quotes(symbols)
+
+    async def runner(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]) -> AgentRun:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("transient qodercli crash")
+        for line in prompt.splitlines():
+            if line.startswith("=== "):
+                sym = line.removeprefix("=== ").removesuffix(" ===")
+                await _submit(
+                    tools,
+                    {
+                        "symbol": sym,
+                        "stance": "EXIT",
+                        "urgency": "IMMEDIATE",
+                        "confidence": 0.9,
+                        "thesis": "Stop triggered.",
+                        "invalidation": "Stop hit.",
+                        "reason": "Ack.",
+                    },
+                )
+        stop.set()
+        return AgentRun(num_turns=1, credits=0.02)
+
+    broker = SteppingQuoteBroker()
+    broker.set_quote(_quote("US.SPY", 600.0, clock.now))
+    broker.set_quote(_quote("US.NVDA", 141.0, clock.now))
+    oid = await broker.place_limit_order(
+        OrderRequest(symbol="US.NVDA", side=OrderSide.BUY, qty=100, limit_price=141.0, ref="seed")
+    )
+    broker.fill(oid, 100, 141.0)
+    store = StateStore(tmp_path / "run_contain.db")
+    ingestor = Ingestor(
+        broker,
+        store,
+        ("US.NVDA",),
+        IngestionConfig(quote_every_s=0.0, account_every_s=0.0, bar_delay_s=5.0),
+        regime_symbols=("US.SPY",),
+    )
+    risk = RiskEngine(store, DEFAULT_RISK_CONFIG)
+    executor = OrderExecutor(broker, store, DEFAULT_RISK_CONFIG)
+    execution_lock = asyncio.Lock()
+    scheduler = ThreeLaneScheduler(
+        store,
+        broker,
+        risk,
+        executor,
+        runner,
+        ingestor.tradable_symbols,
+        ingestor.regime_symbols,
+        cooldown_s=0.0,
+        execution_lock=execution_lock,
+        retry_backoff_s=0.02,
+        max_retry_backoff_s=0.1,
+    )
+    core = DroverCore(
+        store=store,
+        broker=broker,
+        ingestor=ingestor,
+        risk=risk,
+        executor=executor,
+        lane0=Lane0Runner(store, risk, executor),
+        detector=TriggerDetector(store, broker, DEFAULT_TRIGGER_CONFIG),
+        scheduler=scheduler,
+        execution_lock=execution_lock,
+    )
+    await core.startup()
+    risk.evaluate_plan(
+        PlanUpdate(
+            symbol="US.NVDA",
+            stance=PlanStance.TARGET,
+            target_weight=0.05,
+            stop_price=135.0,
+            confidence=0.8,
+            thesis="Held.",
+            invalidation="Below 135.",
+            reason="Seed.",
+        ),
+        tradable_symbols=("US.NVDA",),
+        at=datetime.now(UTC),
+    )
+    store.add_trigger(
+        PendingTrigger(type=TriggerType.PRICE_BREAK, symbol="US.NVDA", ts=T_OPEN_1012)
+    )
+
+    await asyncio.wait_for(core.run(stop), timeout=5.0)
+    assert calls >= 2
+    active = store.plan("US.NVDA")
+    assert active is not None and active.stance is PlanStance.EXIT
+    assert store.pending_triggers() == []
+
+    # BrokerAuthError inside decision_runner still propagates and forces HALTED.
+    async def auth_fail_runner(
+        role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]
+    ) -> AgentRun:
+        raise BrokerAuthError("invalid token")
+
+    stop2 = asyncio.Event()
+    scheduler2 = ThreeLaneScheduler(
+        store,
+        broker,
+        risk,
+        executor,
+        auth_fail_runner,
+        ingestor.tradable_symbols,
+        ingestor.regime_symbols,
+        cooldown_s=0.0,
+        execution_lock=execution_lock,
+    )
+    core2 = DroverCore(
+        store=store,
+        broker=broker,
+        ingestor=ingestor,
+        risk=risk,
+        executor=executor,
+        lane0=Lane0Runner(store, risk, executor),
+        detector=TriggerDetector(store, broker, DEFAULT_TRIGGER_CONFIG),
+        scheduler=scheduler2,
+        execution_lock=execution_lock,
+    )
+    store.add_trigger(
+        PendingTrigger(type=TriggerType.PRICE_BREAK, symbol="US.NVDA", ts=T_OPEN_1012)
+    )
+    with pytest.raises(BrokerAuthError):
+        await asyncio.wait_for(core2.run(stop2), timeout=5.0)
+    risk_after = store.risk_state()
+    assert risk_after is not None and risk_after.mode is PortfolioRiskMode.HALTED
