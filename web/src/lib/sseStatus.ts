@@ -143,8 +143,9 @@ function isValidEquityTick(value: unknown): value is EquityTick {
   return (
     isObject(value) &&
     isStr(value.t) &&
-    hasNumbers(value, ['eq', 'spyRet', 'exp']) &&
+    isNum(value.eq) &&
     value.eq > 0 &&
+    hasNumbers(value, ['spyRet', 'exp']) &&
     isValidFill(value.fill)
   );
 }
@@ -199,16 +200,16 @@ export function connectOptionalSse(
 ): () => void {
   const base = apiUrl.trim().replace(/\/$/, '');
   if (!base || typeof EventSource === 'undefined') {
-    onStatus('mock', 'MOCK DATA · REPLAY READY');
+    onStatus('mock', 'Demo data');
     return () => {};
   }
 
   let hasAcceptedLive = false;
-  onStatus('connecting', 'MOCK DATA · AWAITING SNAPSHOT');
+  onStatus('connecting', 'Demo data · connecting');
   const source = new EventSource(`${base}/api/stream`);
 
   source.onopen = () => {
-    if (!hasAcceptedLive) onStatus('connecting', 'MOCK DATA · AWAITING SNAPSHOT');
+    if (!hasAcceptedLive) onStatus('connecting', 'Demo data · connecting');
   };
 
   source.onmessage = (event) => {
@@ -221,18 +222,18 @@ export function connectOptionalSse(
     const snapshot = parseTerminalSnapshot(parsed);
     if (snapshot && onSnapshot(snapshot)) {
       hasAcceptedLive = true;
-      onStatus('live', 'LIVE SSE · FASTAPI');
+      onStatus('live', 'Live data');
     } else if (!hasAcceptedLive) {
-      onStatus('connecting', 'MOCK DATA · AWAITING SNAPSHOT');
+      onStatus('connecting', 'Demo data · connecting');
     }
   };
 
   source.onerror = () => {
     source.close();
     if (hasAcceptedLive) {
-      onStatus('fallback', 'LIVE STREAM DISCONNECTED · STALE');
+      onStatus('fallback', 'Disconnected · stale data');
     } else {
-      onStatus('fallback', 'MOCK DATA · OFFLINE FALLBACK');
+      onStatus('fallback', 'Demo data · offline');
     }
   };
 

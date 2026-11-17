@@ -1,38 +1,42 @@
-/* Quant Terminal Design System: Obsidian (default) & Polar surfaces */
+/* Shared trading workspace tokens and components. */
 
 :root {
-  --qt-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Segoe UI", sans-serif;
-  --qt-mono: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+  --qt-sans:
+    -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text',
+    'Segoe UI', sans-serif;
+  --qt-mono: ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, monospace;
 }
 
-#quant-app[data-surface="obsidian"] {
+#quant-app[data-surface='obsidian'] {
   color-scheme: dark;
-  --qt-bg: #06080c;
-  --qt-panel: #0c1017;
-  --qt-panel-top: #101620;
-  --qt-well: #080b10;
-  --qt-border: #1b2432;
-  --qt-border-bright: #2d3b52;
-  --qt-fg: #f1f5f9;
-  --qt-muted: #7f8ea3;
-  --qt-amber: #fbbf24;
+  --qt-bg: #131722;
+  --qt-panel: #1e222d;
+  --qt-panel-top: #1e222d;
+  --qt-well: #171b26;
+  --qt-border: #2a2e39;
+  --qt-border-bright: #434651;
+  --qt-fg: #e0e3eb;
+  --qt-muted: #a3a9b7;
+  --qt-amber: #e8af52;
   --qt-amber-soft: rgba(251, 191, 36, 0.13);
   --qt-amber-border: rgba(251, 191, 36, 0.42);
-  --qt-cyan: #38bdf8;
+  --qt-cyan: #8e9fbf;
   --qt-cyan-soft: rgba(56, 189, 248, 0.13);
   --qt-cyan-border: rgba(56, 189, 248, 0.55);
-  --qt-emerald: #34d399;
+  --qt-emerald: #26a69a;
   --qt-emerald-soft: rgba(52, 211, 153, 0.13);
-  --qt-crimson: #fb7185;
+  --qt-crimson: #ef5350;
   --qt-crimson-soft: rgba(251, 113, 133, 0.14);
   --qt-bevel: rgba(255, 255, 255, 0.065);
   --qt-grid: rgba(148, 163, 184, 0.1);
-  --qt-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  --qt-shadow: none;
+  --qt-accent: #598bff;
+  --qt-accent-soft: rgba(41, 98, 255, 0.14);
 }
 
-#quant-app[data-surface="polar"] {
+#quant-app[data-surface='polar'] {
   color-scheme: light;
-  --qt-bg: #f1f5f9;
+  --qt-bg: #f0f3fa;
   --qt-panel: #ffffff;
   --qt-panel-top: #ffffff;
   --qt-well: #f8fafc;
@@ -46,16 +50,20 @@
   --qt-cyan: #0284c7;
   --qt-cyan-soft: rgba(2, 132, 199, 0.12);
   --qt-cyan-border: rgba(2, 132, 199, 0.5);
-  --qt-emerald: #059669;
+  --qt-emerald: #087d70;
   --qt-emerald-soft: rgba(5, 150, 105, 0.12);
   --qt-crimson: #e11d48;
   --qt-crimson-soft: rgba(225, 29, 72, 0.12);
   --qt-bevel: rgba(255, 255, 255, 0.9);
   --qt-grid: rgba(15, 23, 42, 0.08);
-  --qt-shadow: 0 1px 3px rgba(15, 23, 42, 0.07);
+  --qt-shadow: none;
+  --qt-accent: #2158d8;
+  --qt-accent-soft: rgba(41, 98, 255, 0.08);
 }
 
-*, *::before, *::after {
+*,
+*::before,
+*::after {
   box-sizing: border-box;
   margin: 0;
   padding: 0;
@@ -65,9 +73,10 @@
   display: none !important;
 }
 
-html, body {
+html,
+body {
   min-height: 100%;
-  background: #06080c;
+  background: #131722;
 }
 
 #quant-app {
@@ -78,26 +87,9 @@ html, body {
   background-color: var(--qt-bg);
   min-height: 100vh;
   padding-bottom: 40px;
-  transition: background-color 180ms ease, color 180ms ease;
-}
-
-#quant-app[data-surface="obsidian"][data-risk="NORMAL"] {
-  background-image: radial-gradient(ellipse 80% 240px at 50% 0%, rgba(52, 211, 153, 0.09), transparent 70%);
-}
-#quant-app[data-surface="obsidian"][data-risk="DEFENSIVE"] {
-  background-image: radial-gradient(ellipse 80% 240px at 50% 0%, rgba(251, 191, 36, 0.13), transparent 70%);
-}
-#quant-app[data-surface="obsidian"][data-risk="HALTED"] {
-  background-image: radial-gradient(ellipse 80% 240px at 50% 0%, rgba(251, 113, 133, 0.16), transparent 70%);
-}
-#quant-app[data-surface="polar"][data-risk="NORMAL"] {
-  background-image: radial-gradient(ellipse 80% 200px at 50% 0%, rgba(5, 150, 105, 0.08), transparent 70%);
-}
-#quant-app[data-surface="polar"][data-risk="DEFENSIVE"] {
-  background-image: radial-gradient(ellipse 80% 200px at 50% 0%, rgba(217, 119, 6, 0.1), transparent 70%);
-}
-#quant-app[data-surface="polar"][data-risk="HALTED"] {
-  background-image: radial-gradient(ellipse 80% 200px at 50% 0%, rgba(225, 29, 72, 0.12), transparent 70%);
+  transition:
+    background-color 180ms ease,
+    color 180ms ease;
 }
 
 .qt-mono {
@@ -111,16 +103,16 @@ html, body {
 }
 
 .qt-container {
-  max-width: 1440px;
+  max-width: 1600px;
   margin: 0 auto;
-  padding: 0 20px;
+  padding: 0 24px;
 }
 
 .qt-panel {
-  background: linear-gradient(180deg, var(--qt-panel-top) 0%, var(--qt-panel) 100%);
+  background: var(--qt-panel);
   border: 1px solid var(--qt-border);
-  border-radius: 8px;
-  box-shadow: inset 0 1px 0 var(--qt-bevel), var(--qt-shadow);
+  border-radius: 4px;
+  box-shadow: var(--qt-shadow);
 }
 
 .qt-well {
@@ -134,10 +126,6 @@ html, body {
   border-bottom: 1px solid var(--qt-border);
   background: var(--qt-panel);
 }
-#quant-app[data-risk="NORMAL"] .qt-hud-bar { border-top: 2px solid var(--qt-emerald); }
-#quant-app[data-risk="DEFENSIVE"] .qt-hud-bar { border-top: 2px solid var(--qt-amber); }
-#quant-app[data-risk="HALTED"] .qt-hud-bar { border-top: 2px solid var(--qt-crimson); }
-
 .qt-cmd-row {
   display: flex;
   flex-wrap: wrap;
@@ -156,16 +144,30 @@ html, body {
 }
 
 .qt-brand-badge {
-  font-family: var(--qt-mono);
-  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 20px;
   font-weight: 700;
-  letter-spacing: 0.04em;
-  padding: 5px 10px;
-  border-radius: 6px;
-  background: var(--qt-amber-soft);
-  color: var(--qt-amber);
-  border: 1px solid var(--qt-amber-border);
+  letter-spacing: -0.7px;
+  margin-right: 20px;
+  color: var(--qt-fg);
   text-decoration: none;
+}
+.qt-brand-mark {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  color: white;
+  background: #2962ff;
+  font-size: 22px;
+  line-height: 1;
+}
+.qt-workspace-nav {
+  display: flex;
+  gap: 4px;
 }
 
 .qt-tag-cyan {
@@ -187,13 +189,16 @@ html, body {
   border: 1px solid transparent;
   background: transparent;
   color: var(--qt-muted);
-  font-family: var(--qt-mono);
+  font-family: var(--qt-sans);
   font-size: 12px;
   font-weight: 600;
   padding: 4px 10px;
   border-radius: 4px;
   cursor: pointer;
-  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+  transition:
+    background-color 140ms ease,
+    color 140ms ease,
+    border-color 140ms ease;
 }
 
 .qt-nav-link {
@@ -202,17 +207,18 @@ html, body {
   align-items: center;
   padding: 5px 12px;
   border-radius: 6px;
-  font-family: var(--qt-mono);
+  font-family: var(--qt-sans);
   font-size: 12px;
   font-weight: 600;
   color: var(--qt-muted);
   border: 1px solid transparent;
 }
 
-.qt-nav-link[aria-current="page"] {
+.qt-nav-link[aria-current='page'] {
   background: var(--qt-panel);
-  color: var(--qt-amber);
-  border-color: var(--qt-border-bright);
+  color: var(--qt-accent);
+  border-color: transparent;
+  background: var(--qt-accent-soft);
 }
 
 .qt-sim-btn {
@@ -222,19 +228,21 @@ html, body {
   font-weight: 700;
   padding: 6px 12px;
   border-radius: 6px;
-  border: 1px solid var(--qt-amber);
-  background: var(--qt-amber-soft);
-  color: var(--qt-amber);
+  border: 1px solid var(--qt-accent);
+  background: var(--qt-accent-soft);
+  color: var(--qt-accent);
   cursor: pointer;
 }
-.qt-sim-btn:hover { opacity: 0.9; }
+.qt-sim-btn:hover {
+  opacity: 0.9;
+}
 
 .qt-portal-link {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   text-decoration: none;
-  font-family: var(--qt-mono);
+  font-family: var(--qt-sans);
   font-size: 12px;
   font-weight: 600;
   padding: 5px 10px;
@@ -243,7 +251,10 @@ html, body {
   background: var(--qt-well);
   color: var(--qt-fg);
 }
-.qt-portal-link:hover { border-color: var(--qt-cyan); color: var(--qt-cyan); }
+.qt-portal-link:hover {
+  border-color: var(--qt-cyan);
+  color: var(--qt-cyan);
+}
 
 /* Regime Tape & Session Ribbon */
 .qt-ribbon {
@@ -311,7 +322,9 @@ html, body {
   font-family: var(--qt-mono);
   font-size: 12px;
 }
-.qt-alert-bar[hidden] { display: none; }
+.qt-alert-bar[hidden] {
+  display: none;
+}
 
 .qt-alert-inner {
   display: flex;
@@ -323,10 +336,10 @@ html, body {
 
 /* Main Workspace Grids */
 .qt-main {
-  padding-top: 20px;
+  padding-top: 16px;
   display: flex;
   flex-direction: column;
-  gap: 20px;
+  gap: 16px;
 }
 
 .qt-bento {
@@ -334,8 +347,16 @@ html, body {
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 16px;
 }
-@media (max-width: 1120px) { .qt-bento { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-@media (max-width: 640px) { .qt-bento { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 1120px) {
+  .qt-bento {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 640px) {
+  .qt-bento {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
 
 .qt-bento-card {
   padding: 16px;
@@ -362,7 +383,7 @@ html, body {
 .qt-pill {
   display: inline-flex;
   align-items: center;
-  font-family: var(--qt-mono);
+  font-family: var(--qt-sans);
   font-size: 12px;
   font-weight: 600;
   padding: 2px 8px;
@@ -375,7 +396,11 @@ html, body {
   gap: 16px;
   align-items: stretch;
 }
-@media (max-width: 1024px) { .qt-cockpit-split { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 1024px) {
+  .qt-cockpit-split {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
 
 .qt-chart-panel {
   padding: 18px;
@@ -479,7 +504,9 @@ html, body {
 }
 
 /* SymbolPlan Matrix Table */
-.qt-table-wrap { overflow-x: auto; }
+.qt-table-wrap {
+  overflow-x: auto;
+}
 .qt-table {
   width: 100%;
   min-width: 960px;
@@ -502,11 +529,20 @@ html, body {
   border-bottom: 1px solid var(--qt-border);
   vertical-align: top;
 }
-.qt-table tbody tr.qt-main-row { cursor: pointer; }
-.qt-table tbody tr.qt-main-row:hover { background: var(--qt-well); }
-.qt-table tbody tr:last-child td { border-bottom: none; }
+.qt-table tbody tr.qt-main-row {
+  cursor: pointer;
+}
+.qt-table tbody tr.qt-main-row:hover {
+  background: var(--qt-well);
+}
+.qt-table tbody tr:last-child td {
+  border-bottom: none;
+}
 
-.qt-seg-meter { display: flex; gap: 4px; }
+.qt-seg-meter {
+  display: flex;
+  gap: 4px;
+}
 .qt-seg-cell {
   flex: 1;
   height: 8px;
@@ -540,7 +576,11 @@ html, body {
   grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
   gap: 16px;
 }
-@media (max-width: 900px) { .qt-drawer-grid { grid-template-columns: 1fr; } }
+@media (max-width: 900px) {
+  .qt-drawer-grid {
+    grid-template-columns: 1fr;
+  }
+}
 
 .qt-kv-grid {
   padding: 12px;
@@ -564,8 +604,16 @@ html, body {
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 10px;
 }
-@media (max-width: 960px) { .qt-pipeline-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-@media (max-width: 560px) { .qt-pipeline-grid { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 960px) {
+  .qt-pipeline-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 560px) {
+  .qt-pipeline-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
 
 .qt-pipe-node {
   padding: 10px 12px;
@@ -588,7 +636,10 @@ html, body {
   font-size: 12px;
 }
 @media (max-width: 820px) {
-  .qt-mcp-row { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+  .qt-mcp-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+  }
 }
 
 .qt-latency-track {
@@ -613,34 +664,193 @@ html, body {
 }
 
 /* Semantic Color Utilities */
-.text-fg { color: var(--qt-fg); }
-.text-muted { color: var(--qt-muted); }
-.text-amber { color: var(--qt-amber); }
-.text-cyan { color: var(--qt-cyan); }
-.text-emerald { color: var(--qt-emerald); }
-.text-crimson { color: var(--qt-crimson); }
+.text-fg {
+  color: var(--qt-fg);
+}
+.text-muted {
+  color: var(--qt-muted);
+}
+.text-amber {
+  color: var(--qt-amber);
+}
+.text-cyan {
+  color: var(--qt-cyan);
+}
+.text-emerald {
+  color: var(--qt-emerald);
+}
+.text-crimson {
+  color: var(--qt-crimson);
+}
 
 @keyframes qt-pulse {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.35; }
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
 }
 @keyframes qt-flash-emerald {
-  0% { background-color: var(--qt-emerald-soft); }
-  100% { background-color: transparent; }
+  0% {
+    background-color: var(--qt-emerald-soft);
+  }
+  100% {
+    background-color: transparent;
+  }
 }
 @keyframes qt-flash-amber {
-  0% { background-color: var(--qt-amber-soft); }
-  100% { background-color: transparent; }
+  0% {
+    background-color: var(--qt-amber-soft);
+  }
+  100% {
+    background-color: transparent;
+  }
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .qt-led { animation: qt-pulse 1.8s ease-in-out infinite; }
-  .qt-flash-emerald { animation: qt-flash-emerald 1.4s ease-out; }
-  .qt-flash-amber { animation: qt-flash-amber 1.4s ease-out; }
+  .qt-flash-emerald {
+    animation: qt-flash-emerald 1.4s ease-out;
+  }
+  .qt-flash-amber {
+    animation: qt-flash-amber 1.4s ease-out;
+  }
 }
 
 #quant-app button:focus-visible,
 #quant-app a:focus-visible {
   outline: 2px solid var(--qt-cyan);
   outline-offset: 2px;
+}
+
+/* The market tape and controls stay subordinate to the portfolio. */
+.qt-ribbon-inner {
+  padding: 8px 24px;
+  gap: 8px 20px;
+}
+.qt-regime-list {
+  gap: 20px;
+}
+.qt-regime-chip {
+  padding: 0;
+  background: transparent;
+  border: 0;
+  gap: 6px;
+  font-family: var(--qt-sans);
+  font-variant-numeric: tabular-nums;
+}
+.qt-regime-chip svg {
+  display: none;
+}
+.qt-clock-node {
+  color: var(--qt-muted);
+  background: transparent;
+  border: 0;
+  padding: 0;
+  font-weight: 400;
+}
+.qt-session-track {
+  font-family: var(--qt-sans);
+  font-size: 11px;
+  gap: 12px;
+}
+.qt-sse-pill {
+  color: var(--qt-muted);
+  background: transparent;
+  border: 0;
+  padding: 0;
+}
+#sse-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--qt-muted);
+}
+.qt-demo-controls {
+  position: relative;
+}
+.qt-demo-controls summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--qt-muted);
+  padding: 6px;
+}
+.qt-demo-popover {
+  position: absolute;
+  z-index: 20;
+  top: calc(100% + 8px);
+  right: 0;
+  width: 300px;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  box-shadow: 0 8px 30px #0003;
+  font-size: 12px;
+}
+.qt-demo-popover .qt-seg-group {
+  padding: 0;
+}
+.qt-demo-popover .qt-seg-btn {
+  flex: 1;
+}
+.qt-footer {
+  font-family: var(--qt-sans);
+  font-size: 11px;
+  margin-top: 20px;
+}
+#quant-app summary:focus-visible {
+  outline: 2px solid var(--qt-accent);
+  outline-offset: 3px;
+}
+#quant-app button:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+@media (max-width: 700px) {
+  .qt-container {
+    padding-left: 12px;
+    padding-right: 12px;
+  }
+  .qt-cmd-row {
+    gap: 8px;
+  }
+  .qt-cmd-left,
+  .qt-cmd-right {
+    width: 100%;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .qt-brand-badge {
+    margin-right: 0;
+  }
+  .qt-nav-link {
+    padding: 6px 10px;
+  }
+  .qt-portal-link {
+    padding: 5px;
+    border: 0;
+    background: transparent;
+  }
+  .qt-demo-popover {
+    left: 0;
+    right: auto;
+  }
+  .qt-regime-list {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    width: 100%;
+    padding-bottom: 4px;
+  }
+  .qt-regime-chip {
+    flex-shrink: 0;
+  }
+  .qt-ribbon-inner {
+    gap: 6px;
+  }
+  .qt-session-track {
+    width: 100%;
+    justify-content: space-between;
+  }
 }

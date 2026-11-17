@@ -23,7 +23,7 @@ const apiUrl = import.meta.env.PUBLIC_API_URL || '';
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta name="generator" content={Astro.generator} />
     {redirectUrl && <meta http-equiv="refresh" content={`0;url=${redirectUrl}`} />}
-    <title>{title} · DROVER // QUANT TERMINAL</title>
+    <title>{title} · Drover</title>
   </head>
   <body>
     <div id="quant-app" data-surface="obsidian" data-risk="NORMAL" data-api-url={apiUrl}>
@@ -44,38 +44,30 @@ const apiUrl = import.meta.env.PUBLIC_API_URL || '';
         <div class="qt-container">
           <div class="qt-cmd-row">
             <div class="qt-cmd-left">
-              <a href="/" class="qt-brand-badge">[▸ DROVER // CORE v1.0]</a>
-              <span class="qt-well qt-tag-cyan">SIM:US.100</span>
-
-              <div style="display: inline-flex; align-items: center; gap: 6px;">
-                <span class="qt-mono text-muted" style="font-size: 12px;">CIRCUIT</span>
-                <div class="qt-well qt-seg-group" role="group" aria-label="Hardware Risk Mode Switch">
-                  <button type="button" data-risk-btn="NORMAL" class="qt-seg-btn">● NORMAL</button>
-                  <button type="button" data-risk-btn="DEFENSIVE" class="qt-seg-btn">▲ DEFENSIVE</button>
-                  <button type="button" data-risk-btn="HALTED" class="qt-seg-btn">■ HALTED</button>
-                </div>
-              </div>
+              <a href="/" class="qt-brand-badge"><span class="qt-brand-mark" aria-hidden="true">d</span>drover</a>
+              <nav class="qt-workspace-nav" aria-label="Workspace views">
+                <a href="/" class="qt-nav-link" aria-current={active === 'cockpit' ? 'page' : undefined}>Workspace</a>
+                <a href="/decisions" class="qt-nav-link" aria-current={active === 'execution' ? 'page' : undefined}>Activity</a>
+              </nav>
             </div>
-
-            <nav class="qt-well qt-seg-group" aria-label="HUD Sections">
-              <a href="/" class="qt-nav-link" aria-current={active === 'cockpit' ? 'page' : undefined}>[1] Cockpit</a>
-              <a href="/decisions" class="qt-nav-link" aria-current={active === 'execution' ? 'page' : undefined}>[2] Execution &amp; MCP</a>
-            </nav>
-
             <div class="qt-cmd-right">
-              {showSimButton && (
-                <button id="sim-btn" type="button" class="qt-sim-btn">⚡ Trigger 10:12 Breakout</button>
-              )}
-
-              <div class="qt-well qt-seg-group" role="group" aria-label="Terminal Surface">
-                <button type="button" data-surface-btn="obsidian" class="qt-seg-btn">Obsidian</button>
-                <button type="button" data-surface-btn="polar" class="qt-seg-btn">Polar</button>
+              <details class="qt-demo-controls">
+                <summary>Demo controls</summary>
+                <div class="qt-demo-popover qt-panel">
+                  <p class="text-muted">Explore a simulated session. These controls do not place orders.</p>
+                  <div class="qt-seg-group" role="group" aria-label="Demo risk scenario">
+                    <button type="button" data-risk-btn="NORMAL" class="qt-seg-btn">Normal</button>
+                    <button type="button" data-risk-btn="DEFENSIVE" class="qt-seg-btn">Defensive</button>
+                    <button type="button" data-risk-btn="HALTED" class="qt-seg-btn">Halted</button>
+                  </div>
+                  {showSimButton && <button id="sim-btn" type="button" class="qt-sim-btn">Run breakout demo</button>}
+                </div>
+              </details>
+              <div class="qt-well qt-seg-group" role="group" aria-label="Appearance">
+                <button type="button" data-surface-btn="obsidian" class="qt-seg-btn">Dark</button>
+                <button type="button" data-surface-btn="polar" class="qt-seg-btn">Light</button>
               </div>
-
-              <a href={docsUrl} class="qt-portal-link" target="_blank" rel="noopener noreferrer">
-                <span>Spec &amp; Docs</span>
-                <span aria-hidden="true">↗</span>
-              </a>
+              <a href={docsUrl} class="qt-portal-link" target="_blank" rel="noopener noreferrer">Design spec ↗</a>
             </div>
           </div>
         </div>
@@ -107,20 +99,10 @@ const apiUrl = import.meta.env.PUBLIC_API_URL || '';
             </div>
 
             <div class="qt-session-track">
-              <span class="text-emerald">08:45 SCRN</span>
-              <span class="text-muted">━</span>
-              <span class="text-emerald">09:30 OPEN</span>
-              <span class="text-muted">━</span>
-              <span class="text-emerald">10:05 ROT</span>
-              <span class="text-muted">━</span>
-              <span id="hud-clock-node" class="qt-clock-node">◉ 14:35 LIVE</span>
-              <span class="text-muted">╌</span>
-              <span class="text-muted">15:45 GATE</span>
-              <span class="text-muted">╌</span>
-              <span class="text-muted">16:00 CLS</span>
-              <span class="qt-sse-pill" id="sse-status-pill">
-                <span class="qt-led" id="sse-status-dot" style="display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--qt-cyan);"></span>
-                <span id="sse-status-text">MOCK DATA · REPLAY READY</span>
+              <span id="hud-clock-node" class="qt-clock-node">Sample · 14:35 ET</span>
+              <span class="qt-sse-pill" id="sse-status-pill" role="status">
+                <span id="sse-status-dot" aria-hidden="true"></span>
+                <span id="sse-status-text">Demo data</span>
               </span>
             </div>
           </div>
@@ -142,8 +124,8 @@ const apiUrl = import.meta.env.PUBLIC_API_URL || '';
       </main>
 
       <footer class="qt-container qt-footer">
-        <span>DROVER // MOOMOO SG × QODER AI TRADING AGENT CHALLENGE</span>
-        <span>VERCEL QUANT TERMINAL · KEYS [1] [2] SWITCH VIEWS</span>
+        <span>Drover · Trading workspace</span>
+        <span>Shortcuts: 1 Workspace · 2 Activity</span>
       </footer>
     </div>
 
@@ -170,7 +152,7 @@ const apiUrl = import.meta.env.PUBLIC_API_URL || '';
           tag.style.color = isDef ? 'var(--qt-amber)' : 'var(--qt-crimson)';
           msg.textContent = isDef
             ? 'All risk-increasing plans blocked · Lane 1 RISK_REVIEW triggered · trims and stop tightening remain active.'
-            : 'Working orders cancelled immediately · Open book flattening via marketable limits · Order gate locked.';
+            : 'Cancellation and flattening requested · Order gate locked. Check activity for execution status.';
           meta.textContent = isDef ? 'Day P&L ≤ −2.0% or DD ≤ −2.5%' : 'Day P&L ≤ −3.5% or Kill Switch';
           return;
         }
@@ -178,7 +160,7 @@ const apiUrl = import.meta.env.PUBLIC_API_URL || '';
         if (isSimActive && simText) {
           bar.hidden = false;
           bar.style.background = 'var(--qt-amber-soft)';
-          tag.textContent = 'REPLAY // 10:12 ET';
+          tag.textContent = 'BREAKOUT DEMO';
           tag.style.background = 'var(--qt-panel)';
           tag.style.color = 'var(--qt-amber)';
           msg.textContent = simText;
@@ -311,7 +293,7 @@ const apiUrl = import.meta.env.PUBLIC_API_URL || '';
         document.addEventListener('keydown', (e) => {
           if (e.metaKey || e.ctrlKey || e.altKey) return;
           const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase() ?? '';
-          if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+          if (tag === 'input' || tag === 'textarea' || tag === 'select' || (e.target instanceof HTMLElement && e.target.isContentEditable)) return;
           if (e.key === '1' && window.location.pathname !== '/') window.location.assign('/');
           if (e.key === '2' && window.location.pathname !== '/decisions') window.location.assign('/decisions');
         });
@@ -322,7 +304,7 @@ const apiUrl = import.meta.env.PUBLIC_API_URL || '';
 
         setDeferredLiveHook((snap) => {
           lockDemoControls(snap);
-          setConnectionPill('live', 'LIVE SSE · FASTAPI');
+          setConnectionPill('live', 'Live data');
         });
 
         connectOptionalSse(
