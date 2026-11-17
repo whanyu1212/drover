@@ -29,4 +29,4 @@ Pushes touching `docs/**` on `main` automatically trigger [`.github/workflows/de
 
 ## Status and evidence
 
-The "Where we are" and "What comes next" slides state what is built, what is pending and the local test evidence (373 Python and 18 frontend tests on 17 Nov 2026; no full-session live paper run yet). Update those slides together when a capability ships or a gate's evidence changes.
+The "Where we are" and "What comes next" slides state what is built, what is pending and the local test evidence (441 Python and 18 frontend tests on 17 Nov 2026; no full-session live paper run yet). Update those slides together when a capability ships or a gate's evidence changes.

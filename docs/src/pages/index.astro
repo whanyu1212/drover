@@ -229,7 +229,7 @@ const total = String(slides.length).padStart(2, '0');
             <li><span class="deck-label">15:45</span><h3>Overnight gate</h3><p>Positions without overnight approval and a valid stop are exited.</p></li>
             <li><span class="deck-label">16:00</span><h3>Close</h3><p>Cancel leftover orders, reconcile and record equity.</p></li>
           </ol>
-          <p class="deck-note">Times are US Eastern. Early closes are not handled yet; that is on the Gate 1 list.</p>
+          <p class="deck-note">Times are US Eastern on a regular day. A versioned NYSE calendar handles holidays and 1:00 p.m. early closes, moving the overnight gate to 15 minutes before the close.</p>
         </section>
 
         <section class="deck-slide" tabindex="-1" id="lifecycle" aria-labelledby="lifecycle-title">
@@ -277,10 +277,10 @@ const total = String(slides.length).padStart(2, '0');
           <p class="deck-eyebrow">10 / Where we are</p>
           <h2 id="progress-title">The core is built. <br />The evidence comes next.</h2>
           <div class="deck-columns">
-            <div><p class="deck-label">Built · locally tested</p><ul><li>Broker connection &amp; SQLite state</li><li>Discovery, Shortlist &amp; Decision agents</li><li>Risk engine &amp; order handling</li><li>Stale-data gate &amp; reserved exit capacity</li><li>Live terminal &amp; polling probe</li></ul></div>
-            <div><p class="deck-label">Not yet</p><ul><li>Fresh-quote pricing for exits</li><li>Early-close &amp; DST session calendar</li><li>Supervised live paper sessions</li><li>Replay &amp; research evidence</li></ul></div>
+            <div><p class="deck-label">Built · locally tested</p><ul><li>Broker connection &amp; SQLite state</li><li>Discovery, Shortlist &amp; Decision agents</li><li>Risk engine &amp; order handling</li><li>Stale-data gate &amp; safer exits</li><li>NYSE calendar &amp; live terminal</li></ul></div>
+            <div><p class="deck-label">Not yet</p><ul><li>Polling limits calibrated in market hours</li><li>Supervised live paper sessions</li><li>Restart &amp; outage drills</li><li>Replay &amp; research evidence</li></ul></div>
           </div>
-          <p class="deck-note">373 Python and 18 frontend tests pass locally (17 Nov 2026). No full trading session has been run live yet, so none of this is proven in the market.</p>
+          <p class="deck-note">441 Python and 18 frontend tests pass locally (17 Nov 2026). No full trading session has been run live yet, so none of this is proven in the market.</p>
         </section>
 
         <section class="deck-slide" tabindex="-1" id="next-step" aria-labelledby="next-title">
