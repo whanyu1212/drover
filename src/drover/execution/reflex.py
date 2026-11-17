@@ -21,7 +21,13 @@ from drover.core.models import (
     Urgency,
 )
 from drover.core.store import StateStore
-from drover.execution.executor import OrderAction, OrderExecutor, parse_order_ref
+from drover.execution.executor import (
+    ActionKind,
+    OrderAction,
+    OrderExecutor,
+    parse_order_ref,
+    raise_alert,
+)
 from drover.risk.engine import RiskEngine
 
 logger = logging.getLogger(__name__)
@@ -89,6 +95,13 @@ class Lane0Runner:
         stop_exits: list[str] = []
         if market_open and risk_state.mode is not PortfolioRiskMode.HALTED:
             stop_exits = await self._check_stops_and_targets(at=update.at)
+        else:
+            # Stops are not checked now, but alerts for positions that have since gone flat,
+            # moved to EXIT or regained a fresh quote should still clear.
+            guarded = await self._guarded_symbols()
+            await self._resolve_stop_alerts(
+                keep=set(await self._executor.stale_quotes(guarded)), at=update.at
+            )
 
         if market_open:
             conv_actions, conv_fills = await self._executor.converge(
@@ -116,10 +129,17 @@ class Lane0Runner:
         self, halt_plans: dict[str, int], *, at: datetime
     ) -> tuple[list[OrderAction], list[Fill]]:
         open_orders = await asyncio.to_thread(self._store.orders, open_only=True)
-        stale = [order for order in open_orders if not _is_halt_flatten_order(order, halt_plans)]
-        if not stale:
+        to_cancel = [o for o in open_orders if not _is_halt_flatten_order(o, halt_plans)]
+        unpriceable = await self._executor.refresh_quotes(
+            {o.symbol for o in to_cancel if o.side is OrderSide.SELL}
+        )
+        # A sell that no fresh quote could replace keeps resting: it already reduces exposure.
+        to_cancel = [
+            o for o in to_cancel if not (o.side is OrderSide.SELL and o.symbol in unpriceable)
+        ]
+        if not to_cancel:
             return [], []
-        return await self._executor.cancel_orders(stale, reason="cancelled open order", at=at)
+        return await self._executor.cancel_orders(to_cancel, reason="cancelled open order", at=at)
 
     async def _schedule_halt_flattens(self, *, at: datetime, halted_at: datetime | None) -> None:
         positions = await asyncio.to_thread(self._store.positions)
@@ -149,10 +169,40 @@ class Lane0Runner:
                 config_hash=cfg_hash,
             )
 
+    async def _guarded_symbols(self) -> set[str]:
+        """Held long positions whose plan has a stop or take-profit for Lane 0 to watch."""
+        positions = {p.symbol: p for p in await asyncio.to_thread(self._store.positions)}
+        plans = await asyncio.to_thread(self._store.plans)
+        return {
+            plan.symbol
+            for plan in plans
+            if plan.stance is not PlanStance.EXIT
+            and (plan.stop_price is not None or plan.take_profit_price is not None)
+            and (held := positions.get(plan.symbol)) is not None
+            and held.qty > 0
+        }
+
+    async def _resolve_stop_alerts(self, *, keep: set[str], at: datetime) -> None:
+        open_alerts = await asyncio.to_thread(
+            self._store.unresolved_events, ActionKind.STOP_UNPROTECTED.value
+        )
+        recovered = {symbol for symbol, _ in open_alerts} - keep
+        if recovered:
+            await asyncio.to_thread(
+                self._store.resolve_events, ActionKind.STOP_UNPROTECTED.value, recovered, at=at
+            )
+
     async def _check_stops_and_targets(self, *, at: datetime) -> list[str]:
         positions = {p.symbol: p for p in await asyncio.to_thread(self._store.positions)}
-        quotes = {q.symbol: q for q in await asyncio.to_thread(self._store.quotes)}
         plans = await asyncio.to_thread(self._store.plans)
+        # A frozen quote can hide a breach, so refresh stale ones before checking levels.
+        unprotected = await self._executor.refresh_quotes(await self._guarded_symbols())
+        for symbol in sorted(unprotected):
+            await raise_alert(
+                self._store, ActionKind.STOP_UNPROTECTED, symbol, _STOP_UNCHECKED, at=at
+            )
+        await self._resolve_stop_alerts(keep=set(unprotected), at=at)
+        quotes = {q.symbol: q for q in await asyncio.to_thread(self._store.quotes)}
         triggered: list[str] = []
         cfg_hash = self._risk.config.config_hash()
 
@@ -161,7 +211,8 @@ class Lane0Runner:
                 continue
             held = positions.get(plan.symbol)
             quote = quotes.get(plan.symbol)
-            if held is None or held.qty <= 0 or quote is None:
+            # Levels are never judged on a quote just flagged as unusable.
+            if held is None or held.qty <= 0 or quote is None or plan.symbol in unprotected:
                 continue
             breach = _level_breach(plan, quote)
             if breach is None:
@@ -206,6 +257,9 @@ class Lane0Runner:
                 level,
             )
         return triggered
+
+
+_STOP_UNCHECKED = "stop/target not checked: no fresh quote"
 
 
 def _is_halt_exit_plan(plan: SymbolPlan | None, halted_at: datetime | None) -> bool:

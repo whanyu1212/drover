@@ -231,7 +231,7 @@ _ACCOUNT_SYNC_KEY = "account_updated"
 _SESSION_KEY_PREFIX = "session:"
 _OPEN_STATUSES = (OrderStatus.SUBMITTED.value, OrderStatus.PARTIALLY_FILLED.value)
 # Execution events that stay open until resolved and surface as dashboard issues meanwhile.
-_ALERT_KINDS = ("OUTCOME_UNKNOWN", "CANCEL_FAILED", "EXIT_BLOCKED")
+_ALERT_KINDS = ("OUTCOME_UNKNOWN", "CANCEL_FAILED", "EXIT_BLOCKED", "STOP_UNPROTECTED")
 _ALERT_KIND_SQL = ", ".join("?" * len(_ALERT_KINDS))
 
 

@@ -476,3 +476,31 @@ async def test_failed_refresh_keeps_freshness(tmp_path: Path, clock: Clock) -> N
     assert current.orders == original.orders == ()
     assert current.cash == original.cash
     store.close()
+
+
+async def test_failed_polls_still_tick(store: StateStore, clock: Clock) -> None:
+    """During a quote outage Lane 0 must still run: it is what notices stale quotes."""
+
+    class QuotesDown(FakeBroker):
+        async def get_quotes(self, symbols: Sequence[str]) -> list[Quote]:
+            raise BrokerTransportError("quote_stock_quote timed out")
+
+    ingestor = Ingestor(
+        QuotesDown(clock=clock),
+        store,
+        ["US.AAPL"],
+        IngestionConfig(quote_every_s=0.0, account_every_s=60),
+        clock,
+        regime_symbols=(),
+    )
+    stop = asyncio.Event()
+    ticks: list[TickUpdate] = []
+
+    async def on_tick(update: TickUpdate) -> None:
+        ticks.append(update)
+        if len(ticks) == 2:
+            stop.set()
+
+    await asyncio.wait_for(ingestor.run(stop, on_tick=on_tick), timeout=5)
+
+    assert len(ticks) == 2

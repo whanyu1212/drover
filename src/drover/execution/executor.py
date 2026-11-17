@@ -3,7 +3,7 @@
 import asyncio
 import logging
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -13,6 +13,8 @@ from drover.broker.base import (
     BrokerAdapter,
     BrokerApiError,
     BrokerError,
+    BrokerResponseError,
+    BrokerTransportError,
     OrderOutcomeUnknownError,
 )
 from drover.core.models import (
@@ -47,6 +49,7 @@ _EXIT_ESCALATE_AFTER = 5
 _EXIT_REJECT_BACKOFF = timedelta(minutes=1)
 _EXIT_REJECT_BACKOFF_MAX = timedelta(minutes=15)
 _EXIT_RATE_CAPPED = "EXIT blocked by the order rate cap"
+_EXIT_UNPRICEABLE = "EXIT held: no fresh quote to price it"
 _REPRICE_IMMEDIATE = "repricing IMMEDIATE order"
 _REPEG_NORMAL = "re-pegging NORMAL order"
 _NORMAL_TIMED_OUT = "NORMAL timed out"
@@ -71,6 +74,9 @@ class ActionKind(StrEnum):
     # Alert event (never an order action): an EXIT is stuck or its position carried overnight.
     # Resolved once the position is flat or the symbol is no longer exiting.
     EXIT_BLOCKED = "EXIT_BLOCKED"
+    # Alert event: a held position's stop or target cannot be checked for lack of a fresh quote.
+    # Resolved once a fresh quote arrives or the position is flat.
+    STOP_UNPROTECTED = "STOP_UNPROTECTED"
 
 
 @dataclass(frozen=True)
@@ -158,6 +164,41 @@ class OrderExecutor:
             residual.append(plan.symbol)
         return residual
 
+    async def refresh_quotes(self, symbols: Collection[str]) -> dict[str, str]:
+        """Fetch fresh quotes for any of `symbols` whose stored quote is stale or missing.
+
+        One batched broker call covers every stale symbol. Returns the symbols that are still
+        stale afterwards, with the reason, so callers never act on them as if priced.
+        """
+        stale = await self.stale_quotes(symbols)
+        if not stale:
+            return {}
+        try:
+            quotes = await self._broker.get_quotes(sorted(stale))
+        except (BrokerTransportError, BrokerApiError, BrokerResponseError) as err:
+            logger.warning("on-demand quote fetch failed for %s: %s", ", ".join(sorted(stale)), err)
+            return stale
+        if quotes:
+            await asyncio.to_thread(self._store.upsert_quotes, quotes, received_at=self._clock())
+        return await self.stale_quotes(stale)
+
+    async def stale_quotes(self, symbols: Collection[str]) -> dict[str, str]:
+        """Which of `symbols` lack a fresh, usable quote now, with the reason; no fetching."""
+        if not symbols:
+            return {}
+        freshness = await asyncio.to_thread(
+            InputFreshness.from_store, self._store, self._config, at=self._clock()
+        )
+        quotes = {q.symbol: q for q in await asyncio.to_thread(self._store.quotes, list(symbols))}
+        stale: dict[str, str] = {}
+        for symbol in symbols:
+            quote = quotes.get(symbol)
+            if (reason := freshness.quote_stale_reason(symbol)) is not None:
+                stale[symbol] = reason
+            elif quote is None or quote.last_price <= 0:
+                stale[symbol] = f"no usable price for {symbol}"
+        return stale
+
     async def converge(
         self, *, at: datetime, risk_mode: PortfolioRiskMode = PortfolioRiskMode.NORMAL
     ) -> tuple[list[OrderAction], list[Fill]]:
@@ -173,8 +214,19 @@ class OrderExecutor:
 
         quotes = {q.symbol: q for q in await asyncio.to_thread(self._store.quotes)}
         equity = mark_equity(cash, list(positions.values()), quotes)
+        open_orders = await asyncio.to_thread(self._store.orders, open_only=True)
+        # Sells are priced only from fresh quotes; fetch any stale ones in one call up front.
+        await self.refresh_quotes(
+            {o.symbol for o in open_orders if o.side is OrderSide.SELL}
+            | {
+                p.symbol
+                for p in plans
+                if _reduces_position(p, positions.get(p.symbol), quotes.get(p.symbol), equity)
+            }
+        )
+        quotes = {q.symbol: q for q in await asyncio.to_thread(self._store.quotes)}
         working: dict[str, tuple[int, datetime]] = {}
-        for order in await asyncio.to_thread(self._store.orders, open_only=True):
+        for order in open_orders:
             rank = (_order_attempt(order), order.created_at)
             working[order.symbol] = min(rank, working.get(order.symbol, rank))
         # Within a priority tier, symbols with nothing working go first, then those with the
@@ -226,6 +278,15 @@ class OrderExecutor:
             return actions, fills
 
         delta, quote = await self._compute_share_delta(plan)
+        if delta < 0 and (stale := await self._sell_quote_block(plan.symbol)) is not None:
+            # A working buy now opposes the plan and rests on stale inputs: cancel it first.
+            c_act, c_fills = await self._cancel_orders(
+                [o for o in await self._open_orders_for(plan.symbol) if o.side is OrderSide.BUY],
+                reason="opposing side",
+                at=at,
+            )
+            await self._hold_unpriceable_sell(plan, stale, log=log, at=at)
+            return [*actions, *c_act], [*fills, *c_fills]
         if quote is None:
             return actions, fills
 
@@ -277,7 +338,7 @@ class OrderExecutor:
             all_orders = await asyncio.to_thread(self._store.orders)
 
         placed = await self._try_place(
-            plan=plan, side=side, qty=abs(delta), quote=quote, all_orders=all_orders, at=at
+            plan=plan, side=side, qty=abs(delta), all_orders=all_orders, at=at
         )
         if placed is not None:
             if placed.kind is ActionKind.SKIPPED_STALE:
@@ -285,6 +346,19 @@ class OrderExecutor:
             await self._record_placement_outcome(placed, log=log, at=at)
             actions.append(placed)
         return actions, fills
+
+    async def _hold_unpriceable_sell(
+        self, plan: SymbolPlan, stale: str, *, log: _PassLog, at: datetime
+    ) -> None:
+        """Hold a sell that has no fresh quote to price it.
+
+        Nothing new is sent and nothing is repriced at a stale price, while any working sell
+        keeps resting: cancelling it would leave the position with nothing working at all.
+        Exits and full liquidations alert; discretionary trims wait quietly.
+        """
+        log.stale_blocked[plan.symbol] = stale
+        if plan.stance is PlanStance.EXIT or plan.approved_weight == 0:
+            await self._flag_exit_blocked(plan.symbol, _EXIT_UNPRICEABLE, at=at)
 
     async def _record_placement_outcome(
         self, action: OrderAction, *, log: _PassLog, at: datetime
@@ -308,17 +382,7 @@ class OrderExecutor:
         )
 
     async def _flag_exit_blocked(self, symbol: str, detail: str, *, at: datetime) -> None:
-        """Record an EXIT_BLOCKED alert once per symbol and reason until it is resolved."""
-        open_alerts = await asyncio.to_thread(
-            self._store.unresolved_events, ActionKind.EXIT_BLOCKED.value
-        )
-        if (symbol, detail) in open_alerts:
-            return
-        logger.error("exit blocked for %s: %s", symbol, detail)
-        await asyncio.to_thread(
-            self._store.record_execution_event,
-            ExecutionEvent(kind=ActionKind.EXIT_BLOCKED.value, symbol=symbol, detail=detail, at=at),
-        )
+        await raise_alert(self._store, ActionKind.EXIT_BLOCKED, symbol, detail, at=at)
 
     async def _resolve_exit_alerts(
         self, plans: Sequence[SymbolPlan], positions: dict[str, Position], *, at: datetime
@@ -357,6 +421,16 @@ class OrderExecutor:
         )
         return freshness.risk_increase_block(symbol)
 
+    async def _sell_quote_block(self, symbol: str) -> str | None:
+        """Why `symbol` cannot be priced for a sell as of now (stale or missing quote), or None.
+
+        Unlike buys, sells ignore account age: reducing a position stays allowed while the
+        account refresh lags, but never at a price Drover has not seen recently.
+        """
+        stale = await self.stale_quotes([symbol])
+        reason = stale.get(symbol)
+        return f"{STALE_INPUTS_PREFIX}{reason}" if reason is not None else None
+
     async def _attempt_counts(self, plan_id: int, all_orders: list[Order]) -> tuple[int, int]:
         """Return the highest attempt number used and the attempts counted against the cap.
 
@@ -380,7 +454,7 @@ class OrderExecutor:
             logger.warning(
                 "degraded: %s",
                 "; ".join(
-                    f"{symbol} buy blocked ({stale_blocked[symbol]})" for symbol in sorted(blocked)
+                    f"{symbol} blocked ({stale_blocked[symbol]})" for symbol in sorted(blocked)
                 ),
             )
         else:
@@ -393,8 +467,14 @@ class OrderExecutor:
         sym_open = await self._open_orders_for(plan.symbol)
         if plan.stance is PlanStance.KEEP or plan.approved_weight is None:
             return await self._cancel_orders(sym_open, reason="plan switched to KEEP", at=at)
-        stale = [o for o in sym_open if not _matches_plan_id(o, plan.plan_id)]
-        return await self._cancel_orders(stale, reason="superseded plan revision", at=at)
+        superseded = [o for o in sym_open if not _matches_plan_id(o, plan.plan_id)]
+        if (
+            any(o.side is OrderSide.SELL for o in superseded)
+            and await self._sell_quote_block(plan.symbol) is not None
+        ):
+            # Without a fresh quote nothing could replace them, so older sells keep resting.
+            superseded = [o for o in superseded if o.side is not OrderSide.SELL]
+        return await self._cancel_orders(superseded, reason="superseded plan revision", at=at)
 
     async def _open_orders_for(self, symbol: str) -> list[Order]:
         open_orders = await asyncio.to_thread(self._store.orders, open_only=True)
@@ -404,18 +484,20 @@ class OrderExecutor:
         cash = await asyncio.to_thread(self._store.cash)
         quotes = {q.symbol: q for q in await asyncio.to_thread(self._store.quotes)}
         quote = quotes.get(plan.symbol)
-        if cash is None or quote is None or quote.last_price <= 0 or plan.approved_weight is None:
-            return 0, None
+        if quote is not None and quote.last_price <= 0:
+            quote = None
+        if cash is None or plan.approved_weight is None:
+            return 0, quote
         positions = {p.symbol: p for p in await asyncio.to_thread(self._store.positions)}
-        equity = mark_equity(cash, list(positions.values()), quotes)
         held = positions.get(plan.symbol)
         held_qty = held.qty if held is not None else 0
-        target_shares = (
-            0
-            if plan.stance is PlanStance.EXIT or plan.approved_weight <= 0
-            else math.floor((plan.approved_weight * equity) / quote.last_price)
-        )
-        return target_shares - held_qty, quote
+        if plan.stance is PlanStance.EXIT or plan.approved_weight <= 0:
+            # Selling everything needs no price to size, so a missing quote cannot hide an exit.
+            return -held_qty, quote
+        if quote is None:
+            return 0, None
+        equity = mark_equity(cash, list(positions.values()), quotes)
+        return math.floor((plan.approved_weight * equity) / quote.last_price) - held_qty, quote
 
     async def _try_place(
         self,
@@ -423,7 +505,6 @@ class OrderExecutor:
         plan: SymbolPlan,
         side: OrderSide,
         qty: int,
-        quote: Quote,
         all_orders: list[Order],
         at: datetime,
     ) -> OrderAction | None:
@@ -436,6 +517,22 @@ class OrderExecutor:
         backoff = self._exit_backoff.get(plan.plan_id)
         if backoff is not None and at < backoff[0]:
             return None
+        # Recheck freshness now, after any cancels and reconciles earlier in this pass, and
+        # price from the quote read right after it rather than one read before those awaits.
+        stale = (
+            await self._stale_block(plan.symbol)
+            if side is OrderSide.BUY
+            else await self._sell_quote_block(plan.symbol)
+        )
+        quote = await asyncio.to_thread(self._store.quote, plan.symbol)
+        if stale is not None or quote is None:
+            if exiting or plan.approved_weight == 0:
+                await self._flag_exit_blocked(plan.symbol, _EXIT_UNPRICEABLE, at=at)
+            return OrderAction(
+                kind=ActionKind.SKIPPED_STALE,
+                symbol=plan.symbol,
+                detail=stale or f"{STALE_INPUTS_PREFIX}no quote for {plan.symbol}",
+            )
         if _chased_past_band(plan, side, quote.last_price):
             return OrderAction(
                 kind=ActionKind.SKIPPED_BAND,
@@ -467,8 +564,6 @@ class OrderExecutor:
             )
         # Recheck immediately before submitting: cancels and reconciles earlier in this pass
         # can take long enough for inputs that were fresh to expire.
-        if side is OrderSide.BUY and (stale := await self._stale_block(plan.symbol)) is not None:
-            return OrderAction(kind=ActionKind.SKIPPED_STALE, symbol=plan.symbol, detail=stale)
 
         attempt = used + 1
         ref = make_order_ref(plan.plan_id, attempt)
@@ -655,6 +750,40 @@ def _working_cancel_reason(
     return None
 
 
+def _reduces_position(
+    plan: SymbolPlan, held: Position | None, quote: Quote | None, equity: float
+) -> bool:
+    """Whether converging `plan` would sell part or all of a held long position."""
+    if held is None or held.qty <= 0:
+        return False
+    if plan.stance is PlanStance.EXIT:
+        return True
+    return plan.approved_weight is not None and plan.approved_weight < _position_weight(
+        held, quote, equity
+    )
+
+
+def _position_weight(held: Position, quote: Quote | None, equity: float) -> float:
+    if equity <= 0:
+        return 0.0
+    value = held.qty * quote.last_price if quote is not None else held.market_value
+    return value / equity
+
+
+async def raise_alert(
+    store: StateStore, kind: ActionKind, symbol: str, detail: str, *, at: datetime
+) -> None:
+    """Record an unresolved alert event once per symbol and reason until it is resolved."""
+    open_alerts = await asyncio.to_thread(store.unresolved_events, kind.value)
+    if (symbol, detail) in open_alerts:
+        return
+    logger.error("%s for %s: %s", kind.value, symbol, detail)
+    await asyncio.to_thread(
+        store.record_execution_event,
+        ExecutionEvent(kind=kind.value, symbol=symbol, detail=detail, at=at),
+    )
+
+
 def _plan_priority(
     plan: SymbolPlan,
     held: Position | None,
@@ -665,9 +794,7 @@ def _plan_priority(
         return 0
     if plan.approved_weight is None:
         return 1
-    q = quotes.get(plan.symbol)
-    cur_mv = (held.qty * q.last_price) if (held and q) else (held.market_value if held else 0.0)
-    cur_w = cur_mv / equity if equity > 0 else 0.0
+    cur_w = _position_weight(held, quotes.get(plan.symbol), equity) if held else 0.0
     return 1 if plan.approved_weight < cur_w else 2
 
 
