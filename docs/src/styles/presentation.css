@@ -1,0 +1,442 @@
+/* The deck shares the reference site's typography and theme tokens. */
+.presentation {
+  --deck-accent: var(--ed-accent);
+}
+.deck-shell {
+  max-width: 1440px;
+  min-height: 100svh;
+  margin: auto;
+  display: flex;
+  flex-direction: column;
+}
+.deck-header,
+.deck-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  margin: 0 6%;
+  padding: 22px 0;
+}
+.deck-header {
+  border-bottom: 1px solid var(--ed-border);
+}
+.deck-brand {
+  color: var(--ed-fg);
+  text-decoration: none;
+  font: 500 34px/1 var(--ed-serif);
+  letter-spacing: -1.5px;
+}
+.deck-brand span {
+  color: var(--deck-accent);
+}
+.deck-meta,
+.deck-label,
+.deck-eyebrow,
+.deck-counter {
+  font-family: var(--ed-mono);
+  font-size: 11px;
+  letter-spacing: 1.1px;
+}
+.deck-meta {
+  color: var(--ed-muted);
+  text-transform: uppercase;
+}
+.deck-meta span {
+  padding: 0 12px;
+}
+.deck-actions {
+  display: flex;
+  align-items: center;
+  gap: 24px;
+}
+.deck-actions a,
+.deck-actions button {
+  font-size: 12px;
+}
+.deck-theme {
+  background: none;
+  border: 1px solid var(--ed-border);
+  border-radius: 24px;
+  color: var(--ed-fg);
+  padding: 7px 15px;
+  cursor: pointer;
+  font-family: inherit;
+}
+.deck-reference,
+.deck-footer > a,
+.deck-next-links a,
+.deck-mobile-detail {
+  color: var(--ed-fg);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 5px;
+}
+#deck-slides {
+  flex: 1;
+  display: grid;
+  align-items: center;
+}
+.deck-slide {
+  padding: 48px 10% 44px;
+  scroll-margin-top: 24px;
+}
+.deck-eyebrow {
+  color: var(--deck-accent);
+  text-transform: uppercase;
+  margin-bottom: 25px;
+}
+.deck-slide h1,
+.deck-slide h2 {
+  font-family: var(--ed-serif);
+  font-weight: 400;
+  letter-spacing: -2.5px;
+  line-height: 1.06;
+  max-width: 950px;
+}
+.deck-slide h1 {
+  font-size: clamp(56px, 6.5vw, 94px);
+}
+.deck-slide h2 {
+  font-size: clamp(44px, 5vw, 70px);
+}
+.deck-lede {
+  max-width: 570px;
+  color: var(--ed-muted);
+  font-size: 20px;
+  line-height: 1.55;
+  margin: 25px 0 32px;
+}
+.deck-flow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 20px;
+  align-items: center;
+  color: var(--deck-accent);
+  font: 12px/1.8 var(--ed-mono);
+  text-transform: uppercase;
+  letter-spacing: 1px;
+}
+.deck-flow span:not([aria-hidden]) {
+  border-bottom: 1px solid var(--ed-border);
+  padding: 8px 0;
+}
+.deck-name {
+  max-width: 625px;
+  margin-top: 36px;
+  color: var(--ed-muted);
+  font-size: 14px;
+}
+.deck-name strong {
+  color: var(--ed-fg);
+  font-weight: 500;
+}
+.deck-label {
+  text-transform: uppercase;
+  color: var(--deck-accent);
+}
+.deck-note {
+  margin-top: 32px;
+  font-size: 13px;
+  color: var(--ed-muted);
+  max-width: 750px;
+}
+.deck-diagram {
+  display: grid;
+  grid-template-columns: 1fr auto 1.15fr auto 1fr;
+  align-items: center;
+  gap: 24px;
+  margin-top: 40px;
+}
+.deck-node {
+  border-top: 1px solid var(--ed-border);
+  padding-top: 22px;
+}
+.deck-slide h3 {
+  font: 500 25px/1.25 var(--ed-serif);
+  margin: 10px 0 12px;
+}
+.deck-node p:not(.deck-label),
+.deck-timeline p,
+.deck-risk-states p {
+  color: var(--ed-muted);
+  font-size: 15px;
+}
+.deck-emphasis {
+  background: var(--ed-accent-soft);
+  padding: 28px;
+  border-top: 2px solid var(--deck-accent);
+}
+.deck-connector {
+  color: var(--deck-accent);
+  font-size: 24px;
+}
+.deck-boundary {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  gap: 40px;
+  align-items: center;
+  margin-top: 36px;
+  max-width: 900px;
+}
+.deck-boundary blockquote {
+  font: 400 32px/1.25 var(--ed-serif);
+  margin: 16px 0;
+}
+.deck-caption {
+  color: var(--ed-muted);
+  font-size: 13px;
+}
+.deck-boundary ul,
+.deck-status ul {
+  list-style: none;
+  margin-top: 16px;
+}
+.deck-boundary li,
+.deck-status li {
+  margin-top: 9px;
+  font-size: 19px;
+}
+.deck-timeline {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  list-style: none;
+  gap: 28px;
+  margin-top: 40px;
+}
+.deck-timeline li {
+  padding-top: 20px;
+  border-top: 1px solid var(--ed-border);
+}
+.deck-timeline h3 {
+  font-size: 24px;
+}
+.deck-risk-states {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 32px;
+  margin-top: 40px;
+}
+.deck-risk-states > div {
+  border-top: 1px solid var(--ed-border);
+  padding-top: 20px;
+}
+.deck-caveat {
+  margin-top: 34px;
+  max-width: 760px;
+  padding-left: 18px;
+  border-left: 2px solid var(--deck-accent);
+  color: var(--ed-muted);
+  font-size: 15px;
+}
+.deck-status {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 60px;
+  margin-top: 36px;
+  max-width: 850px;
+}
+.deck-status > div {
+  border-top: 1px solid var(--ed-border);
+  padding-top: 20px;
+}
+.deck-next-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 18px 32px;
+  margin-top: 32px;
+  font-size: 14px;
+}
+.deck-footer {
+  border-top: 1px solid var(--ed-border);
+  font-size: 13px;
+}
+.deck-navigation {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+}
+.deck-counter {
+  color: var(--ed-muted);
+  font-variant-numeric: tabular-nums;
+  min-width: 60px;
+}
+.deck-navigation button {
+  width: 42px;
+  height: 42px;
+  border: 1px solid var(--ed-border);
+  border-radius: 50%;
+  background: transparent;
+  color: var(--ed-fg);
+  font-size: 18px;
+  cursor: pointer;
+}
+.deck-navigation button:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+.deck-dots {
+  display: flex;
+  gap: 6px;
+}
+.deck-dots a {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 42px;
+}
+.deck-dots span {
+  width: 22px;
+  height: 3px;
+  border-radius: 3px;
+  background: var(--ed-border);
+}
+.deck-dots a[aria-current] span {
+  background: var(--deck-accent);
+}
+.deck-mobile-detail {
+  display: inline-block;
+  margin-top: 24px;
+  font-size: 13px;
+}
+.deck-skip {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  transform: translateY(-150%);
+  padding: 8px 16px;
+  background: var(--ed-surface);
+  color: var(--ed-fg);
+  z-index: 2;
+}
+.deck-skip:focus {
+  transform: none;
+}
+.presentation :focus-visible {
+  outline: 2px solid var(--deck-accent);
+  outline-offset: 5px;
+}
+@media (min-width: 761px) {
+  .deck-ready .deck-slide {
+    display: none;
+  }
+  .deck-ready .deck-slide.is-current {
+    display: block;
+  }
+  .deck-ready .deck-mobile-detail {
+    display: none;
+  }
+}
+@media (max-width: 1000px) {
+  .deck-meta {
+    display: none;
+  }
+  .deck-slide {
+    padding-inline: 7%;
+  }
+  .deck-diagram {
+    gap: 14px;
+  }
+  .deck-node .deck-label {
+    font-size: 10px;
+  }
+  .deck-timeline {
+    grid-template-columns: repeat(2, 1fr);
+  }
+}
+@media (max-width: 760px) {
+  .deck-header {
+    margin: 0 24px;
+    padding: 20px 0;
+  }
+  .deck-actions {
+    gap: 15px;
+  }
+  .deck-brand {
+    font-size: 30px;
+  }
+  .deck-slide {
+    padding: 50px 24px;
+    border-bottom: 1px solid var(--ed-border);
+  }
+  .deck-slide h1 {
+    font-size: clamp(48px, 12vw, 72px);
+    letter-spacing: -1.8px;
+  }
+  .deck-slide h2 {
+    font-size: clamp(38px, 9vw, 56px);
+    letter-spacing: -1.5px;
+  }
+  .deck-lede {
+    font-size: 18px;
+  }
+  .deck-flow {
+    gap: 12px;
+    font-size: 11px;
+  }
+  .deck-diagram,
+  .deck-boundary,
+  .deck-status,
+  .deck-risk-states {
+    grid-template-columns: 1fr;
+    gap: 24px;
+  }
+  .deck-connector {
+    display: none;
+  }
+  .deck-node .deck-label {
+    font-size: 11px;
+  }
+  .deck-name {
+    margin-top: 28px;
+  }
+  .deck-footer {
+    margin: 0 24px;
+    border-top: 0;
+    flex-wrap: wrap;
+  }
+  .deck-dots {
+    display: none;
+  }
+  .deck-navigation {
+    gap: 12px;
+  }
+  .deck-navigation button {
+    width: 44px;
+    height: 44px;
+  }
+  .deck-theme {
+    min-height: 44px;
+  }
+  .deck-reference {
+    padding-block: 12px;
+  }
+}
+@media (max-width: 380px) {
+  .deck-timeline {
+    grid-template-columns: 1fr;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  body {
+    transition: none;
+  }
+}
+@media print {
+  .deck-header,
+  .deck-footer,
+  .deck-mobile-detail,
+  .deck-skip {
+    display: none !important;
+  }
+  .deck-ready .deck-slide {
+    display: block;
+    break-after: page;
+  }
+  .deck-shell {
+    min-height: 0;
+  }
+}

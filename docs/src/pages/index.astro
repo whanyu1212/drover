@@ -1,195 +1,143 @@
 ---
-import EditorialLayout from '../layouts/EditorialLayout.astro';
-import {
-  ARCHITECTURAL_INVARIANTS,
-  PLAN_CONTRACT_SNIPPET,
-  SESSION_CADENCE,
-  THREE_LANES,
-  TRIGGER_CATALOGUE,
-} from '../data/specData';
+import '../styles/editorial.css';
+import '../styles/presentation.css';
+import { withBase } from '../lib/paths';
 
-const toc = [
-  { id: 'overview', label: 'Summary & Mental Model' },
-  { id: 'invariants', label: 'Four Invariants' },
-  { id: 'topology', label: 'Whiteboard Topology' },
-  { id: 'tiers-contract', label: 'Two-Tier & PlanUpdate' },
-  { id: 'scheduler', label: 'Three-Lane Scheduler' },
-  { id: 'cadence', label: 'US Session Cadence' },
+const dashboardUrl = import.meta.env.PUBLIC_DASHBOARD_URL || 'https://drover-web.vercel.app';
+const slides = [
+  { id: 'idea', label: 'The idea', detail: 'architecture/#invariants' },
+  { id: 'boundary', label: 'The boundary', detail: 'risk-and-execution/#mediated-mcp' },
+  { id: 'system', label: 'The architecture', detail: 'architecture/#scheduler' },
+  { id: 'lifecycle', label: 'One trade', detail: 'risk-and-execution/#walkthrough' },
+  { id: 'guardrails', label: 'The safety model', detail: 'risk-and-execution/#operating-contract' },
+  { id: 'progress', label: 'Where we are', detail: 'operations/#modules' },
+  { id: 'next-step', label: 'What comes next', detail: 'operations/#release-gates' },
 ];
 ---
-
-<EditorialLayout
-  title="Architecture & Whiteboard"
-  active="architecture"
-  toc={toc}
-  next={{ label: 'Chapter 02', title: 'Risk Engine, Mediated MCP & Execution', path: 'risk-and-execution/' }}
->
-  <header id="overview" class="ed-hero">
-    <div class="ed-kicker">Chapter 01 · Architecture Baseline v1.0 · Nov 16, 2026</div>
-    <h1 class="ed-h1">Whiteboard + Fast Reflexes: A Plan-Driven Trading Architecture</h1>
-    <p class="ed-lead">
-      Drover replaces fragile <span class="ed-mono">Event → LLM → Raw Order</span> pipelines with a persistent SQLite whiteboard holding one versioned <span class="ed-mono">SymbolPlan</span> per watched or held stock. The Qoder Agent SDK wakes on coalesced triggers to shape plans; deterministic Python enforces stops, risk modes, and limit convergence every 5 seconds.
-    </p>
-  </header>
-
-  <section id="invariants" class="ed-section">
-    <h2 class="ed-h2">Four Architectural Invariants</h2>
-    <div class="ed-invariants">
-      {ARCHITECTURAL_INVARIANTS.map((inv) => (
-        <div class="ed-inv-card">
-          <div class="ed-mono" style="font-size: 12px; color: var(--ed-accent); font-weight: 600;">INVARIANT {inv.num}</div>
-          <h3 class="ed-serif" style="font-size: 17px; font-weight: 600;">{inv.title}</h3>
-          <p style="font-size: 14px; color: var(--ed-muted);">{inv.body}</p>
+<!doctype html>
+<html lang="en" data-edition="paper">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="description" content="Drover: AI-authored plans, deterministic risk controls, and deliberate paper-trading execution. Explore the design in seven slides." />
+    <link rel="icon" type="image/svg+xml" href={withBase('favicon.svg')} />
+    <title>drover · Let AI think. Let code trade.</title>
+    <script is:inline>
+      try {
+        const saved = localStorage.getItem('drover-docs-edition');
+        const edition = saved === 'paper' || saved === 'night' ? saved : matchMedia('(prefers-color-scheme: dark)').matches ? 'night' : 'paper';
+        document.documentElement.dataset.edition = edition;
+      } catch {}
+    </script>
+  </head>
+  <body class="presentation">
+    <a href="#idea" class="deck-skip">Skip to presentation</a>
+    <div class="deck-shell" data-reference-url={withBase('architecture/')}>
+      <header class="deck-header">
+        <a class="deck-brand" href={withBase('')} aria-label="Drover presentation home">drover<span>.</span></a>
+        <span class="deck-meta">Design notes / v1.1 <span aria-hidden="true">·</span> Paper trading</span>
+        <div class="deck-actions">
+          <button type="button" class="deck-theme" aria-label="Switch to night edition" aria-pressed="false">Night</button>
+          <a href={withBase('architecture/')} class="deck-reference">Full spec ↗</a>
         </div>
-      ))}
+      </header>
+
+      <main id="deck-slides" aria-label="Drover design presentation">
+        <section class="deck-slide is-current" tabindex="-1" id="idea" aria-labelledby="idea-title">
+          <p class="deck-eyebrow">01 / The idea</p>
+          <h1 id="idea-title">Let AI think.<br />Let code trade.</h1>
+          <p class="deck-lede">A plan-driven trading system with a deliberate boundary between reasoning and execution.</p>
+          <div class="deck-flow" aria-label="Reason, plan, validate, execute"><span>Reason</span><span aria-hidden="true">→</span><span>Plan</span><span aria-hidden="true">→</span><span>Validate</span><span aria-hidden="true">→</span><span>Execute</span></div>
+          <p class="deck-name"><strong>Why “Drover”?</strong> A drover guides a herd. Here, the core guides AI-authored plans toward execution, keeping every move within defined boundaries.</p>
+          <a class="deck-mobile-detail" href={withBase(slides[0].detail)}>Read the detail ↗</a>
+        </section>
+
+        <section class="deck-slide" tabindex="-1" id="boundary" aria-labelledby="boundary-title">
+          <p class="deck-eyebrow">02 / The boundary</p>
+          <h2 id="boundary-title">A plan is a proposal.<br />Code has the final say.</h2>
+          <div class="deck-boundary">
+            <div><p class="deck-label">Agent proposes</p><blockquote>“Target 12%.<br />Exit if the thesis breaks.”</blockquote><p class="deck-caption">Target weight · stop · thesis</p></div>
+            <span class="deck-connector" aria-hidden="true">→</span>
+            <div class="deck-emphasis"><p class="deck-label">Core decides</p><ul><li>Validate the plan</li><li>Apply portfolio limits</li><li>Place and reconcile orders</li></ul></div>
+          </div>
+          <p class="deck-note">Illustrative proposal. The agent has no broker credentials and cannot submit raw orders.</p>
+          <a class="deck-mobile-detail" href={withBase(slides[1].detail)}>Read the detail ↗</a>
+        </section>
+
+        <section class="deck-slide" tabindex="-1" id="system" aria-labelledby="system-title">
+          <p class="deck-eyebrow">03 / The architecture</p>
+          <h2 id="system-title">One shared plan.<br />Two different speeds.</h2>
+          <div class="deck-diagram">
+            <div class="deck-node"><p class="deck-label">Slow brain · Lanes 1 &amp; 2</p><h3>Decision agent</h3><p>Reads fresh context.<br />Proposes a plan.</p></div>
+            <span class="deck-connector" aria-hidden="true">→</span>
+            <div class="deck-node deck-emphasis"><p class="deck-label">Shared whiteboard</p><h3>SQLite state</h3><p>Risk-approved targets,<br />stops and thesis.</p></div>
+            <span class="deck-connector" aria-hidden="true">→</span>
+            <div class="deck-node"><p class="deck-label">Fast reflexes · Lane 0</p><h3>Python core</h3><p>Enforces risk.<br />Converges orders.</p></div>
+          </div>
+          <p class="deck-note">Triggers coalesce; the agent pulls current state. The core responds independently of the LLM.</p>
+          <a class="deck-mobile-detail" href={withBase(slides[2].detail)}>Read the detail ↗</a>
+        </section>
+
+        <section class="deck-slide" tabindex="-1" id="lifecycle" aria-labelledby="lifecycle-title">
+          <p class="deck-eyebrow">04 / One trade · illustrative</p>
+          <h2 id="lifecycle-title">From a signal<br />to a controlled exit.</h2>
+          <ol class="deck-timeline">
+            <li><span class="deck-label">01 · Observe</span><h3>Price crosses a level</h3><p>Triggers merge into one review.</p></li>
+            <li><span class="deck-label">02 · Decide</span><h3>Propose a target</h3><p>Risk validates weight and stop.</p></li>
+            <li><span class="deck-label">03 · Converge</span><h3>Work the order</h3><p>Track partial fills and reconcile.</p></li>
+            <li><span class="deck-label">04 · Protect</span><h3>Respond to the stop</h3><p>Attempt an exit without the LLM.</p></li>
+          </ol>
+          <p class="deck-note">This lifecycle is covered by local integration tests. It is not a recorded trade or a guaranteed fill.</p>
+          <a class="deck-mobile-detail" href={withBase(slides[3].detail)}>Read the detail ↗</a>
+        </section>
+
+        <section class="deck-slide" tabindex="-1" id="guardrails" aria-labelledby="guardrails-title">
+          <p class="deck-eyebrow">05 / The safety model</p>
+          <h2 id="guardrails-title">Risk sets the pace.</h2>
+          <div class="deck-risk-states">
+            <div><span class="deck-label">Normal</span><h3>Trade within limits.</h3><p>Entries and adds pass deterministic checks.</p></div>
+            <div><span class="deck-label">Defensive</span><h3>Reduce exposure.</h3><p>Block increases and review the portfolio.</p></div>
+            <div><span class="deck-label">Halted</span><h3>Attempt to flatten.</h3><p>Cancel working orders and work exits when reachable.</p></div>
+          </div>
+          <p class="deck-caveat">Thresholds trigger action; they do not guarantee a loss ceiling. Virtual stops depend on polling, market hours and broker availability.</p>
+          <a class="deck-mobile-detail" href={withBase(slides[4].detail)}>Read the detail ↗</a>
+        </section>
+
+        <section class="deck-slide" tabindex="-1" id="progress" aria-labelledby="progress-title">
+          <p class="deck-eyebrow">06 / Where we are</p>
+          <h2 id="progress-title">The core is built.<br />The evidence comes next.</h2>
+          <div class="deck-status">
+            <div><p class="deck-label">Implemented · locally tested</p><ul><li>Broker + persistent state</li><li>Mediated decision agent</li><li>Risk + order convergence</li></ul></div>
+            <div><p class="deck-label">Planned</p><ul><li>Discovery + historical replay</li><li>Live dashboard backend</li><li>Supervised release validation</li></ul></div>
+          </div>
+          <p class="deck-note">Baseline: 231 Python tests passed at 9eb2c88, reviewed 17 Nov 2026. Local tests do not establish full-session reliability.</p>
+          <a class="deck-mobile-detail" href={withBase(slides[5].detail)}>Read the detail ↗</a>
+        </section>
+
+        <section class="deck-slide" tabindex="-1" id="next-step" aria-labelledby="next-title">
+          <p class="deck-eyebrow">07 / What comes next</p>
+          <h2 id="next-title">Earn the right<br />to run unattended.</h2>
+          <p class="deck-lede">First: a supervised paper session on a fixed watchlist, with visible state and tested recovery.</p>
+          <div class="deck-flow"><span>Freshness gates</span><span aria-hidden="true">→</span><span>Live telemetry</span><span aria-hidden="true">→</span><span>Recovery drills</span></div>
+          <div class="deck-next-links"><a href={withBase('operations/#release-gates')}>Explore the release gates ↗</a><a href={dashboardUrl} target="_blank" rel="noopener noreferrer">View the cockpit concept ↗</a></div>
+          <p class="deck-note">The terminal frontend exists. A live dashboard backend and recorded-session replay remain planned.</p>
+          <a class="deck-mobile-detail" href={withBase(slides[6].detail)}>Read the detail ↗</a>
+        </section>
+      </main>
+
+      <footer class="deck-footer">
+        <a data-detail-link href={withBase(slides[0].detail)}>Read the detail ↗</a>
+        <div class="deck-navigation" aria-label="Slide navigation">
+          <span class="deck-counter" aria-live="polite" aria-atomic="true">01 / 07</span>
+          <button data-direction="previous" type="button" aria-label="Previous slide" disabled>←</button>
+          <nav class="deck-dots" aria-label="Choose a slide">{slides.map((slide, index) => <a href={`#${slide.id}`} data-slide-link data-detail={withBase(slide.detail)} aria-label={`${index + 1}. ${slide.label}`} aria-current={index === 0 ? 'step' : undefined}><span></span></a>)}</nav>
+          <button data-direction="next" type="button" aria-label="Next slide">→</button>
+        </div>
+      </footer>
     </div>
-  </section>
-
-  <section id="topology" class="ed-section">
-    <h2 class="ed-h2">Shared SQLite Whiteboard Topology</h2>
-    <p class="ed-p">
-      No broker token ever crosses into the LLM subprocess. All market reads flow from <span class="ed-mono">moomoo Paper MCP</span> through Python <span class="ed-mono">Ingestor</span> into <span class="ed-mono">StateStore</span> (SQLite WAL), feeding both the <strong>Slow Brain</strong> (Lanes 1 &amp; 2) and <strong>Fast Reflexes</strong> (Lane 0).
-    </p>
-
-    <div class="ed-card" style="overflow-x: auto;">
-      <svg viewBox="0 0 840 295" style="width: 100%; min-width: 660px; height: auto; display: block;" role="img" aria-label="Drover v1.0 Shared SQLite Whiteboard flanked by Slow Brain and Fast Reflexes">
-        <defs>
-          <marker id="ed-arr-acc" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-            <path d="M0 0 L8 4 L0 8 Z" fill="var(--ed-accent)"></path>
-          </marker>
-          <marker id="ed-arr-up" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-            <path d="M0 0 L8 4 L0 8 Z" fill="var(--ed-up)"></path>
-          </marker>
-          <marker id="ed-arr-fg" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-            <path d="M0 0 L8 4 L0 8 Z" fill="var(--ed-muted)"></path>
-          </marker>
-        </defs>
-
-        <rect x="255" y="14" width="330" height="86" rx="8" fill="var(--ed-inset)" stroke="var(--ed-ink-rule)" stroke-width="1.6"></rect>
-        <text x="420" y="36" text-anchor="middle" fill="var(--ed-fg)" font-size="13" font-weight="600" class="ed-serif">SHARED WHITEBOARD · SQLite WAL</text>
-        <text x="420" y="55" text-anchor="middle" fill="var(--ed-muted)" font-size="12" class="ed-mono">Regime: SPY · QQQ · IWM · TLT · SOXX</text>
-        <text x="420" y="73" text-anchor="middle" fill="var(--ed-muted)" font-size="12" class="ed-mono">Portfolio: Positions · Cash · RiskMode</text>
-        <text x="420" y="90" text-anchor="middle" fill="var(--ed-accent)" font-size="12" class="ed-mono">SymbolPlans (target, stop, watch, thesis)</text>
-
-        <rect x="16" y="136" width="236" height="140" rx="8" fill="var(--ed-accent-soft)" stroke="var(--ed-accent)" stroke-width="1.4"></rect>
-        <text x="134" y="160" text-anchor="middle" fill="var(--ed-fg)" font-size="13" font-weight="600" class="ed-serif">SLOW BRAIN (Lanes 1 &amp; 2)</text>
-        <text x="134" y="180" text-anchor="middle" fill="var(--ed-muted)" font-size="12" class="ed-mono">Qoder SDK · tools=[]</text>
-        <text x="134" y="200" text-anchor="middle" fill="var(--ed-muted)" font-size="12">• Coalesced symbol mailbox</text>
-        <text x="134" y="218" text-anchor="middle" fill="var(--ed-muted)" font-size="12">• Mediated drover MCP</text>
-        <text x="134" y="236" text-anchor="middle" fill="var(--ed-muted)" font-size="12">• Zero broker creds</text>
-        <rect x="38" y="246" width="192" height="22" rx="4" fill="var(--ed-surface)" stroke="var(--ed-accent)"></rect>
-        <text x="134" y="261" text-anchor="middle" fill="var(--ed-accent)" font-size="12" font-weight="600" class="ed-mono">submit_plan(PlanUpdate)</text>
-
-        <rect x="300" y="140" width="240" height="56" rx="8" fill="var(--ed-surface)" stroke="var(--ed-border)" stroke-width="1.4"></rect>
-        <text x="420" y="164" text-anchor="middle" fill="var(--ed-fg)" font-size="13" font-weight="600" class="ed-serif">Graduated Risk Engine</text>
-        <text x="420" y="183" text-anchor="middle" fill="var(--ed-muted)" font-size="12" class="ed-mono">15% clamp · Asymmetric rules</text>
-
-        <rect x="300" y="218" width="240" height="58" rx="8" fill="var(--ed-surface)" stroke="var(--ed-border)" stroke-width="1.4"></rect>
-        <text x="420" y="242" text-anchor="middle" fill="var(--ed-fg)" font-size="13" font-weight="600" class="ed-serif">moomoo Paper MCP / Replay</text>
-        <text x="420" y="261" text-anchor="middle" fill="var(--ed-muted)" font-size="12" class="ed-mono">Sole holder of OAuth tokens</text>
-
-        <rect x="588" y="136" width="236" height="140" rx="8" fill="var(--ed-up-soft)" stroke="var(--ed-up)" stroke-width="1.4"></rect>
-        <text x="706" y="160" text-anchor="middle" fill="var(--ed-fg)" font-size="13" font-weight="600" class="ed-serif">FAST REFLEXES (Lane 0)</text>
-        <text x="706" y="180" text-anchor="middle" fill="var(--ed-up)" font-size="12" class="ed-mono">Pure Python · &lt;10 ms / 5s</text>
-        <text x="706" y="200" text-anchor="middle" fill="var(--ed-muted)" font-size="12">• Tick-level virtual stops</text>
-        <text x="706" y="218" text-anchor="middle" fill="var(--ed-muted)" font-size="12">• 3-state RiskMode machine</text>
-        <text x="706" y="236" text-anchor="middle" fill="var(--ed-muted)" font-size="12">• Urgency limit convergence</text>
-        <rect x="610" y="246" width="192" height="22" rx="4" fill="var(--ed-surface)" stroke="var(--ed-up)"></rect>
-        <text x="706" y="261" text-anchor="middle" fill="var(--ed-up)" font-size="12" font-weight="600" class="ed-mono">ref-idempotent orders</text>
-
-        <path d="M 255 56 L 134 56 L 134 136" fill="none" stroke="var(--ed-accent)" stroke-width="1.8" class="ed-arch-flow" marker-end="url(#ed-arr-acc)"></path>
-        <text x="142" y="48" fill="var(--ed-accent)" font-size="12" class="ed-mono">Fresh pull + triggers</text>
-        <path d="M 252 168 L 300 168" fill="none" stroke="var(--ed-accent)" stroke-width="1.8" class="ed-arch-flow" marker-end="url(#ed-arr-acc)"></path>
-        <path d="M 420 140 L 420 100" fill="none" stroke="var(--ed-muted)" stroke-width="1.8" class="ed-arch-flow" marker-end="url(#ed-arr-fg)"></path>
-
-        <path d="M 585 56 L 706 56 L 706 136" fill="none" stroke="var(--ed-up)" stroke-width="1.8" class="ed-arch-flow" marker-end="url(#ed-arr-up)"></path>
-        <text x="594" y="48" fill="var(--ed-up)" font-size="12" class="ed-mono">Converge every 5s</text>
-        <path d="M 588 247 L 540 247" fill="none" stroke="var(--ed-up)" stroke-width="1.8" class="ed-arch-flow" marker-end="url(#ed-arr-up)"></path>
-        <path d="M 300 247 L 274 247 L 274 100" fill="none" stroke="var(--ed-muted)" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#ed-arr-fg)"></path>
-      </svg>
-    </div>
-  </section>
-
-  <section id="tiers-contract" class="ed-section">
-    <h2 class="ed-h2">Two-Tier Symbol Tracking &amp; <span class="ed-mono">PlanUpdate</span> Contract</h2>
-    <p class="ed-p">
-      To avoid trading with tunnel vision while staying well inside moomoo’s 400-quote/call budget, <span class="ed-mono">StateStore</span> always polls <strong>Regime benchmarks</strong> (<span class="ed-mono">US.SPY</span>, <span class="ed-mono">US.QQQ</span>, <span class="ed-mono">US.IWM</span>, <span class="ed-mono">US.TLT</span>, <span class="ed-mono">US.SOXX</span>) alongside the 8–12 shortlisted <strong>Active watchlist</strong> equities and pinned holdings.
-    </p>
-
-    <pre class="ed-code"><code>{PLAN_CONTRACT_SNIPPET}</code></pre>
-
-    <div class="ed-quote-box">
-      <p class="ed-serif" style="font-size: 16px;">
-        “Submitting <span class="ed-mono" style="font-size: 13px;">stance="KEEP"</span> trails <span class="ed-mono" style="font-size: 13px;">stop_price</span> and <span class="ed-mono" style="font-size: 13px;">watch_levels</span> inside SQLite without placing a single broker order—eliminating churn while distinguishing intentional holds from silent agent timeouts.”
-      </p>
-    </div>
-  </section>
-
-  <section id="scheduler" class="ed-section">
-    <h2 class="ed-h2">Three-Lane Scheduler &amp; Trigger Catalogue</h2>
-    <div class="ed-ledger">
-      <div class="ed-table-wrap">
-        <table class="ed-table">
-          <thead>
-            <tr><th>Lane</th><th>Execution Cadence</th><th>Budget</th><th>Responsibility</th></tr>
-          </thead>
-          <tbody>
-            {THREE_LANES.map((row) => (
-              <tr>
-                <td class="ed-mono" style="font-weight: 600; white-space: nowrap;">{row.lane}</td>
-                <td>{row.runs}</td>
-                <td class="ed-mono" style="white-space: nowrap; color: var(--ed-accent);">{row.budget}</td>
-                <td style="color: var(--ed-muted);">{row.responsibility}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-    </div>
-
-    <div class="ed-ledger">
-      <div class="ed-table-wrap">
-        <table class="ed-table">
-          <thead>
-            <tr><th>Trigger</th><th>Lane</th><th>Condition</th><th>Purpose</th></tr>
-          </thead>
-          <tbody>
-            {TRIGGER_CATALOGUE.map((t) => (
-              <tr>
-                <td class="ed-mono" style="font-weight: 600;">{t.trigger}</td>
-                <td class="ed-mono" style="white-space: nowrap;">{t.lane}</td>
-                <td style="color: var(--ed-muted);">{t.condition}</td>
-                <td>{t.purpose}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-    </div>
-  </section>
-
-  <section id="cadence" class="ed-section">
-    <h2 class="ed-h2">Two-Pass Discovery &amp; US Session Cadence</h2>
-    <p class="ed-p">
-      Running the morning <span class="ed-mono">SCREEN</span> at <strong>08:45 ET</strong> instead of 08:30 ET lets pre-market quotes absorb 08:30 macro prints (CPI, Nonfarm Payrolls, Jobless Claims). A second pass at <strong>10:05 ET</strong> swaps up to 4 flat morning picks for genuine opening-range volume leaders.
-    </p>
-    <div class="ed-ledger">
-      <div class="ed-table-wrap">
-        <table class="ed-table">
-          <thead>
-            <tr><th>Time (ET)</th><th>Event</th><th>Action</th></tr>
-          </thead>
-          <tbody>
-            {SESSION_CADENCE.map((c) => (
-              <tr>
-                <td class="ed-mono" style="font-weight: 600; white-space: nowrap;">{c.time}</td>
-                <td class="ed-mono" style="color: var(--ed-accent); white-space: nowrap;">{c.event}</td>
-                <td style="color: var(--ed-muted);">{c.action}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-    </div>
-  </section>
-</EditorialLayout>
+    <script>
+      import { setupPresentation } from '../lib/presentation';
+      setupPresentation();
+    </script>
+  </body>
+</html>

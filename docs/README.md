@@ -1,6 +1,6 @@
 # Drover Design Specification & Docs (`docs/`)
 
-Editorial Dual-Theme (**Paper** & **Night**) technical documentation site for Drover `v1.0`, built with Astro and configured for **GitHub Pages** (`/drover/` subpath).
+Editorial presentation and design reference for Drover `v1.1`, built with Astro for **GitHub Pages** (`/drover/`). Both support **Paper** and **Night** editions.
 
 ## Local Development
 
@@ -16,3 +16,13 @@ Pushes touching `docs/**` on `main` automatically trigger [`.github/workflows/de
 
 - Set `PUBLIC_DASHBOARD_URL` (repository variable or `.env`) to point the **Launch Cockpit ↗** button to your live Vercel URL.
 - For custom domains (served at `/`), build with `DOCS_BASE=/`.
+
+## Status and evidence
+
+The spec distinguishes implemented code, local test evidence, planned requirements and paper-session validation. Its implementation baseline is commit `9eb2c88`, reviewed on 17 Nov 2026 (231 Python tests passed; no live session run for that review). Operational acceptance gates are documented in the Operations chapter. Update status and evidence together when a capability ships.
+
+## Presentation and reference
+
+- `/` presents seven slides: the idea and name, agent boundary, architecture, trade lifecycle, safety, implementation status, and next milestone. Desktop supports arrow keys, slide links, browser history and direct slide URLs; phones show a continuous reading flow. Without JavaScript, all slides remain readable.
+- `/architecture/`, `/risk-and-execution/`, and `/operations/` retain the detailed specification. Each slide links to its relevant section. Legacy architecture hashes on the old home page redirect to the reference.
+- The presentation and reference share theme preferences. Printing includes every slide.
