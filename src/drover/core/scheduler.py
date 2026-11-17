@@ -22,6 +22,7 @@ from drover.agent.runtime import AgentRole, AgentRun, run_agent
 from drover.agent.tools import ContextToolbox
 from drover.broker.base import BrokerAdapter, BrokerAuthError, BrokerError
 from drover.core import market_calendar
+from drover.core.budget import CreditBudget
 from drover.core.ingestion import Ingestor, TickUpdate
 from drover.core.models import (
     AgentRunRecord,
@@ -187,6 +188,7 @@ class ThreeLaneScheduler:
         toolbox: ContextToolbox | None = None,
         retry_backoff_s: float = 5.0,
         max_retry_backoff_s: float = 60.0,
+        credit_budget: CreditBudget | None = None,
     ) -> None:
         self._store = store
         self._broker = broker
@@ -206,6 +208,12 @@ class ThreeLaneScheduler:
         self._last_daily_refresh: dict[str, datetime] = {}
         self._consecutive_failures = 0
         self._retry_not_before: datetime | None = None
+        self._credit_budget = credit_budget
+
+    async def _budget_block(self, at: datetime) -> str | None:
+        if self._credit_budget is None:
+            return None
+        return await asyncio.to_thread(self._credit_budget.blocked, at)
 
     def _lock_ctx(self) -> contextlib.AbstractAsyncContextManager[Any]:
         return (
@@ -456,6 +464,15 @@ class ThreeLaneScheduler:
             return True
         if self.in_retry_backoff(at):
             return False
+        if (budget_block := await self._budget_block(at)) is not None:
+            logger.warning("skipping %s review: %s", lead.type.value, budget_block)
+            await asyncio.to_thread(self._store.consume_triggers, consumed_ids)
+            if is_pre_close:
+                # Deterministic risk carries on without the agent: the gate still runs.
+                flattened = await self.enforce_overnight_gate(at=self._clock())
+                if flattened:
+                    await self.converge_if_market_open()
+            return True
 
         contexts, pulled_map = await self._build_contexts(reviewed, triggers_by_sym={}, at=at)
         run_label = f"{lead.type.value}:{phase.upper()}" if phase else lead.type.value
@@ -643,6 +660,11 @@ class ThreeLaneScheduler:
             and all(o.symbol != symbol for o in open_orders)
         ):
             return await self._retire_if_dropped(symbol, consumed_ids)
+        if (budget_block := await self._budget_block(at)) is not None:
+            # Lane 0 already acted on stops and fills; only the agent's review is skipped.
+            logger.warning("skipping %s evaluation: %s", symbol, budget_block)
+            await asyncio.to_thread(self._store.consume_triggers, consumed_ids)
+            return True
 
         contexts, pulled_map = await self._build_contexts(
             [symbol], triggers_by_sym={symbol: triggers}, at=at
@@ -1055,6 +1077,7 @@ class DroverCore:
         lane0 = Lane0Runner(store, risk, executor)
         detector = TriggerDetector(store, broker, trigger_config)
         toolbox = ContextToolbox(store, broker, clock=clock)
+        credit_budget = CreditBudget(store, risk_config.max_daily_credits)
         if screen_handler is None and enable_discovery:
             discovery = DiscoveryService(
                 store=store,
@@ -1066,6 +1089,7 @@ class DroverCore:
                 toolbox=toolbox,
                 config=screener_config,
                 clock=clock,
+                credit_budget=credit_budget,
             )
             screen_handler = discovery.run_screen
         scheduler = ThreeLaneScheduler(
@@ -1081,6 +1105,7 @@ class DroverCore:
             execution_lock=execution_lock,
             screen_handler=screen_handler,
             toolbox=toolbox,
+            credit_budget=credit_budget,
         )
         return cls(
             store=store,

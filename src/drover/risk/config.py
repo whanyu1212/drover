@@ -28,6 +28,9 @@ class RiskConfig(BaseModel):
     # per account, well above these.
     reserved_exit_orders_per_min: int = Field(default=3, ge=0)
     reserved_exit_orders_per_day: int = Field(default=30, ge=0)
+    # Daily cap on agent credits across the Decision and Shortlist agents; None records spend
+    # without capping it. Once used up, agent work pauses while deterministic risk continues.
+    max_daily_credits: float | None = Field(default=None, gt=0)
     sanity_collar_pct: float = Field(default=0.01, gt=0.0, le=0.10)
     marketable_offset_pct: float = Field(default=0.0015, ge=0.0, le=0.05)
     passive_offset_pct: float = Field(default=0.001, ge=0.0, le=0.05)

@@ -18,6 +18,7 @@ from drover.agent.shortlist import (
 )
 from drover.agent.tools import ContextToolbox
 from drover.broker.base import BrokerAdapter, BrokerAuthError, BrokerError
+from drover.core.budget import CreditBudget
 from drover.core.ingestion import Ingestor
 from drover.core.models import (
     AgentRunRecord,
@@ -61,6 +62,7 @@ class DiscoveryService:
         intraday_interval: BarInterval = BarInterval.M15,
         intraday_bars: int = 52,
         daily_bars: int = 65,
+        credit_budget: CreditBudget | None = None,
     ) -> None:
         self._store = store
         self._broker = broker
@@ -74,6 +76,7 @@ class DiscoveryService:
         self._intraday_interval = intraday_interval
         self._intraday_bars = intraday_bars
         self._daily_bars = daily_bars
+        self._credit_budget = credit_budget
 
     def _lock_ctx(self) -> contextlib.AbstractAsyncContextManager[Any]:
         return (
@@ -249,6 +252,15 @@ class DiscoveryService:
             ),
         ]
         started_at = self._clock()
+        budget_block = (
+            await asyncio.to_thread(self._credit_budget.blocked, started_at)
+            if self._credit_budget is not None
+            else None
+        )
+        if budget_block is not None:
+            # Handled like a failed run: keep the prior watchlist, or seed quant picks.
+            logger.warning("shortlist skipped: %s", budget_block)
+            return [], [f"shortlist skipped: {budget_block}"], AgentRun(), started_at, True
         try:
             run = await self._agent_runner(role, prompt, tools)
         except (BrokerAuthError, asyncio.CancelledError):

@@ -17,6 +17,7 @@ from drover.broker.fake import FakeBroker
 from drover.core.ingestion import IngestionConfig, Ingestor, TickUpdate
 from drover.core.market_calendar import UnsupportedCalendarDateError
 from drover.core.models import (
+    AgentRunRecord,
     Bar,
     BarInterval,
     CashBalance,
@@ -335,6 +336,135 @@ async def test_interrupted_run_left_incomplete(
     [run] = store.agent_runs()
     assert (run.completed, run.accepted_count) == (False, 0)
     assert [t.type for t in store.pending_triggers()] == [TriggerType.PRICE_BREAK]
+
+
+def _seed_spend(store: StateStore, credits: float, at: datetime) -> None:
+    store.record_agent_run(
+        AgentRunRecord(
+            lane=2,
+            role="decision",
+            prompt="earlier",
+            accepted_count=0,
+            duration_s=1.0,
+            credits=credits,
+            started_at=at,
+        )
+    )
+
+
+async def test_spent_budget_skips_symbol_eval(tmp_path: Path) -> None:
+    """With the day's budget used up, Lane 2 consumes triggers without calling the agent."""
+    clock = Clock(T_OPEN_1012)
+    calls: list[str] = []
+
+    async def runner(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]) -> AgentRun:
+        calls.append(role.name)
+        return AgentRun()
+
+    _, store, core = _make_core(
+        tmp_path, clock, runner, risk_config=RiskConfig(max_daily_credits=1.0)
+    )
+    await core.startup()
+    _seed_spend(store, 1.0, clock.now)
+    store.add_trigger(PendingTrigger(type=TriggerType.PRICE_BREAK, symbol="US.NVDA", ts=clock.now))
+
+    assert await core.scheduler.step_once() is True
+
+    assert calls == []
+    assert store.pending_triggers() == []
+    assert len(store.agent_runs()) == 1  # only the seeded spend
+
+
+@pytest.mark.parametrize(("phase", "flattened"), [("pre_close", True), ("open", False)])
+async def test_spent_budget_skips_review(tmp_path: Path, phase: str, flattened: bool) -> None:
+    """Reviews are skipped without the agent; before the close the overnight gate still runs
+    and exits a holding that has no overnight approval."""
+    at = datetime(2026, 11, 16, 20, 46, tzinfo=UTC) if phase == "pre_close" else T_OPEN_1012
+    clock = Clock(at)
+    calls: list[str] = []
+
+    async def runner(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]) -> AgentRun:
+        calls.append(role.name)
+        return AgentRun()
+
+    broker, store, core = _make_core(
+        tmp_path, clock, runner, risk_config=RiskConfig(max_daily_credits=1.0)
+    )
+    seed = await broker.place_limit_order(
+        OrderRequest(symbol="US.NVDA", side=OrderSide.BUY, qty=100, limit_price=141.0, ref="s1")
+    )
+    broker.fill(seed, 100, 141.0)
+    await core.startup()
+    _seed_spend(store, 1.0, clock.now)
+    store.add_trigger(
+        PendingTrigger(type=TriggerType.PORTFOLIO_REVIEW, ts=clock.now, details={"phase": phase})
+    )
+
+    assert await core.scheduler.step_once() is True
+
+    assert calls == []
+    review_left = [t for t in store.pending_triggers() if t.type is TriggerType.PORTFOLIO_REVIEW]
+    assert review_left == []
+    plan = store.plan("US.NVDA")
+    assert (plan is not None and plan.stance is PlanStance.EXIT) is flattened
+
+
+async def test_spent_budget_screens_without_shortlist(tmp_path: Path) -> None:
+    """The screener falls back to its quant picks instead of calling the Shortlist agent."""
+    clock = Clock(datetime(2026, 11, 16, 16, 15, tzinfo=UTC))  # 11:15 ET
+    calls: list[str] = []
+
+    async def runner(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]) -> AgentRun:
+        calls.append(role.name)
+        return AgentRun()
+
+    broker = FakeBroker(cash=1_000_000.0, clock=clock)
+    broker.set_quote(_quote("US.SPY", 600.0, clock.now))
+    picks = (("US.NVDA", 150.0), ("US.AMD", 140.0), ("US.MSFT", 420.0))
+    for sym, px in picks:
+        broker.set_quote(_quote(sym, px, clock.now))
+    broker.set_screened_stocks(
+        [
+            ScreenedStock(
+                symbol=sym,
+                name=sym.removeprefix("US."),
+                last_price=px,
+                market_cap=100e9,
+                change_1d_pct=2.0,
+                turnover_1d=1e9,
+                avg_turnover_20d=500e6,
+            )
+            for sym, px in picks
+        ]
+    )
+    store = StateStore(tmp_path / "budget_screen.db")
+    _seed_spend(store, 1.0, clock.now)
+    core = DroverCore.build(
+        store=store,
+        broker=broker,
+        ingestor=Ingestor(
+            broker,
+            store,
+            ("US.NVDA",),
+            IngestionConfig(quote_every_s=0.0, account_every_s=0.0),
+            clock=clock,
+            regime_symbols=("US.SPY",),
+        ),
+        decision_runner=runner,
+        risk_config=RiskConfig(max_daily_credits=1.0),
+        clock=clock,
+        enable_discovery=True,
+        screener_config=ScreenerConfig(min_watchlist_size=2, max_watchlist_size=3),
+    )
+    await core.startup()
+
+    await core.step()
+
+    assert calls == []
+    assert {entry.symbol for entry in store.watchlist()} == {sym for sym, _ in picks}
+    screen_run = store.agent_runs()[0]
+    assert screen_run.role == "shortlist" and screen_run.credits is None
+    assert screen_run.rejected_errors[0].startswith("shortlist skipped: agent credit budget")
 
 
 async def test_startup_refuses_uncovered_calendar(tmp_path: Path) -> None:
