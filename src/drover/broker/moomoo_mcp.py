@@ -56,6 +56,8 @@ _ACCOUNT_FIELDS: dict[str, tuple[str, ...]] = {
     "sim_trade_cancel_order": ("acc_id", "market"),
 }
 ALLOWED_TOOLS = frozenset(_ACCOUNT_FIELDS)
+_QUOTE_MARKET_TOOLS = frozenset({"quote_plate_list"})
+_QUOTE_MARKET_BY_ACCOUNT_MARKET: dict[int, str] = {US_MARGIN_MARKET: "US"}
 
 
 @dataclass(frozen=True)
@@ -161,12 +163,24 @@ class GuardedToolCaller:
     def _check_account(
         self, tool: str, account_fields: tuple[str, ...], args: Mapping[str, Any]
     ) -> None:
-        expected = {"acc_id": self._account.acc_id, "market": self._account.market}
-        for field in ("acc_id", "market"):
-            if field in account_fields:
-                if args.get(field) != expected[field]:
-                    raise AccountMismatchError(
-                        f"{tool} {field}={args.get(field)!r}, expected {expected[field]!r}"
-                    )
-            elif field in args:
-                raise AccountMismatchError(f"{tool} does not take {field}")
+        if "acc_id" in account_fields:
+            if args.get("acc_id") != self._account.acc_id:
+                raise AccountMismatchError(
+                    f"{tool} acc_id={args.get('acc_id')!r}, expected {self._account.acc_id!r}"
+                )
+        elif "acc_id" in args:
+            raise AccountMismatchError(f"{tool} does not take acc_id")
+
+        if "market" in account_fields:
+            if args.get("market") != self._account.market:
+                raise AccountMismatchError(
+                    f"{tool} market={args.get('market')!r}, expected {self._account.market!r}"
+                )
+        elif tool in _QUOTE_MARKET_TOOLS:
+            expected_quote_market = _QUOTE_MARKET_BY_ACCOUNT_MARKET.get(self._account.market)
+            if expected_quote_market is None or args.get("market") != expected_quote_market:
+                raise AccountMismatchError(
+                    f"{tool} market={args.get('market')!r}, expected {expected_quote_market!r}"
+                )
+        elif "market" in args:
+            raise AccountMismatchError(f"{tool} does not take market")

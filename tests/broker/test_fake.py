@@ -4,7 +4,15 @@ import pytest
 
 from drover.broker.base import BrokerAdapter, BrokerApiError
 from drover.broker.fake import FakeBroker
-from drover.core.models import OrderRequest, OrderSide, OrderStatus
+from drover.core.models import (
+    OrderRequest,
+    OrderSide,
+    OrderStatus,
+    Quote,
+    ScreenFilter,
+    ScreenSortField,
+    SectorMover,
+)
 
 NOW = datetime(2026, 11, 16, 15, 0, tzinfo=UTC)
 
@@ -55,3 +63,64 @@ async def test_cannot_cancel_filled_order() -> None:
 
     with pytest.raises(BrokerApiError):
         await broker.cancel_order(order_id)
+
+
+async def test_fake_broker_synthesizes_screen_snapshots_and_sectors() -> None:
+    broker = FakeBroker(clock=lambda: NOW)
+    broker.set_quote(
+        Quote(
+            symbol="US.SPY",
+            last_price=600.0,
+            prev_close=595.0,
+            open=596.0,
+            high=601.0,
+            low=595.0,
+            volume=50_000_000,
+            ts=NOW,
+        )
+    )
+    broker.set_quote(
+        Quote(
+            symbol="US.NVDA",
+            last_price=160.0,
+            prev_close=150.0,
+            open=152.0,
+            high=161.0,
+            low=151.0,
+            volume=2_000_000,
+            ts=NOW,
+        )
+    )
+    broker.set_quote(
+        Quote(
+            symbol="US.AMD",
+            last_price=140.0,
+            prev_close=145.0,
+            open=144.0,
+            high=145.0,
+            low=139.0,
+            volume=1_000_000,
+            ts=NOW,
+        )
+    )
+    broker.set_sector_movers(
+        [
+            SectorMover(
+                plate_code="US.LIST1",
+                plate_name="Semiconductors",
+                change_pct=3.5,
+                turnover=5e9,
+                leaders=("US.NVDA", "US.AMD", "US.AVGO"),
+            )
+        ]
+    )
+
+    screened = await broker.screen_stocks(
+        ScreenFilter(sort_by=ScreenSortField.CHANGE_1D, min_avg_turnover_20d=0.0)
+    )
+    snaps = await broker.get_market_snapshots(["US.NVDA", "US.AMD"])
+    movers = await broker.get_sector_movers(limit=5, leaders_per_sector=2)
+
+    assert [s.symbol for s in screened] == ["US.NVDA", "US.AMD"]
+    assert [s.symbol for s in snaps] == ["US.NVDA", "US.AMD"]
+    assert movers[0].leaders == ("US.NVDA", "US.AMD")

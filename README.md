@@ -79,6 +79,13 @@ uv run python scripts/broker_smoke.py --account <PAPER_ACCOUNT_ID>
 
 # Poll live quotes, bars, and account state into SQLite (read-only on orders)
 uv run python scripts/run_ingestion.py --account <PAPER_ACCOUNT_ID> --seconds 60
+
+# Run Pass-1/2 quantitative screener (zero LLM credits) or full Shortlist dry run (read-only)
+uv run python scripts/screen_dry_run.py --account <PAPER_ACCOUNT_ID> --quant-only
+uv run --env-file .env python scripts/screen_dry_run.py --account <PAPER_ACCOUNT_ID> --phase post_open
+
+# Run closed-loop paper core with scheduled 08:45 / 10:05 ET discovery (--fixed-watchlist opts out)
+uv run --env-file .env python scripts/run_core.py --account <PAPER_ACCOUNT_ID>
 ```
 
 ### Read-only polling measurements

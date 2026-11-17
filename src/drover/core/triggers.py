@@ -85,6 +85,11 @@ class TriggerDetector:
                 continue
             plan = await asyncio.to_thread(self._store.plan, quote.symbol)
             source_key, levels = _watch_source(quote.symbol, plan, watchlist_by_sym)
+            if (
+                quote.symbol in self._level_states
+                and self._source_keys.get(quote.symbol) == source_key
+            ):
+                continue
             self._source_keys[quote.symbol] = source_key
             self._level_states[quote.symbol] = {
                 level: _anchor_side(quote.last_price, level) for level in levels
@@ -262,7 +267,8 @@ class TriggerDetector:
         """Record existing headlines at startup so stale items do not fire `NEWS` triggers."""
         for symbol in sorted(set(tradable_symbols)):
             await self._poll_symbol_news(symbol, at=at, emit=False)
-        self._next_news_poll = at + timedelta(seconds=self._config.news_poll_every_s)
+        if self._next_news_poll is None:
+            self._next_news_poll = at + timedelta(seconds=self._config.news_poll_every_s)
 
     async def poll_news(
         self,

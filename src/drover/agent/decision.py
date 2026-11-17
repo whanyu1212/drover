@@ -5,7 +5,7 @@ import logging
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, time
-from typing import Any, Literal, cast
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
@@ -13,12 +13,11 @@ from qoder_agent_sdk import SdkMcpTool, tool
 
 from drover.agent.runtime import AgentRole
 from drover.agent.tools import (
-    MAX_BARS_PER_CALL,
-    MAX_SYMBOLS_PER_CALL,
     READ_TOOL_NAMES,
     UNTRUSTED_CLOSE,
     UNTRUSTED_OPEN,
     sanitize_untrusted_text,
+    validate_us_read_args,
 )
 from drover.core.models import (
     Bar,
@@ -208,17 +207,7 @@ def decision_role(
             if sym not in allowed_tradable:
                 return f"submit_plan for {sym!r}: only tradable symbols are allowed"
             return None
-
-        symbols = _symbols_in(args)
-        non_us = [s for s in symbols if not s.startswith("US.")]
-        if non_us:
-            return f"{tool_name} for {non_us}: only US.* symbols are allowed"
-        if len(symbols) > MAX_SYMBOLS_PER_CALL:
-            return f"{tool_name}: at most {MAX_SYMBOLS_PER_CALL} symbols per call"
-        count = args.get("count")
-        if isinstance(count, int) and count > MAX_BARS_PER_CALL:
-            return f"{tool_name} count={count}: at most {MAX_BARS_PER_CALL} bars per call"
-        return None
+        return validate_us_read_args(tool_name, args)
 
     return AgentRole(
         name="decision",
@@ -228,16 +217,6 @@ def decision_role(
         max_turns=max_turns,
         timeout_s=timeout_s,
     )
-
-
-def _symbols_in(args: Mapping[str, Any]) -> list[str]:
-    found: list[str] = []
-    if "symbol" in args:
-        found.append(str(args["symbol"]))
-    raw_list: object = args.get("symbols")
-    if isinstance(raw_list, list):
-        found.extend(str(item) for item in cast(list[object], raw_list))
-    return found
 
 
 def submit_plan_tool(accepted: list[PlanUpdate], rejected: list[str]) -> SdkMcpTool[Any]:

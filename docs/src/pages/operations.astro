@@ -30,7 +30,7 @@ const toc = [
     <div class="ed-ledger"><div class="ed-table-wrap"><table class="ed-table">
       <thead><tr><th>Mode</th><th>Status</th><th>Evidence or completion requirement</th></tr></thead>
       <tbody>
-        <tr><td>MoomooBroker · paper account</td><td>Implemented; locally tested</td><td><span class="ed-mono">scripts/run_core.py</span> wires ingestion, scheduler, decision agent, risk and execution. Full-session operational validation remains outstanding.</td></tr>
+        <tr><td>MoomooBroker · paper account</td><td>Implemented; locally tested</td><td><span class="ed-mono">scripts/run_core.py</span> wires ingestion, scheduler, <span class="ed-mono">DiscoveryService</span>, decision agent, risk and execution. Full-session operational validation remains outstanding.</td></tr>
         <tr><td>FakeBroker</td><td>Implemented; test support</td><td><span class="ed-mono">tests/core/test_scheduler.py</span> exercises the closed loop with controlled inputs. This is not a historical fill simulator.</td></tr>
         <tr><td>ReplayBroker</td><td>Planned</td><td>Replay recorded market/account events, tool results and decisions against a virtual clock. Prove no future-data access and deterministic core outcomes.</td></tr>
         <tr><td>HistoricalSim</td><td>Planned</td><td>Specify point-in-time data and intrabar fill assumptions; run holdout evaluation with transaction-cost sensitivity.</td></tr>
@@ -78,7 +78,7 @@ const toc = [
 
   <section id="production" class="ed-section">
     <h2 class="ed-h2">Deployment &amp; Recovery</h2>
-    <p class="ed-p"><strong>Implemented:</strong> a local core runner, static terminal frontend and GitHub Pages docs deployment workflow. <strong>Planned:</strong> a GCP VM running core and a read-only FastAPI dashboard, systemd supervision, TLS access, and SQLite replication to GCS. No deployed-service health or backup/restore claim is made by this repository review.</p>
+    <p class="ed-p"><strong>Implemented:</strong> a local core runner, read-only FastAPI SSE dashboard API (<span class="ed-mono">scripts/run_dashboard.py</span>), static terminal frontend and GitHub Pages docs deployment workflow. <strong>Planned:</strong> a GCP VM running core and dashboard, systemd supervision, TLS access, and SQLite replication to GCS. No deployed-service health or backup/restore claim is made by this repository review.</p>
     <div class="ed-card">
       <ul style="padding-left: 18px; display: flex; flex-direction: column; gap: 10px;">
         <li>Keep the core as the trading-state writer. Serve dashboard reads through a read-only database connection; define authenticated access and explicit CORS origins before exposing account telemetry.</li>
@@ -102,7 +102,7 @@ const toc = [
         <tr><td>Equity snapshots</td><td>Timestamp, total assets, cash and market value</td><td>Aligned benchmark value, risk mode and data-quality status for attribution</td></tr>
       </tbody>
     </table></div></div>
-    <p class="ed-p"><strong>Dashboard contract — planned backend:</strong> version each snapshot and include sequence/session IDs, generated-at time and last quote/account sync times. Support reconnect/resync and a heartbeat age limit. Test LIVE, MOCK, STALE and REPLAY as distinct modes. The existing client validates snapshots but closes the stream on error; it retains stale live values or mock fixtures, and does not replay recorded sessions.</p>
+    <p class="ed-p"><strong>Dashboard contract — live SSE implemented; replay planned:</strong> <span class="ed-mono">drover.dashboard</span> serves versioned <span class="ed-mono">TerminalSnapshot</span> payloads with sequence/session IDs, generated-at time, quote/account sync times, <span class="ed-mono">/healthz</span> and <span class="ed-mono">/readyz</span>. The terminal handles LIVE, MOCK and STALE states with reconnect/backoff; recorded-session REPLAY remains planned.</p>
     <p class="ed-p"><strong>Acceptance:</strong> trace every submitted order back through its plan, risk decision, agent run and triggering inputs; render the same evidence in the terminal. A disconnected or silent stream must become visibly stale. Daily attribution and drift reports remain planned.</p>
   </section>
 
@@ -132,7 +132,7 @@ const toc = [
     <p class="ed-p">All gates below are outstanding. Passing local tests is necessary but does not establish live reliability or profitable behavior.</p>
     <ol class="ed-steps">
       <li><strong>1 · Supervised fixed-watchlist paper release.</strong> Implement the Chapter 02 freshness, emergency-exit and session contracts; connect minimum live telemetry. Retain three complete supervised sessions plus controlled disconnect/restart and ambiguous-order drills. Require no duplicate orders, no new exposure from stale inputs, reconciled broker/local state, and visible resolution or escalation of every remaining order/position. This is an engineering gate, not a profitability claim.</li>
-      <li><strong>2 · Discovery integration.</strong> Implement the quant ranker, shortlist role and submission tools; wire the screen handler into the runner. Verify both scheduled screens, preserved holdings, watchlist-size limits and the maximum four flat-symbol replacements at the second screen.</li>
+      <li><strong>2 · Discovery integration (implemented · locally tested; live acceptance pending).</strong> The quant ranker (<span class="ed-mono">drover.screener</span>), Shortlist role, submission tools, and <span class="ed-mono">run_core.py</span> wiring are implemented and locally tested for both scheduled screens, preserved holdings, watchlist-size limits, post-screen priming, and the maximum four flat-symbol replacements at the second screen. Live regular-session screen evidence remains outstanding alongside Gate 1.</li>
       <li><strong>3 · Replay and research evidence.</strong> Implement point-in-time recording, deterministic recorded-decision replay and the historical fill model. Pass future-data rejection tests and publish frozen holdout/baseline results, agent-cost accounting and daily attribution.</li>
       <li><strong>4 · Unattended operations.</strong> Supply deployment artifacts, alerts, access controls, a restore drill meeting declared RPO/RTO, and an operator runbook. Retain paper-session evidence showing these controls working before marking the release operationally validated.</li>
     </ol>

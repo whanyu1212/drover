@@ -14,7 +14,14 @@ from drover.broker.base import (
 )
 from drover.broker.moomoo import MoomooBroker
 from drover.broker.moomoo_mcp import PaperAccount
-from drover.core.models import BarInterval, OrderRequest, OrderSide, OrderStatus
+from drover.core.models import (
+    BarInterval,
+    OrderRequest,
+    OrderSide,
+    OrderStatus,
+    ScreenFilter,
+    ScreenSortField,
+)
 from tests.broker import payloads
 from tests.broker.recorded import RecordedCaller
 
@@ -381,3 +388,135 @@ async def test_rejects_foreign_prefixed_position_symbol() -> None:
 
     with pytest.raises(BrokerResponseError, match=r"HK\.00700"):
         await broker.get_positions()
+
+
+async def test_screen_stocks_paginates_scales_and_normalises() -> None:
+    page1 = payloads.stock_screen_page(
+        [payloads.stock_screen_item(code="US.NVDA", name="NVIDIA")],
+        has_more=True,
+        next_key="1",
+    )
+    page2 = payloads.stock_screen_page(
+        [
+            payloads.stock_screen_item(
+                code="MU",
+                name="Micron Technology",
+                last_price_milli="719020",
+                mktcap_milli="812056263432020",
+                chg_1d_milli="-7617",
+                chg_20d_milli=None,
+                amp_1d_milli="2921",
+                turnover_1d_milli="19707709950000",
+                turnover_20d_sum_milli="498930557689000",
+            )
+        ],
+        has_more=False,
+        next_key="-1",
+    )
+    broker, caller = await _verified_broker({"quote_stock_screen": [page1, page2]})
+
+    stocks = await broker.screen_stocks(
+        ScreenFilter(
+            min_price=15.0,
+            min_market_cap=5_000_000_000.0,
+            min_avg_turnover_20d=50_000_000.0,
+            sort_by=ScreenSortField.ABS_CHANGE_1D,
+            limit=2,
+        )
+    )
+
+    assert len(stocks) == 2
+    assert stocks[0].symbol == "US.NVDA"
+    assert stocks[0].last_price == pytest.approx(156.14)
+    assert stocks[0].change_1d_pct == pytest.approx(-4.12)
+    assert stocks[0].change_20d_pct == pytest.approx(-28.075)
+    assert stocks[0].avg_turnover_20d == pytest.approx(799_872_280_897.0 / 20.0)
+    assert stocks[1].symbol == "US.MU"
+    assert stocks[1].change_20d_pct == 0.0
+    screen_calls = [args for tool, args in caller.calls if tool == "quote_stock_screen"]
+    assert len(screen_calls) == 2
+    assert screen_calls[1]["next_key"] == "1"
+    # 50M/day threshold converts to 1B 20-day sum scaled by 1,000 -> 1_000_000_000_000.
+    turnover_query = next(
+        q["cumulative_property_query"]
+        for q in screen_calls[0]["screen_queries"]
+        if "cumulative_property_query" in q
+    )
+    assert turnover_query["lower"]["value"] == 1_000_000_000_000
+
+
+async def test_market_snapshots_parses_regular_and_premarket() -> None:
+    inactive_pre = {
+        **payloads.MARKET_SNAPSHOT["data"]["snapshot_list"][0],
+        "code": "MSFT",
+        "pre_price": 0,
+        "pre_volume": 0,
+        "suspension": True,
+        "equity_valid": False,
+    }
+    snap_reply = {
+        "ret_code": 0,
+        "data": {
+            "snapshot_list": [
+                *payloads.MARKET_SNAPSHOT["data"]["snapshot_list"],
+                inactive_pre,
+            ]
+        },
+    }
+    broker, caller = await _verified_broker({"quote_market_snapshot": [snap_reply]})
+
+    snaps = await broker.get_market_snapshots(["US.AAPL", "US.AAPL", "US.MSFT"])
+
+    assert caller.calls[-1] == ("quote_market_snapshot", {"code_list": ["US.AAPL", "US.MSFT"]})
+    assert len(snaps) == 2
+    assert snaps[0].pre_price == pytest.approx(358.10)
+    assert snaps[0].pre_change_pct == pytest.approx(0.907)
+    assert snaps[0].volume_ratio == pytest.approx(1.32)
+    assert snaps[1].symbol == "US.MSFT"
+    assert snaps[1].pre_price is None
+    assert snaps[1].suspended is True
+    assert snaps[1].equity_valid is False
+
+
+async def test_sector_movers_ranks_plates_and_filters_non_stocks() -> None:
+    broker, caller = await _verified_broker(
+        {
+            "quote_plate_list": [payloads.PLATE_LIST],
+            "quote_stock_quote": [payloads.PLATE_QUOTES],
+            "quote_plate_stock": [payloads.PLATE_STOCK],
+        }
+    )
+
+    movers = await broker.get_sector_movers(limit=1, leaders_per_sector=2, pre_market=True)
+
+    assert len(movers) == 1
+    assert movers[0].plate_code == "US.LIST2431"
+    assert movers[0].plate_name == "Internet Retail"
+    assert movers[0].change_pct == pytest.approx(2.0)
+    assert movers[0].leaders == ("US.AMZN", "US.BABA")
+    plate_call = next(args for tool, args in caller.calls if tool == "quote_plate_stock")
+    assert plate_call["sort_field"] == "PRE_TURNOVER"
+    assert plate_call["price_type"] == "BEFORE"
+
+
+async def test_sector_movers_skips_null_plate_quotes() -> None:
+    plate_quotes = {
+        "ret_code": 0,
+        "data": {
+            "quote_list": [
+                {"code": "US.LIST2511", "last_price": None, "prev_close_price": 100.0},
+                *payloads.PLATE_QUOTES["data"]["quote_list"][1:],
+            ]
+        },
+    }
+    broker, _ = await _verified_broker(
+        {
+            "quote_plate_list": [payloads.PLATE_LIST],
+            "quote_stock_quote": [plate_quotes],
+            "quote_plate_stock": [payloads.PLATE_STOCK],
+        }
+    )
+
+    movers = await broker.get_sector_movers(limit=2, leaders_per_sector=1)
+
+    assert [m.plate_code for m in movers] == ["US.LIST2431"]

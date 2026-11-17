@@ -107,20 +107,20 @@ const slides = [
           <p class="deck-eyebrow">06 / Where we are</p>
           <h2 id="progress-title">The core is built.<br />The evidence comes next.</h2>
           <div class="deck-status">
-            <div><p class="deck-label">Implemented · locally tested</p><ul><li>Broker + persistent state</li><li>Mediated decision agent</li><li>Risk + order convergence</li></ul></div>
-            <div><p class="deck-label">Planned</p><ul><li>Discovery + historical replay</li><li>Live dashboard backend</li><li>Supervised release validation</li></ul></div>
+            <div><p class="deck-label">Implemented · locally tested</p><ul><li>Broker + persistent state</li><li>Decision &amp; Shortlist agents</li><li>Risk, convergence + live SSE telemetry</li></ul></div>
+            <div><p class="deck-label">Planned</p><ul><li>Historical replay + backtest</li><li>Recorded replay in terminal</li><li>Supervised session validation</li></ul></div>
           </div>
-          <p class="deck-note">Baseline: 231 Python tests passed at 9eb2c88, reviewed 17 Nov 2026. Local tests do not establish full-session reliability.</p>
+          <p class="deck-note">Local unit and closed-loop tests pass; local tests do not establish full-session live reliability.</p>
           <a class="deck-mobile-detail" href={withBase(slides[5].detail)}>Read the detail ↗</a>
         </section>
 
         <section class="deck-slide" tabindex="-1" id="next-step" aria-labelledby="next-title">
           <p class="deck-eyebrow">07 / What comes next</p>
           <h2 id="next-title">Earn the right<br />to run unattended.</h2>
-          <p class="deck-lede">First: a supervised paper session on a fixed watchlist, with visible state and tested recovery.</p>
-          <div class="deck-flow"><span>Freshness gates</span><span aria-hidden="true">→</span><span>Live telemetry</span><span aria-hidden="true">→</span><span>Recovery drills</span></div>
+          <p class="deck-lede">First: a supervised paper session with visible live telemetry, freshness gates, and tested recovery.</p>
+          <div class="deck-flow"><span>Freshness gates</span><span aria-hidden="true">→</span><span>Supervised sessions</span><span aria-hidden="true">→</span><span>Replay &amp; recovery</span></div>
           <div class="deck-next-links"><a href={withBase('operations/#release-gates')}>Explore the release gates ↗</a><a href={dashboardUrl} target="_blank" rel="noopener noreferrer">View the cockpit concept ↗</a></div>
-          <p class="deck-note">The terminal frontend exists. A live dashboard backend and recorded-session replay remain planned.</p>
+          <p class="deck-note">The terminal frontend and read-only FastAPI SSE backend exist; recorded-session replay and full-session validation remain planned.</p>
           <a class="deck-mobile-detail" href={withBase(slides[6].detail)}>Read the detail ↗</a>
         </section>
       </main>

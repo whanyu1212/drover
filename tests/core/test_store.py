@@ -706,3 +706,29 @@ def test_current_state_reports_overflow(store: StateStore) -> None:
     assert all(order.status is OrderStatus.SUBMITTED for order in state.orders)
     assert all(event.kind == "OUTCOME_UNKNOWN" for event in state.execution_events)
     assert state.open_order_count == state.unresolved_execution_count == 3
+
+
+def test_consume_triggers_preserves_recorded_run_id(store: StateStore, db_path: Path) -> None:
+    trig = store.add_trigger(
+        PendingTrigger(type=TriggerType.SCREEN, ts=T0, details={"phase": "pre_open"})
+    )
+    assert trig.trigger_id is not None
+    run_id = store.record_agent_run(
+        AgentRunRecord(
+            lane=1,
+            role="shortlist",
+            symbols=("US.NVDA",),
+            prompt="screen",
+            accepted_count=1,
+            duration_s=1.0,
+            started_at=T0,
+        ),
+        consumed_trigger_ids=[trig.trigger_id],
+    )
+    store.consume_triggers([trig.trigger_id])
+
+    with sqlite3.connect(db_path) as raw:
+        consumed_by = raw.execute(
+            "SELECT consumed_by_run_id FROM triggers WHERE trigger_id=?", (trig.trigger_id,)
+        ).fetchone()[0]
+    assert consumed_by == run_id

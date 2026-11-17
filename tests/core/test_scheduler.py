@@ -1,4 +1,5 @@
 import asyncio
+import sqlite3
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -9,6 +10,7 @@ from qoder_agent_sdk import SdkMcpTool
 
 from drover.agent.decision import SUBMIT_PLAN
 from drover.agent.runtime import AgentRole, AgentRun, ToolCall, drover_tool
+from drover.agent.shortlist import SUBMIT_WATCHLIST
 from drover.broker.base import BrokerApiError, BrokerAuthError, BrokerTransportError
 from drover.broker.fake import FakeBroker
 from drover.core.ingestion import IngestionConfig, Ingestor, TickUpdate
@@ -16,6 +18,7 @@ from drover.core.models import (
     Bar,
     BarInterval,
     CashBalance,
+    MarketSnapshot,
     OrderRequest,
     OrderSide,
     PendingTrigger,
@@ -23,6 +26,8 @@ from drover.core.models import (
     PlanUpdate,
     PortfolioRiskMode,
     Quote,
+    ScreenedStock,
+    SectorMover,
     TriggerType,
     WatchlistEntry,
 )
@@ -36,10 +41,12 @@ from drover.core.scheduler import (
 )
 from drover.core.store import StateStore
 from drover.core.triggers import DEFAULT_TRIGGER_CONFIG, TriggerConfig, TriggerDetector
+from drover.dashboard.snapshot import read_snapshot
 from drover.execution.executor import OrderExecutor
 from drover.execution.reflex import Lane0Runner
 from drover.risk.config import DEFAULT_RISK_CONFIG, RiskConfig
 from drover.risk.engine import RiskEngine
+from drover.screener import ScreenerConfig
 
 # Mon 16 Nov 2026 10:12:00 ET = 15:12:00 UTC (inside regular US session).
 T_OPEN_1012 = datetime(2026, 11, 16, 15, 12, tzinfo=UTC)
@@ -2132,3 +2139,679 @@ async def test_startup_failure_recorded(tmp_path: Path, monkeypatch: pytest.Monk
     assert state.runtime.started_at == clock.now
     assert state.heartbeat_at is None
     assert state.account_updated_at is None
+
+
+async def test_closed_loop_discovery_rotation_priming_and_restart_hydration(
+    tmp_path: Path,
+) -> None:
+    """Gate 2 end-to-end: pre_open -> breakout fill -> post_open rotation -> restart."""
+    clock = Clock(datetime(2026, 11, 16, 13, 50, tzinfo=UTC))  # 08:50 ET
+    db_path = tmp_path / "discovery.db"
+    universe_syms = [
+        "US.NVDA",
+        "US.AMD",
+        "US.MSFT",
+        "US.AAPL",
+        "US.AMZN",
+        "US.META",
+        "US.AVGO",
+        "US.NFLX",
+        "US.TSLA",
+        "US.CRM",
+        "US.ORCL",
+        "US.ADBE",
+        "US.QCOM",
+        "US.MU",
+    ]
+    broker = FakeBroker(cash=1_000_000.0, clock=clock)
+    broker.set_quote(_quote("US.SPY", 600.0, clock.now))
+    for idx, sym in enumerate(universe_syms):
+        px = 100.0 + idx * 5.0
+        broker.set_quote(_quote(sym, px, clock.now))
+        broker.set_bars(
+            sym,
+            BarInterval.M15,
+            [
+                Bar(
+                    symbol=sym,
+                    interval=BarInterval.M15,
+                    end=clock.now - timedelta(minutes=15 * (6 - k)),
+                    open=px - 1.0,
+                    high=px + 1.0,
+                    low=px - 1.5,
+                    close=px,
+                    volume=100_000,
+                )
+                for k in range(6)
+            ],
+        )
+    broker.set_screened_stocks(
+        [
+            ScreenedStock(
+                symbol=sym,
+                name=sym.removeprefix("US."),
+                last_price=100.0 + idx * 5.0,
+                market_cap=50_000_000_000.0,
+                change_1d_pct=3.0 - idx * 0.2,
+                change_20d_pct=10.0,
+                amplitude_1d_pct=2.5,
+                turnover_1d=1_000_000_000.0 - idx * 50_000_000.0,
+                avg_turnover_20d=500_000_000.0,
+            )
+            for idx, sym in enumerate(universe_syms)
+        ]
+    )
+    broker.set_market_snapshots(
+        [
+            MarketSnapshot(
+                symbol=sym,
+                name=sym.removeprefix("US."),
+                last_price=100.0 + idx * 5.0,
+                prev_close=98.0 + idx * 5.0,
+                open=99.0 + idx * 5.0,
+                high=102.0 + idx * 5.0,
+                low=98.0 + idx * 5.0,
+                volume=2_000_000,
+                turnover=200_000_000.0,
+                amplitude_pct=3.0,
+                volume_ratio=2.2 - idx * 0.1,
+                market_cap=50_000_000_000.0,
+                pre_price=100.0 + idx * 5.0,
+                pre_change_pct=2.0,
+                pre_turnover=20_000_000.0,
+                pre_amplitude_pct=2.0,
+            )
+            for idx, sym in enumerate(universe_syms)
+        ]
+    )
+    broker.set_sector_movers(
+        [
+            SectorMover(
+                plate_code="US.SEMI",
+                plate_name="Semiconductors",
+                change_pct=2.4,
+                turnover=8e9,
+                leaders=("US.NVDA", "US.AMD", "US.AVGO"),
+            )
+        ]
+    )
+
+    shortlist_prompts: list[str] = []
+
+    async def runner(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]) -> AgentRun:
+        if role.name == "shortlist":
+            shortlist_prompts.append(prompt)
+            submit = next(t for t in tools if t.name == SUBMIT_WATCHLIST)
+            if "SCREEN:PRE_OPEN" in prompt:
+                picks = universe_syms[:8]
+                entries = [
+                    {
+                        "symbol": sym,
+                        "thesis": f"Pre-open watch for {sym}.",
+                        "watch_levels": [101.0 + i * 5.0],
+                        "stop_price": 96.0 + i * 5.0,
+                        "screen_score": round(0.95 - i * 0.03, 2),
+                    }
+                    for i, sym in enumerate(picks)
+                ]
+            else:
+                # Propose replacing 6 prior flat names with 6 brand-new symbols.
+                picks = [*universe_syms[:2], *universe_syms[8:14]]
+                entries = [
+                    {
+                        "symbol": sym,
+                        "thesis": f"Post-open leader {sym}.",
+                        "watch_levels": [120.0 + i * 5.0],
+                        "stop_price": 95.0 + i * 5.0,
+                        "screen_score": round(0.96 - i * 0.02, 2),
+                    }
+                    for i, sym in enumerate(picks)
+                ]
+            reply = await submit.handler({"entries": entries, "summary": "Shortlist picks"})
+            assert not reply.get("is_error"), reply
+            return AgentRun(
+                tool_calls=[ToolCall(drover_tool(SUBMIT_WATCHLIST), {"count": len(picks)}, None)],
+                num_turns=2,
+                credits=0.05,
+                duration_s=1.1,
+            )
+
+        if "PRICE_BREAK" in prompt and "=== US.NVDA ===" in prompt:
+            await _submit(
+                tools,
+                {
+                    "symbol": "US.NVDA",
+                    "stance": "TARGET",
+                    "target_weight": 0.10,
+                    "urgency": "IMMEDIATE",
+                    "stop_price": 96.0,
+                    "watch_levels": [105.0],
+                    "confidence": 0.85,
+                    "thesis": "Breakout above 101 watch level.",
+                    "invalidation": "Below 96.",
+                    "reason": "Enter NVDA breakout.",
+                },
+            )
+        elif "=== US.NFLX ===" in prompt:
+            await _submit(
+                tools,
+                {
+                    "symbol": "US.NFLX",
+                    "stance": "KEEP",
+                    "stop_price": 130.0,
+                    "confidence": 0.6,
+                    "thesis": "Flat watch.",
+                    "invalidation": "Below 130.",
+                    "reason": "Watching.",
+                },
+            )
+        return AgentRun(num_turns=1, credits=0.02, duration_s=0.5)
+
+    store = StateStore(db_path)
+    ingestor = Ingestor(
+        broker,
+        store,
+        ("US.NVDA",),
+        IngestionConfig(quote_every_s=0.0, account_every_s=0.0, bar_delay_s=5.0),
+        clock=clock,
+        regime_symbols=("US.SPY",),
+    )
+    cfg = ScreenerConfig(min_watchlist_size=8, max_watchlist_size=8, max_post_open_replacements=4)
+    core = DroverCore.build(
+        store=store,
+        broker=broker,
+        ingestor=ingestor,
+        decision_runner=runner,
+        trigger_config=TriggerConfig(cooldown_s=0.0),
+        clock=clock,
+        enable_discovery=True,
+        screener_config=cfg,
+    )
+    await core.startup()
+
+    # 1. 08:50 ET pre_open SCREEN seeds 8 picks and primes quotes + bars.
+    await core.step()
+    pre_watchlist = store.watchlist()
+    assert [w.symbol for w in pre_watchlist] == universe_syms[:8]
+    assert set(ingestor.tradable_symbols()) == set(universe_syms[:8])
+    assert store.bars("US.NFLX", BarInterval.M15, 10) != []
+
+    # 2. 09:40 ET: US.NVDA breaks 101.0 -> TARGET order fills -> US.NVDA becomes a holding.
+    # Also seed a flat KEEP plan on US.NFLX (ranked lowest of the initial 8).
+    clock.now = datetime(2026, 11, 16, 14, 40, tzinfo=UTC)
+    store.record_session_event("portfolio_review_open", clock.now)
+    broker.set_quote(_quote("US.NVDA", 101.5, clock.now))
+    await core.step()
+    open_orders = store.orders(open_only=True)
+    assert len(open_orders) == 1 and open_orders[0].symbol == "US.NVDA"
+    broker.fill(open_orders[0].order_id, open_orders[0].qty, 101.5)
+    store.save_plan(
+        PlanUpdate(
+            symbol="US.NFLX",
+            stance=PlanStance.KEEP,
+            stop_price=130.0,
+            confidence=0.6,
+            thesis="Flat NFLX watch.",
+            invalidation="Below 130.",
+            reason="Seed flat plan.",
+        ),
+        approved_weight=None,
+        updated_at=clock.now,
+    )
+
+    # 3. 10:08 ET post_open SCREEN rotates <= 4 flat symbols, preserves NVDA holding & 3 prior flat.
+    clock.now = datetime(2026, 11, 16, 15, 8, tzinfo=UTC)
+    for sym in universe_syms:
+        broker.set_quote(_quote(sym, 100.0 + universe_syms.index(sym) * 5.0, clock.now))
+    broker.set_quote(_quote("US.SPY", 600.0, clock.now))
+    await core.step()
+
+    post_watchlist = store.watchlist()
+    post_syms = {w.symbol for w in post_watchlist}
+    pre_syms = {w.symbol for w in pre_watchlist}
+    assert len(post_watchlist) == 8
+    assert "US.NVDA" in post_syms
+    assert len(post_syms - pre_syms) == 4
+    assert len(pre_syms - post_syms) == 4
+    # Dropped flat plan (US.NFLX) is retired; newly rotated-in symbols have primed bars & receipts.
+    assert "US.NFLX" not in post_syms
+    assert store.plan("US.NFLX") is None
+    added = sorted(post_syms - pre_syms)
+    assert store.bars(added[0], BarInterval.M15, 10) != []
+
+    snap = read_snapshot(db_path, at=clock.now, stream_id="test", sequence=1)
+    assert snap.health.status == "live"
+
+    runs = store.agent_runs(limit=10)
+    shortlist_runs = [r for r in runs if r.role == "shortlist"]
+    assert len(shortlist_runs) == 2
+    assert all(r.lane == 1 and r.accepted_count == 8 for r in shortlist_runs)
+    with sqlite3.connect(db_path) as raw:
+        screen_run_ids = [
+            row[0]
+            for row in raw.execute(
+                "SELECT consumed_by_run_id FROM triggers WHERE type='SCREEN' ORDER BY trigger_id"
+            ).fetchall()
+        ]
+    assert all(rid is not None and rid > 0 for rid in screen_run_ids)
+    store.close()
+
+    # 4. Restarting core with empty CLI seed hydrates ingestor from persisted SQLite watchlist.
+    restarted_store = StateStore(db_path)
+    restarted_ingestor = Ingestor(
+        broker,
+        restarted_store,
+        ("US.DUMMY",),
+        IngestionConfig(quote_every_s=0.0, account_every_s=0.0),
+        clock=clock,
+        regime_symbols=("US.SPY",),
+    )
+    restarted_core = DroverCore.build(
+        store=restarted_store,
+        broker=broker,
+        ingestor=restarted_ingestor,
+        decision_runner=runner,
+        clock=clock,
+        enable_discovery=True,
+        screener_config=cfg,
+    )
+    await restarted_core.startup()
+    assert set(restarted_ingestor.tradable_symbols()) == post_syms
+    assert "US.DUMMY" not in restarted_ingestor.tradable_symbols()
+    restarted_store.close()
+
+
+async def test_discovery_fallback_preservation_and_midsession_bootstrap(tmp_path: Path) -> None:
+    clock = Clock(datetime(2026, 11, 16, 16, 15, tzinfo=UTC))  # 11:15 ET (after 10:45 window)
+    broker = FakeBroker(cash=1_000_000.0, clock=clock)
+    broker.set_quote(_quote("US.SPY", 600.0, clock.now))
+    for sym, px in (("US.NVDA", 150.0), ("US.AMD", 140.0), ("US.MSFT", 420.0)):
+        broker.set_quote(_quote(sym, px, clock.now))
+    broker.set_screened_stocks(
+        [
+            ScreenedStock(
+                symbol=sym,
+                name=sym.removeprefix("US."),
+                last_price=px,
+                market_cap=100e9,
+                change_1d_pct=2.0,
+                turnover_1d=1e9,
+                avg_turnover_20d=500e6,
+            )
+            for sym, px in (("US.NVDA", 150.0), ("US.AMD", 140.0), ("US.MSFT", 420.0))
+        ]
+    )
+
+    fail_runner = True
+
+    async def runner(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]) -> AgentRun:
+        if fail_runner:
+            raise RuntimeError("qodercli unavailable")
+        return AgentRun(timed_out=True)
+
+    store = StateStore(tmp_path / "bootstrap.db")
+    ingestor = Ingestor(
+        broker,
+        store,
+        ("US.NVDA",),
+        IngestionConfig(quote_every_s=0.0, account_every_s=0.0),
+        clock=clock,
+        regime_symbols=("US.SPY",),
+    )
+    core = DroverCore.build(
+        store=store,
+        broker=broker,
+        ingestor=ingestor,
+        decision_runner=runner,
+        clock=clock,
+        enable_discovery=True,
+        screener_config=ScreenerConfig(min_watchlist_size=2, max_watchlist_size=3),
+    )
+    await core.startup()
+    # Cold mid-session start enqueued one bootstrap SCREEN trigger.
+    pending = store.pending_triggers()
+    assert [t.type for t in pending] == [TriggerType.SCREEN]
+    assert pending[0].details.get("bootstrap") is True
+
+    # Runner raises on cold empty watchlist -> deterministic quant fallback seeds 3 symbols.
+    await core.step()
+    seeded = store.watchlist()
+    assert {w.symbol for w in seeded} == {"US.NVDA", "US.AMD", "US.MSFT"}
+    assert store.pending_triggers() == []
+
+    # Subsequent timeout on non-empty watchlist preserves prior watchlist without overwriting.
+    fail_runner = False
+    store.add_trigger(
+        PendingTrigger(type=TriggerType.SCREEN, ts=clock.now, details={"phase": "post_open"})
+    )
+    await core.scheduler.step_once()
+    assert [w.symbol for w in store.watchlist()] == [w.symbol for w in seeded]
+    runs = store.agent_runs(limit=5)
+    assert runs[0].timed_out is True and runs[0].accepted_count == 0
+    store.close()
+
+
+async def test_discovery_priming_survives_bar_transport_errors(tmp_path: Path) -> None:
+    class FlakyBarBroker(FakeBroker):
+        async def get_bars(self, symbol: str, interval: BarInterval, count: int) -> list[Bar]:
+            if symbol == "US.AMD":
+                raise BrokerTransportError("kline timeout")
+            return await super().get_bars(symbol, interval, count)
+
+    clock = Clock(T_PREOPEN)
+    broker = FlakyBarBroker(cash=1_000_000.0, clock=clock)
+    broker.set_quote(_quote("US.SPY", 600.0, clock.now))
+    broker.set_quote(_quote("US.NVDA", 150.0, clock.now))
+    broker.set_quote(_quote("US.AMD", 140.0, clock.now))
+    broker.set_screened_stocks(
+        [
+            ScreenedStock(
+                symbol=sym,
+                name=sym.removeprefix("US."),
+                last_price=px,
+                market_cap=100e9,
+                change_1d_pct=2.0,
+                turnover_1d=1e9,
+                avg_turnover_20d=500e6,
+            )
+            for sym, px in (("US.NVDA", 150.0), ("US.AMD", 140.0))
+        ]
+    )
+
+    async def runner(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]) -> AgentRun:
+        submit = next(t for t in tools if t.name == SUBMIT_WATCHLIST)
+        await submit.handler(
+            {
+                "entries": [
+                    {
+                        "symbol": "US.NVDA",
+                        "thesis": "Leader.",
+                        "watch_levels": [155.0],
+                        "screen_score": 0.9,
+                    },
+                    {
+                        "symbol": "US.AMD",
+                        "thesis": "Runner.",
+                        "watch_levels": [145.0],
+                        "screen_score": 0.85,
+                    },
+                ]
+            }
+        )
+        return AgentRun(num_turns=1, credits=0.02, duration_s=0.4)
+
+    store = StateStore(tmp_path / "prime_err.db")
+    ingestor = Ingestor(
+        broker,
+        store,
+        ("US.NVDA",),
+        IngestionConfig(quote_every_s=0.0, account_every_s=0.0),
+        clock=clock,
+        regime_symbols=("US.SPY",),
+    )
+    core = DroverCore.build(
+        store=store,
+        broker=broker,
+        ingestor=ingestor,
+        decision_runner=runner,
+        clock=clock,
+        enable_discovery=True,
+        screener_config=ScreenerConfig(min_watchlist_size=2, max_watchlist_size=2),
+    )
+    await core.startup()
+    await core.step()
+
+    assert {w.symbol for w in store.watchlist()} == {"US.NVDA", "US.AMD"}
+    assert store.quote("US.AMD") is not None
+    store.close()
+
+
+async def test_screen_broker_error_retries_with_backoff_and_recovers(tmp_path: Path) -> None:
+    class FlakyScreenBroker(FakeBroker):
+        def __init__(self, clock_fn: Clock) -> None:
+            super().__init__(cash=1_000_000.0, clock=clock_fn)
+            self.failures_left = 1
+
+        async def screen_stocks(self, filters: Any = None) -> list[ScreenedStock]:
+            if self.failures_left > 0:
+                self.failures_left -= 1
+                raise BrokerTransportError("screener timeout")
+            return await super().screen_stocks(filters)
+
+    clock = Clock(T_PREOPEN)
+    broker = FlakyScreenBroker(clock)
+    broker.set_quote(_quote("US.SPY", 600.0, clock.now))
+    broker.set_quote(_quote("US.NVDA", 150.0, clock.now))
+    broker.set_screened_stocks(
+        [
+            ScreenedStock(
+                symbol="US.NVDA",
+                name="NVIDIA",
+                last_price=150.0,
+                market_cap=100e9,
+                change_1d_pct=2.0,
+                turnover_1d=1e9,
+                avg_turnover_20d=500e6,
+            )
+        ]
+    )
+
+    async def runner(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]) -> AgentRun:
+        submit = next(t for t in tools if t.name == SUBMIT_WATCHLIST)
+        await submit.handler(
+            {
+                "entries": [
+                    {
+                        "symbol": "US.NVDA",
+                        "thesis": "Leader.",
+                        "watch_levels": [155.0],
+                        "screen_score": 0.9,
+                    }
+                ]
+            }
+        )
+        return AgentRun(num_turns=1, credits=0.02, duration_s=0.3)
+
+    store = StateStore(tmp_path / "retry_screen.db")
+    ingestor = Ingestor(
+        broker,
+        store,
+        ("US.NVDA",),
+        IngestionConfig(quote_every_s=0.0, account_every_s=0.0),
+        clock=clock,
+        regime_symbols=("US.SPY",),
+    )
+    core = DroverCore.build(
+        store=store,
+        broker=broker,
+        ingestor=ingestor,
+        decision_runner=runner,
+        clock=clock,
+        enable_discovery=True,
+        screener_config=ScreenerConfig(min_watchlist_size=1, max_watchlist_size=4),
+    )
+    await core.startup()
+
+    # Transient broker timeout leaves SCREEN unconsumed and schedules 5s retry backoff.
+    await core.step()
+    assert len(store.pending_triggers()) == 1
+    assert core.scheduler.in_retry_backoff(clock.now) is True
+    assert core.scheduler.next_ready_in(clock.now) == pytest.approx(5.0)
+
+    # At +5s, retry succeeds, clears backoff, writes watchlist, and resets lane 1 to idle.
+    clock.now += timedelta(seconds=5)
+    await core.step()
+    assert store.pending_triggers() == []
+    assert core.scheduler.in_retry_backoff(clock.now) is False
+    assert [w.symbol for w in store.watchlist()] == ["US.NVDA"]
+    lane1 = next(la for la in store.dashboard_state().lane_activity if la.lane == 1)
+    assert lane1.status == "idle"
+
+    # Exhausting 3 consecutive broker errors consumes SCREEN rather than wedging Lane 2.
+    broker.failures_left = 3
+    store.add_trigger(
+        PendingTrigger(type=TriggerType.SCREEN, ts=clock.now, details={"phase": "post_open"})
+    )
+    for step_s in (0, 5, 10):
+        clock.now += timedelta(seconds=step_s)
+        await core.scheduler.step_once()
+    assert store.pending_triggers() == []
+    assert core.scheduler.in_retry_backoff(clock.now) is False
+    store.close()
+
+
+async def test_fixed_watchlist_ignores_db_and_stale_watchlist_bootstraps_day2(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "day2.db"
+    day1 = datetime(2026, 11, 16, 14, 0, tzinfo=UTC)
+    day2_midsession = datetime(2026, 11, 17, 16, 15, tzinfo=UTC)  # 11:15 ET Day 2
+
+    store = StateStore(db_path)
+    store.replace_watchlist(
+        [
+            WatchlistEntry(
+                symbol="US.AMD", thesis="Day 1 pick.", watch_levels=(145.0,), screen_score=0.9
+            )
+        ],
+        updated_at=day1,
+    )
+    store.close()
+
+    broker = FakeBroker(cash=1_000_000.0, clock=lambda: day2_midsession)
+    for sym, px in (("US.SPY", 600.0), ("US.NVDA", 150.0), ("US.AMD", 140.0)):
+        broker.set_quote(_quote(sym, px, day2_midsession))
+
+    async def noop(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]) -> AgentRun:
+        return AgentRun()
+
+    # 1. With enable_discovery=False (--fixed-watchlist), stale DB watchlist does not override CLI.
+    fixed_store = StateStore(db_path)
+    fixed_ingestor = Ingestor(
+        broker,
+        fixed_store,
+        ("US.NVDA",),
+        IngestionConfig(quote_every_s=0.0, account_every_s=0.0),
+        clock=lambda: day2_midsession,
+        regime_symbols=("US.SPY",),
+    )
+    fixed_core = DroverCore.build(
+        store=fixed_store,
+        broker=broker,
+        ingestor=fixed_ingestor,
+        decision_runner=noop,
+        clock=lambda: day2_midsession,
+        enable_discovery=False,
+    )
+    await fixed_core.startup()
+    assert fixed_ingestor.tradable_symbols() == ["US.NVDA"]
+    assert fixed_store.pending_triggers() == []
+    fixed_store.close()
+
+    # 2. With enable_discovery=True on Day 2 after 10:45 ET, stale Day-1 watchlist bootstraps.
+    disc_store = StateStore(db_path)
+    disc_ingestor = Ingestor(
+        broker,
+        disc_store,
+        ("US.NVDA",),
+        IngestionConfig(quote_every_s=0.0, account_every_s=0.0),
+        clock=lambda: day2_midsession,
+        regime_symbols=("US.SPY",),
+    )
+    disc_core = DroverCore.build(
+        store=disc_store,
+        broker=broker,
+        ingestor=disc_ingestor,
+        decision_runner=noop,
+        clock=lambda: day2_midsession,
+        enable_discovery=True,
+    )
+    await disc_core.startup()
+    pending = disc_store.pending_triggers()
+    assert len(pending) == 1
+    assert pending[0].type is TriggerType.SCREEN
+    assert pending[0].details == {"phase": "pre_open", "bootstrap": True}
+    disc_store.close()
+
+
+async def test_pre_open_commit_validates_stops_against_premarket_price(tmp_path: Path) -> None:
+    clock = Clock(T_PREOPEN)
+    broker = FakeBroker(cash=1_000_000.0, clock=clock)
+    broker.set_quote(_quote("US.SPY", 600.0, clock.now))
+    # Stored quote still has yesterday's close (140), while pre-market gapped to 155!
+    broker.set_quote(_quote("US.NVDA", 140.0, clock.now))
+    broker.set_screened_stocks(
+        [
+            ScreenedStock(
+                symbol="US.NVDA",
+                name="NVIDIA",
+                last_price=140.0,
+                market_cap=100e9,
+                change_1d_pct=1.0,
+                turnover_1d=1e9,
+                avg_turnover_20d=500e6,
+            )
+        ]
+    )
+    broker.set_market_snapshots(
+        [
+            MarketSnapshot(
+                symbol="US.NVDA",
+                name="NVIDIA",
+                last_price=140.0,
+                prev_close=140.0,
+                open=140.0,
+                high=141.0,
+                low=139.0,
+                volume=1_000_000,
+                turnover=140e6,
+                pre_price=155.0,
+                pre_change_pct=10.7,
+                pre_turnover=30e6,
+                pre_amplitude_pct=2.0,
+            )
+        ]
+    )
+
+    async def runner(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]) -> AgentRun:
+        submit = next(t for t in tools if t.name == SUBMIT_WATCHLIST)
+        await submit.handler(
+            {
+                "entries": [
+                    {
+                        "symbol": "US.NVDA",
+                        "thesis": "Pre-market gap leader.",
+                        "watch_levels": [156.0],
+                        "stop_price": 148.0,
+                        "screen_score": 0.92,
+                    }
+                ]
+            }
+        )
+        return AgentRun(num_turns=1, credits=0.02, duration_s=0.3)
+
+    store = StateStore(tmp_path / "pre_stop.db")
+    ingestor = Ingestor(
+        broker,
+        store,
+        ("US.NVDA",),
+        IngestionConfig(quote_every_s=0.0, account_every_s=0.0),
+        clock=clock,
+        regime_symbols=("US.SPY",),
+    )
+    core = DroverCore.build(
+        store=store,
+        broker=broker,
+        ingestor=ingestor,
+        decision_runner=runner,
+        clock=clock,
+        enable_discovery=True,
+        screener_config=ScreenerConfig(min_watchlist_size=1, max_watchlist_size=4),
+    )
+    await core.startup()
+    await core.step()
+
+    [entry] = store.watchlist()
+    # Stop at 148.0 is valid below pre-market price 155.0 and must NOT be cleared by stale 140.0!
+    assert entry.stop_price == pytest.approx(148.0)
+    store.close()

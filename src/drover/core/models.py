@@ -259,6 +259,166 @@ class WatchlistEntry(_Model):
         return _require_positive_levels(levels)
 
 
+class ScreenSortField(StrEnum):
+    TURNOVER_1D = "turnover_1d"
+    ABS_CHANGE_1D = "abs_change_1d"
+    CHANGE_1D = "change_1d"
+    CHANGE_20D = "change_20d"
+    AMPLITUDE_1D = "amplitude_1d"
+    MARKET_CAP = "market_cap"
+
+
+class ScreenFilter(_Model):
+    """Server-side liquidity, price and market-cap filter for `screen_stocks`."""
+
+    min_price: float = Field(default=10.0, gt=0)
+    max_price: float | None = Field(default=None, gt=0)
+    min_market_cap: float = Field(default=2_000_000_000.0, ge=0)
+    max_market_cap: float | None = Field(default=None, gt=0)
+    min_avg_turnover_20d: float = Field(default=50_000_000.0, ge=0)
+    min_change_1d_pct: float | None = None
+    max_change_1d_pct: float | None = None
+    min_amplitude_1d_pct: float | None = Field(default=None, ge=0)
+    sort_by: ScreenSortField = ScreenSortField.TURNOVER_1D
+    limit: int = Field(default=200, ge=1, le=600)
+
+    @model_validator(mode="after")
+    def _valid_bounds(self) -> Self:
+        if self.max_price is not None and self.min_price > self.max_price:
+            raise ValueError("min_price cannot exceed max_price")
+        if self.max_market_cap is not None and self.min_market_cap > self.max_market_cap:
+            raise ValueError("min_market_cap cannot exceed max_market_cap")
+        if (
+            self.min_change_1d_pct is not None
+            and self.max_change_1d_pct is not None
+            and self.min_change_1d_pct > self.max_change_1d_pct
+        ):
+            raise ValueError("min_change_1d_pct cannot exceed max_change_1d_pct")
+        return self
+
+
+class ScreenedStock(_Model):
+    """Pass-1 screened equity candidate returned by `BrokerAdapter.screen_stocks`."""
+
+    symbol: str = Field(min_length=1)
+    name: str = ""
+    last_price: float = Field(gt=0)
+    market_cap: float = Field(ge=0)
+    change_1d_pct: float = 0.0
+    change_20d_pct: float = 0.0
+    amplitude_1d_pct: float = Field(default=0.0, ge=0)
+    turnover_1d: float = Field(default=0.0, ge=0)
+    avg_turnover_20d: float = Field(default=0.0, ge=0)
+
+
+class MarketSnapshot(_Model):
+    """Rich quote snapshot including pre-market activity and equity validity flags."""
+
+    symbol: str = Field(min_length=1)
+    name: str = ""
+    last_price: float
+    prev_close: float
+    open: float
+    high: float
+    low: float
+    volume: int = 0
+    turnover: float = 0.0
+    amplitude_pct: float = 0.0
+    volume_ratio: float = 0.0
+    turnover_rate_pct: float = 0.0
+    market_cap: float | None = None
+    pe_ttm: float | None = None
+    sec_status: str = "NORMAL"
+    suspended: bool = False
+    equity_valid: bool = True
+    pre_price: float | None = None
+    pre_change_pct: float | None = None
+    pre_high: float | None = None
+    pre_low: float | None = None
+    pre_turnover: float = 0.0
+    pre_amplitude_pct: float = 0.0
+
+
+class SectorMover(_Model):
+    """Active US industry plate and its highest-turnover equity leaders."""
+
+    plate_code: str = Field(min_length=1)
+    plate_name: str = Field(min_length=1)
+    change_pct: float
+    turnover: float = Field(default=0.0, ge=0)
+    amplitude_pct: float = Field(default=0.0, ge=0)
+    leaders: tuple[str, ...] = ()
+
+
+class WatchlistCandidate(_Model):
+    """Validated watchlist pick submitted by the shortlist agent."""
+
+    symbol: str = Field(
+        min_length=4,
+        description="Tradable US equity symbol with 'US.' prefix, e.g. 'US.NVDA'.",
+    )
+    thesis: str = Field(min_length=1)
+    watch_levels: tuple[float, ...] = Field(min_length=1, max_length=6)
+    stop_price: float | None = Field(default=None, gt=0)
+    screen_score: float = Field(ge=0.0, le=1.0)
+
+    @field_validator("symbol")
+    @classmethod
+    def _us_symbol(cls, symbol: str) -> str:
+        if not symbol.startswith("US.") or not symbol.removeprefix("US.").strip():
+            raise ValueError(f"symbol {symbol!r} must use 'US.<TICKER>' format")
+        return symbol
+
+    @field_validator("watch_levels")
+    @classmethod
+    def _positive_levels(cls, levels: tuple[float, ...]) -> tuple[float, ...]:
+        return _require_positive_levels(levels)
+
+    @model_validator(mode="after")
+    def _stop_below_watch_ceiling(self) -> Self:
+        if self.stop_price is not None and self.stop_price >= max(self.watch_levels):
+            raise ValueError(
+                f"stop_price {self.stop_price} must be below max watch_level "
+                f"{max(self.watch_levels)}"
+            )
+        return self
+
+    def to_entry(self) -> WatchlistEntry:
+        return WatchlistEntry(
+            symbol=self.symbol,
+            thesis=self.thesis,
+            watch_levels=self.watch_levels,
+            stop_price=self.stop_price,
+            screen_score=self.screen_score,
+        )
+
+
+class WatchlistSubmission(_Model):
+    """Shortlist submission validated on the `submit_watchlist` tool boundary."""
+
+    entries: tuple[WatchlistCandidate, ...] = Field(min_length=1, max_length=20)
+    summary: str = ""
+
+
+class RankedCandidate(_Model):
+    """Deterministic Pass-2 candidate handed to the shortlist agent or fallback seeder."""
+
+    symbol: str
+    name: str = ""
+    last_price: float
+    move_pct: float
+    change_20d_pct: float
+    rvol: float
+    range_pct: float
+    avg_turnover_20d: float
+    market_cap: float
+    sector_name: str | None = None
+    sector_change_pct: float | None = None
+    screen_score: float
+    seed_watch_levels: tuple[float, ...]
+    seed_stop_price: float
+
+
 class Quote(_Model):
     symbol: str  # moomoo form, e.g. "US.AAPL"
     last_price: float

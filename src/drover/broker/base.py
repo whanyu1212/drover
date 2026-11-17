@@ -10,12 +10,16 @@ from drover.core.models import (
     CashBalance,
     FundamentalsDigest,
     MacroEvent,
+    MarketSnapshot,
     NewsDigestItem,
     Order,
     OrderBookSnapshot,
     OrderRequest,
     Position,
     Quote,
+    ScreenedStock,
+    ScreenFilter,
+    SectorMover,
 )
 
 
@@ -102,3 +106,11 @@ class BrokerAdapter(Protocol):
         ...
 
     async def find_order(self, ref: str, since: datetime) -> Order | None: ...
+
+    async def screen_stocks(self, filters: ScreenFilter | None = None) -> list[ScreenedStock]: ...
+
+    async def get_market_snapshots(self, symbols: Sequence[str]) -> list[MarketSnapshot]: ...
+
+    async def get_sector_movers(
+        self, limit: int = 8, leaders_per_sector: int = 3, *, pre_market: bool = False
+    ) -> list[SectorMover]: ...

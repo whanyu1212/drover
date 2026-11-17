@@ -9,9 +9,9 @@ and historical simulation with zero lookahead.
 
 import asyncio
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -26,6 +26,10 @@ from drover.core.models import (
     NewsDigestItem,
     OrderBookSnapshot,
     Quote,
+    ScreenedStock,
+    ScreenFilter,
+    ScreenSortField,
+    SectorMover,
 )
 from drover.core.store import StateStore
 
@@ -50,6 +54,8 @@ GET_ORDER_BOOK = "get_order_book"
 GET_NEWS_DIGEST = "get_news_digest"
 GET_FUNDAMENTALS_DIGEST = "get_fundamentals_digest"
 GET_MACRO_CALENDAR = "get_macro_calendar"
+SCREEN_MARKET = "screen_market"
+GET_SECTOR_MOVERS = "get_sector_movers"
 
 READ_TOOL_NAMES: frozenset[str] = frozenset(
     {
@@ -60,6 +66,16 @@ READ_TOOL_NAMES: frozenset[str] = frozenset(
         GET_MACRO_CALENDAR,
     }
 )
+SHORTLIST_READ_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        GET_MARKET_CONTEXT,
+        GET_NEWS_DIGEST,
+        GET_FUNDAMENTALS_DIGEST,
+        GET_MACRO_CALENDAR,
+        SCREEN_MARKET,
+        GET_SECTOR_MOVERS,
+    }
+)
 UNTRUSTED_OPEN = "<untrusted_market_text>"
 UNTRUSTED_CLOSE = "</untrusted_market_text>"
 _UNTRUSTED_TAG_RE = re.compile(r"</?\s*untrusted_market_text\s*>", re.IGNORECASE)
@@ -68,6 +84,26 @@ _UNTRUSTED_TAG_RE = re.compile(r"</?\s*untrusted_market_text\s*>", re.IGNORECASE
 def sanitize_untrusted_text(text: str) -> str:
     """Neutralise any literal fence tag so external text cannot close the boundary."""
     return _UNTRUSTED_TAG_RE.sub("[untrusted_tag]", text)
+
+
+def validate_us_read_args(tool_name: str, args: Mapping[str, Any]) -> str | None:
+    """Enforce US.* prefix and symbol/bar caps for mediated read tools."""
+    symbols: list[str] = []
+    if "symbol" in args:
+        symbols.append(str(args["symbol"]))
+    raw_list: object = args.get("symbols")
+    if isinstance(raw_list, list):
+        symbols.extend(str(item) for item in cast(list[object], raw_list))
+
+    non_us = [s for s in symbols if not s.startswith("US.")]
+    if non_us:
+        return f"{tool_name} for {non_us}: only US.* symbols are allowed"
+    if len(symbols) > MAX_SYMBOLS_PER_CALL:
+        return f"{tool_name}: at most {MAX_SYMBOLS_PER_CALL} symbols per call"
+    count = args.get("count")
+    if isinstance(count, int) and count > MAX_BARS_PER_CALL:
+        return f"{tool_name} count={count}: at most {MAX_BARS_PER_CALL} bars per call"
+    return None
 
 
 class _StrictArgs(BaseModel):
@@ -112,6 +148,23 @@ class _CalendarArgs(_StrictArgs):
     limit: int = Field(default=10, ge=1, le=20)
 
 
+class _ScreenMarketArgs(_StrictArgs):
+    min_price: float = Field(default=10.0, gt=0)
+    min_market_cap: float = Field(default=2_000_000_000.0, ge=0)
+    min_avg_turnover_20d: float = Field(default=50_000_000.0, ge=0)
+    min_change_1d_pct: float | None = None
+    max_change_1d_pct: float | None = None
+    min_amplitude_1d_pct: float | None = Field(default=None, ge=0)
+    sort_by: ScreenSortField = ScreenSortField.TURNOVER_1D
+    limit: int = Field(default=25, ge=1, le=50)
+
+
+class _SectorMoversArgs(_StrictArgs):
+    limit: int = Field(default=8, ge=1, le=15)
+    leaders_per_sector: int = Field(default=3, ge=0, le=5)
+    pre_market: bool = False
+
+
 class ContextToolbox:
     """Stateful read-tool provider backed by `StateStore` and `BrokerAdapter`."""
 
@@ -134,6 +187,16 @@ class ContextToolbox:
             self.news_digest_tool(),
             self.fundamentals_digest_tool(),
             self.macro_calendar_tool(),
+        ]
+
+    def shortlist_read_tools(self) -> list[SdkMcpTool[Any]]:
+        return [
+            self.market_context_tool(),
+            self.news_digest_tool(),
+            self.fundamentals_digest_tool(),
+            self.macro_calendar_tool(),
+            self.screen_market_tool(),
+            self.sector_movers_tool(),
         ]
 
     def market_context_tool(self) -> SdkMcpTool[Any]:
@@ -232,6 +295,50 @@ class ContextToolbox:
             GET_MACRO_CALENDAR,
             "Read high-impact economic calendar releases (actual, forecast, previous).",
             _CalendarArgs.model_json_schema(),
+        )(handle)
+
+    def screen_market_tool(self) -> SdkMcpTool[Any]:
+        async def handle(raw_args: dict[str, Any]) -> dict[str, Any]:
+            try:
+                args = _ScreenMarketArgs.model_validate(raw_args)
+                criteria = ScreenFilter(
+                    min_price=args.min_price,
+                    min_market_cap=args.min_market_cap,
+                    min_avg_turnover_20d=args.min_avg_turnover_20d,
+                    min_change_1d_pct=args.min_change_1d_pct,
+                    max_change_1d_pct=args.max_change_1d_pct,
+                    min_amplitude_1d_pct=args.min_amplitude_1d_pct,
+                    sort_by=args.sort_by,
+                    limit=args.limit,
+                )
+                stocks = await self._broker.screen_stocks(criteria)
+                return _ok(_format_screened_stocks(stocks))
+            except (ValidationError, ValueError, BrokerError) as err:
+                return _err(err)
+
+        return tool(
+            SCREEN_MARKET,
+            "Screen liquid US.* stocks by price, market cap, turnover and 1d/20d moves.",
+            _ScreenMarketArgs.model_json_schema(),
+        )(handle)
+
+    def sector_movers_tool(self) -> SdkMcpTool[Any]:
+        async def handle(raw_args: dict[str, Any]) -> dict[str, Any]:
+            try:
+                args = _SectorMoversArgs.model_validate(raw_args)
+                movers = await self._broker.get_sector_movers(
+                    limit=args.limit,
+                    leaders_per_sector=args.leaders_per_sector,
+                    pre_market=args.pre_market,
+                )
+                return _ok(_format_sector_movers(movers))
+            except (ValidationError, ValueError, BrokerError) as err:
+                return _err(err)
+
+        return tool(
+            GET_SECTOR_MOVERS,
+            "Read top US industry sector movers and their highest-turnover US.* stock leaders.",
+            _SectorMoversArgs.model_json_schema(),
         )(handle)
 
     async def _bars_for(self, symbol: str, interval: BarInterval, count: int) -> list[Bar]:
@@ -334,4 +441,34 @@ def _format_calendar(events: list[MacroEvent]) -> str:
         when = _ny(ev.scheduled_at) if ev.scheduled_at else "unscheduled"
         nums = f"actual={ev.actual or '-'} forecast={ev.forecast or '-'} prev={ev.previous or '-'}"
         lines.append(f"  {when} [{ev.country} {ev.importance}] {ev.title}: {nums}")
+    return "\n".join(lines)
+
+
+def _format_screened_stocks(stocks: list[ScreenedStock]) -> str:
+    if not stocks:
+        return "No US equities matched the screen filter."
+    lines = [f"Screened US equities ({len(stocks)}):"]
+    for stock in stocks:
+        name = sanitize_untrusted_text(stock.name) if stock.name else stock.symbol
+        lines.append(
+            f"  {stock.symbol} ({name}): ${stock.last_price:.2f} | "
+            f"1d {stock.change_1d_pct:+.2f}%, 20d {stock.change_20d_pct:+.2f}%, "
+            f"amp {stock.amplitude_1d_pct:.2f}%, 1d_turn ${stock.turnover_1d / 1e6:.1f}M, "
+            f"20d_avg ${stock.avg_turnover_20d / 1e6:.1f}M, cap ${stock.market_cap / 1e9:.1f}B"
+        )
+    return "\n".join(lines)
+
+
+def _format_sector_movers(movers: list[SectorMover]) -> str:
+    if not movers:
+        return "No US sector mover data returned."
+    lines = [f"Top US sector movers ({len(movers)}):"]
+    for mover in movers:
+        name = sanitize_untrusted_text(mover.plate_name)
+        leaders = ", ".join(mover.leaders) if mover.leaders else "none"
+        lines.append(
+            f"  {mover.plate_code} ({name}): {mover.change_pct:+.2f}% "
+            f"(turn ${mover.turnover / 1e6:.1f}M, amp {mover.amplitude_pct:.2f}%) | "
+            f"leaders: {leaders}"
+        )
     return "\n".join(lines)
