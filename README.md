@@ -2,6 +2,8 @@
 
 Plan-driven AI paper-trading system for the **Moomoo SG x Qoder AI Trading Agent Challenge**.
 
+**Quant Terminal (dashboard):** [drover-web.vercel.app](https://drover-web.vercel.app). It shows demo data unless connected to a local dashboard API.
+
 ## How It Works
 
 Instead of wiring an LLM directly to an order pipe (`Event → LLM → Order`), SQLite (`StateStore`) acts as a **shared whiteboard** holding one structured `SymbolPlan` per watched or held US stock:
@@ -53,7 +55,7 @@ Instead of wiring an LLM directly to an order pipe (`Event → LLM → Order`), 
 | `src/drover/research` | Zero-credit 15m/1d preset backtest harness (`run_backtest`); `ReplayBroker` & attribution planned |
 | `src/drover/dashboard` | Read-only FastAPI backend streaming live `StateStore` updates over Server-Sent Events |
 | `web/` | Quant Terminal Astro app (`/` Cockpit + `/decisions` Execution & MCP log; Vercel-ready with mock/replay fallback) |
-| `docs/` | Editorial Dual-Theme architecture & design spec site (GitHub Pages-ready) |
+| `docs/` | Eleven-slide design deck in Paper & Night editions (GitHub Pages-ready) |
 | `scripts/` & `spikes/` | Live broker smoke checks, ingestion runner, moomoo PKCE OAuth login, Qoder SDK probes |
 
 ## Setup & Development
@@ -171,7 +173,7 @@ npm install
 npx astro dev --background   # http://localhost:4321
 ```
 
-### Editorial Docs & Design Spec (`docs/`, GitHub Pages)
+### Design Deck (`docs/`, GitHub Pages)
 
 ```bash
 cd docs

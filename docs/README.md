@@ -1,6 +1,6 @@
-# Drover Design Specification & Docs (`docs/`)
+# Drover Design Deck (`docs/`)
 
-Editorial presentation and design reference for Drover `v1.1`, built with Astro for **GitHub Pages** (`/drover/`). Both support **Paper** and **Night** editions.
+An eleven-slide presentation of Drover `v1.1`, built with Astro for **GitHub Pages** (`/drover/`), in **Paper** and **Night** editions.
 
 ## Local Development
 
@@ -14,15 +14,17 @@ npx astro dev --background   # http://localhost:4322/drover/
 
 Pushes touching `docs/**` on `main` automatically trigger [`.github/workflows/deploy-docs.yml`](../.github/workflows/deploy-docs.yml).
 
-- Set `PUBLIC_DASHBOARD_URL` (repository variable or `.env`) to point the **Launch Cockpit ↗** button to your live Vercel URL.
+- Set `PUBLIC_DASHBOARD_URL` (repository variable or `.env`) to point the **Quant Terminal ↗** links to your live Vercel URL.
 - For custom domains (served at `/`), build with `DOCS_BASE=/`.
+
+## The story
+
+`src/pages/index.astro` holds every slide, in this order: the idea, the problem, the plan/code boundary, finding stocks, the architecture, a trading day, one trade, the safety model, the live terminal, where we are, and what comes next.
+
+- Desktop shows one slide at a time, with arrow keys, slide links, browser history and direct slide URLs (`/drover/#guardrails`). Phones show a continuous reading flow. Without JavaScript, every slide stays readable, and printing includes every slide.
+- The former spec URLs (`/architecture/`, `/risk-and-execution/`, `/operations/`) redirect to the matching slide, and old home-page section hashes map to slides in `src/lib/presentation.ts`.
+- `public/cockpit-light.jpg` and `public/cockpit-dark.jpg` are Quant Terminal screenshots taken with demo data (no `PUBLIC_API_URL`); the slide shows whichever matches the edition.
 
 ## Status and evidence
 
-The spec distinguishes implemented code, local test evidence, planned requirements and paper-session validation. Its implementation baseline on `main` is commit `5e21c87`, updated with Gate 3 Phase 3A (`341` Python tests and `18` frontend tests passed on 17 Nov 2026; read-only live probes verified individual Moomoo MCP interfaces, while no full-session live paper run was executed). Operational acceptance gates are documented in the Operations chapter. Update status and evidence together when a capability ships.
-
-## Presentation and reference
-
-- `/` presents seven slides: the idea and name, agent boundary, architecture, trade lifecycle, safety, implementation status, and next milestone. Desktop supports arrow keys, slide links, browser history and direct slide URLs; phones show a continuous reading flow. Without JavaScript, all slides remain readable.
-- `/architecture/`, `/risk-and-execution/`, and `/operations/` retain the detailed specification. Each slide links to its relevant section. Legacy architecture hashes on the old home page redirect to the reference.
-- The presentation and reference share theme preferences. Printing includes every slide.
+The "Where we are" and "What comes next" slides state what is built, what is pending and the local test evidence (373 Python and 18 frontend tests on 17 Nov 2026; no full-session live paper run yet). Update those slides together when a capability ships or a gate's evidence changes.

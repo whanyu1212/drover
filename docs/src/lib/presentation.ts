@@ -1,11 +1,12 @@
-const legacySections = new Set([
-  'overview',
-  'status',
-  'invariants',
-  'topology',
-  'tiers-contract',
-  'scheduler',
-  'cadence',
+/** Section hashes from the retired single-page spec, mapped to the slide that now covers them. */
+const legacySlides: ReadonlyMap<string, string> = new Map([
+  ['overview', 'idea'],
+  ['status', 'progress'],
+  ['invariants', 'boundary'],
+  ['topology', 'system'],
+  ['tiers-contract', 'boundary'],
+  ['scheduler', 'system'],
+  ['cadence', 'day'],
 ]);
 
 /** Progressive slide navigation: a deck on desktop, a reading flow on phones. */
@@ -24,7 +25,7 @@ export function setupPresentation(): void {
     '[data-direction="next"]',
   );
   const counter = shell.querySelector<HTMLElement>('.deck-counter');
-  const detail = shell.querySelector<HTMLAnchorElement>('[data-detail-link]');
+  const currentLabel = shell.querySelector<HTMLElement>('.deck-current');
   const theme = shell.querySelector<HTMLButtonElement>('.deck-theme');
   const desktop = matchMedia('(min-width: 761px)');
   let current = 0;
@@ -42,8 +43,8 @@ export function setupPresentation(): void {
     if (next) next.disabled = current === slides.length - 1;
     if (counter)
       counter.textContent = `${String(current + 1).padStart(2, '0')} / ${String(slides.length).padStart(2, '0')}`;
-    const detailUrl = links[current]?.dataset.detail;
-    if (detail && detailUrl) detail.href = detailUrl;
+    if (currentLabel)
+      currentLabel.textContent = links[current]?.dataset.label ?? '';
   }
 
   function navigate(index: number): void {
@@ -57,13 +58,8 @@ export function setupPresentation(): void {
   }
 
   function restoreHash(): void {
-    if (
-      legacySections.has(location.hash.slice(1)) &&
-      shell?.dataset.referenceUrl
-    ) {
-      location.replace(`${shell.dataset.referenceUrl}${location.hash}`);
-      return;
-    }
+    const legacy = legacySlides.get(location.hash.slice(1));
+    if (legacy) history.replaceState(null, '', `#${legacy}`);
     const index = slides.findIndex((slide) => `#${slide.id}` === location.hash);
     render(index < 0 ? 0 : index);
   }
