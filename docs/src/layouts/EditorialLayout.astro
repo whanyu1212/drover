@@ -1,0 +1,188 @@
+---
+import '../styles/editorial.css';
+import { withBase } from '../lib/paths';
+
+export interface TocItem {
+  id: string;
+  label: string;
+}
+
+export interface PagerTarget {
+  label: string;
+  title: string;
+  path: string;
+}
+
+interface Props {
+  title: string;
+  active: 'architecture' | 'risk' | 'operations';
+  toc: readonly TocItem[];
+  prev?: PagerTarget;
+  next?: PagerTarget;
+}
+
+const { title, active, toc, prev, next } = Astro.props;
+const dashboardUrl = import.meta.env.PUBLIC_DASHBOARD_URL || 'https://drover-web.vercel.app';
+
+const chapters = [
+  { id: 'architecture', label: '01 Architecture', href: withBase('') },
+  { id: 'risk', label: '02 Risk & Execution', href: withBase('risk-and-execution/') },
+  { id: 'operations', label: '03 Operations & Replay', href: withBase('operations/') },
+] as const;
+---
+
+<!doctype html>
+<html lang="en" data-edition="paper">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="icon" type="image/svg+xml" href={withBase('favicon.svg')} />
+    <meta name="generator" content={Astro.generator} />
+    <title>{title} · drover Design Spec</title>
+    <script is:inline>
+      (function () {
+        try {
+          var saved = localStorage.getItem('drover-docs-edition');
+          if (saved === 'paper' || saved === 'night') {
+            document.documentElement.setAttribute('data-edition', saved);
+            return;
+          }
+          var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+          document.documentElement.setAttribute('data-edition', prefersDark ? 'night' : 'paper');
+        } catch (_) {}
+      })();
+    </script>
+  </head>
+  <body>
+    <header class="ed-masthead">
+      <div class="ed-container">
+        <div class="ed-mast-top">
+          <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px;">
+            <a href={withBase('')} class="ed-brand">
+              <svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true">
+                <rect x="1.5" y="1.5" width="21" height="21" rx="5" fill="var(--ed-accent-soft)" stroke="var(--ed-accent)" stroke-width="1.4"></rect>
+                <path d="M5.5 16 L9.5 10.5 L13 13 L18.5 7" fill="none" stroke="var(--ed-accent)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></path>
+                <circle cx="18.5" cy="7" r="1.7" fill="var(--ed-accent)"></circle>
+              </svg>
+              <span class="ed-brand-name">drover</span>
+            </a>
+            <span class="ed-badge">Design Spec · v1.0</span>
+          </div>
+
+          <div class="ed-mast-controls">
+            <div class="ed-edition-switch" role="group" aria-label="Reading Edition">
+              <button type="button" class="ed-edition-btn" data-edition-btn="paper" aria-pressed="true">☀ Paper</button>
+              <button type="button" class="ed-edition-btn" data-edition-btn="night" aria-pressed="false">☾ Night</button>
+            </div>
+            <a href={dashboardUrl} class="ed-cta-btn" target="_blank" rel="noopener noreferrer">
+              <span>Launch Cockpit</span>
+              <span aria-hidden="true">↗</span>
+            </a>
+          </div>
+        </div>
+
+        <div class="ed-nav-row">
+          <nav class="ed-nav" aria-label="Specification chapters">
+            {chapters.map((ch) => (
+              <a href={ch.href} class="ed-nav-link" aria-current={active === ch.id ? 'page' : undefined}>
+                {ch.label}
+              </a>
+            ))}
+          </nav>
+          <span class="ed-nav-meta">Moomoo SG × Qoder AI Trading Agent Challenge</span>
+        </div>
+      </div>
+    </header>
+
+    <div class="ed-container ed-body-grid">
+      <aside class="ed-toc" aria-label="On this page">
+        <div class="ed-toc-title">On This Page</div>
+        <ul class="ed-toc-list">
+          {toc.map((item, idx) => (
+            <li>
+              <a href={`#${item.id}`} class={`ed-toc-link ${idx === 0 ? 'is-active' : ''}`} data-toc-link={item.id}>
+                {item.label}
+              </a>
+            </li>
+          ))}
+        </ul>
+      </aside>
+
+      <main class="ed-article">
+        <slot />
+
+        {(prev || next) && (
+          <nav class="ed-pager" aria-label="Chapter navigation">
+            {prev ? (
+              <a href={withBase(prev.path)} class="ed-pager-link">
+                <div class="ed-mono" style="font-size: 12px; color: var(--ed-muted);">← {prev.label}</div>
+                <div class="ed-serif" style="font-size: 16px; font-weight: 600; margin-top: 2px;">{prev.title}</div>
+              </a>
+            ) : (
+              <span />
+            )}
+            {next && (
+              <a href={withBase(next.path)} class="ed-pager-link" style="text-align: right;">
+                <div class="ed-mono" style="font-size: 12px; color: var(--ed-muted);">{next.label} →</div>
+                <div class="ed-serif" style="font-size: 16px; font-weight: 600; margin-top: 2px;">{next.title}</div>
+              </a>
+            )}
+          </nav>
+        )}
+      </main>
+    </div>
+
+    <footer class="ed-footer">
+      <div class="ed-container ed-footer-inner">
+        <span>drover · Plan-driven mediated paper trading architecture (v1.0)</span>
+        <span class="ed-mono">GitHub Pages Docs · Paper &amp; Night Editions</span>
+      </div>
+    </footer>
+
+    <script>
+      const root = document.documentElement;
+      const editionBtns = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-edition-btn]'));
+
+      function syncEdition(edition: 'paper' | 'night'): void {
+        root.setAttribute('data-edition', edition);
+        try {
+          localStorage.setItem('drover-docs-edition', edition);
+        } catch {}
+        editionBtns.forEach((btn) => {
+          btn.setAttribute('aria-pressed', String(btn.dataset.editionBtn === edition));
+        });
+      }
+
+      editionBtns.forEach((btn) => {
+        btn.addEventListener('click', () => {
+          syncEdition(btn.dataset.editionBtn === 'night' ? 'night' : 'paper');
+        });
+      });
+
+      const current = root.getAttribute('data-edition') === 'night' ? 'night' : 'paper';
+      syncEdition(current);
+
+      const tocLinks = Array.from(document.querySelectorAll<HTMLAnchorElement>('[data-toc-link]'));
+      const sections = tocLinks
+        .map((link) => {
+          const id = link.dataset.tocLink;
+          return id ? document.getElementById(id) : null;
+        })
+        .filter((el): el is HTMLElement => el !== null);
+
+      if (sections.length > 0 && 'IntersectionObserver' in window) {
+        const observer = new IntersectionObserver(
+          (entries) => {
+            const visible = entries.find((e) => e.isIntersecting);
+            if (!visible) return;
+            tocLinks.forEach((link) => {
+              link.classList.toggle('is-active', link.dataset.tocLink === visible.target.id);
+            });
+          },
+          { rootMargin: '-15% 0px -70% 0px', threshold: 0.01 },
+        );
+        sections.forEach((sec) => observer.observe(sec));
+      }
+    </script>
+  </body>
+</html>

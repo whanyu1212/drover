@@ -1,43 +1,23 @@
-# Astro Starter Kit: Minimal
+# Drover Quant Terminal (`web/`)
 
-```sh
-npm create astro@latest -- --template minimal
+Live trading cockpit and execution/MCP audit log built with Astro and designed for deployment on **Vercel**.
+
+- **`/`** — Cockpit: Net Liquidation & drawdown shield telemetry, interactive `DROVER` vs. `SPY` + Gross Exposure chart, 3-Lane Runtime Matrix + live `state_store.events` console tail, and the `SymbolPlan` Whiteboard matrix with laser price rulers.
+- **`/decisions`** — Execution & Mediated MCP Log: 4-node causal pipeline (`TRIGGER_BURST` → `PLAN_UPDATE` → `RISK_ENGINE` → `CONVERGENCE_EXEC`) with per-call millisecond latency telemetry.
+- **`/design`** — Redirects to the standalone Editorial Architecture & Spec site (`PUBLIC_DOCS_URL`).
+
+## Local Development
+
+```bash
+cp .env.example .env
+npm install
+npx astro dev --background   # http://localhost:4321
 ```
 
-> 🧑‍🚀 **Seasoned astronaut?** Delete this file. Have fun!
+## Deploying to Vercel
 
-## 🚀 Project Structure
-
-Inside of your Astro project, you'll see the following folders and files:
-
-```text
-/
-├── public/
-├── src/
-│   └── pages/
-│       └── index.astro
-└── package.json
-```
-
-Astro looks for `.astro` or `.md` files in the `src/pages/` directory. Each page is exposed as a route based on its file name.
-
-There's nothing special about `src/components/`, but that's where we like to put any Astro/React/Vue/Svelte/Preact components.
-
-Any static assets, like images, can be placed in the `public/` directory.
-
-## 🧞 Commands
-
-All commands are run from the root of the project, from a terminal:
-
-| Command                   | Action                                           |
-| :------------------------ | :----------------------------------------------- |
-| `npm install`             | Installs dependencies                            |
-| `npm run dev`             | Starts local dev server at `localhost:4321`      |
-| `npm run build`           | Build your production site to `./dist/`          |
-| `npm run preview`         | Preview your build locally, before deploying     |
-| `npm run astro ...`       | Run CLI commands like `astro add`, `astro check` |
-| `npm run astro -- --help` | Get help using the Astro CLI                     |
-
-## 👀 Want to learn more?
-
-Feel free to check [our documentation](https://docs.astro.build) or jump into our [Discord server](https://astro.build/chat).
+1. Set **Root Directory** to `web` in your Vercel project settings.
+2. Build Command: `npm run build` · Output Directory: `dist`.
+3. Optional Environment Variables:
+   - `PUBLIC_API_URL`: TLS origin of the read-only FastAPI SSE backend (e.g. via Cloudflare Tunnel or Caddy). When unset or offline, the terminal automatically stays interactive in `MOCK · REPLAY READY` / `OFFLINE · REPLAY FALLBACK` mode.
+   - `PUBLIC_DOCS_URL`: URL of the GitHub Pages docs site (defaults to `https://whanyu1212.github.io/drover/`).

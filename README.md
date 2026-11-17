@@ -51,7 +51,8 @@ Instead of wiring an LLM directly to an order pipe (`Event → LLM → Order`), 
 | `src/drover/screener` | Two-pass US universe filter, quantitative factor ranker, shortlist seeding |
 | `src/drover/research` | Historical 15m/1d bar backtest harness, `ReplayBroker`, nightly drift report |
 | `src/drover/dashboard` | Read-only FastAPI backend streaming live `StateStore` updates over Server-Sent Events |
-| `web/` | Astro live dashboard, audit feed, and architecture view |
+| `web/` | Quant Terminal Astro app (`/` Cockpit + `/decisions` Execution & MCP log; Vercel-ready with mock/replay fallback) |
+| `docs/` | Editorial Dual-Theme architecture & design spec site (GitHub Pages-ready) |
 | `scripts/` & `spikes/` | Live broker smoke checks, ingestion runner, moomoo PKCE OAuth login, Qoder SDK probes |
 
 ## Setup & Development
@@ -80,10 +81,18 @@ uv run python scripts/broker_smoke.py --account <PAPER_ACCOUNT_ID>
 uv run python scripts/run_ingestion.py --account <PAPER_ACCOUNT_ID> --seconds 60
 ```
 
-### Web dashboard (`web/`)
+### Quant Terminal dashboard (`web/`, Vercel)
 
 ```bash
 cd web
 npm install
-npx astro dev --background   # inspect with `npx astro dev status` / `npx astro dev logs`
+npx astro dev --background   # http://localhost:4321
+```
+
+### Editorial Docs & Design Spec (`docs/`, GitHub Pages)
+
+```bash
+cd docs
+npm install
+npx astro dev --background   # http://localhost:4322/drover/
 ```
