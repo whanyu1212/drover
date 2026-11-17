@@ -214,6 +214,7 @@ import '../styles/workspace.css';
   import { mountEquityChart } from '../lib/cockpitChart';
   import { escapeHtml } from '../lib/htmlEscape';
   import { registerSnapshotConsumer } from '../lib/liveBridge';
+  import { formatAvailablePriceLevels } from '../lib/priceLevels';
   import type { TerminalSnapshot } from '../lib/sseStatus';
   import { computeDonutArcs, computeRulerPositions, polylinePoints } from '../lib/svgGeometry';
 
@@ -327,7 +328,9 @@ import '../styles/workspace.css';
   }
 
   function laserRulerHtml(p: SymbolPlanItem): string {
-    if (p.stop === null || p.last === null || p.watch === null || p.tp === null) return '<span class="text-muted">Price levels unavailable</span>';
+    if (p.stop === null || p.last === null || p.watch === null || p.tp === null) {
+      return `<span class="qt-mono text-muted">${escapeHtml(formatAvailablePriceLevels(p))}</span>`;
+    }
     const r = computeRulerPositions(p.stop, p.last, p.watch, p.tp, p.band);
     const bandHtml =
       r.bandLeftPct !== null && r.bandWidthPct !== null
