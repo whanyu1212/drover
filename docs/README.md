@@ -19,7 +19,7 @@ Pushes touching `docs/**` on `main` automatically trigger [`.github/workflows/de
 
 ## Status and evidence
 
-The spec distinguishes implemented code, local test evidence, planned requirements and paper-session validation. Its implementation baseline on `main` is commit `5e21c87`, updated with Gate 3 Phase 3A (`339` Python tests and `18` frontend tests passed on 17 Nov 2026; read-only live probes verified individual Moomoo MCP interfaces, while no full-session live paper run was executed). Operational acceptance gates are documented in the Operations chapter. Update status and evidence together when a capability ships.
+The spec distinguishes implemented code, local test evidence, planned requirements and paper-session validation. Its implementation baseline on `main` is commit `5e21c87`, updated with Gate 3 Phase 3A (`341` Python tests and `18` frontend tests passed on 17 Nov 2026; read-only live probes verified individual Moomoo MCP interfaces, while no full-session live paper run was executed). Operational acceptance gates are documented in the Operations chapter. Update status and evidence together when a capability ships.
 
 ## Presentation and reference
 
