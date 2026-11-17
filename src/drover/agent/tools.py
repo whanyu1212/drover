@@ -19,6 +19,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from qoder_agent_sdk import SdkMcpTool, tool
 
 from drover.broker.base import BrokerAdapter, BrokerError
+from drover.core import market_calendar
+from drover.core.market_calendar import REGULAR_CLOSE, REGULAR_OPEN
 from drover.core.models import (
     Bar,
     BarInterval,
@@ -70,45 +72,6 @@ _MAX_INTRADAY_BARS_PER_DAY: dict[BarInterval, int] = {
     BarInterval.M30: 48,
     BarInterval.M60: 24,
 }
-_NYSE_HOLIDAYS: frozenset[date] = frozenset(
-    {
-        # 2025 (including Jan 9 National Day of Mourning)
-        date(2025, 1, 1),
-        date(2025, 1, 9),
-        date(2025, 1, 20),
-        date(2025, 2, 17),
-        date(2025, 4, 18),
-        date(2025, 5, 26),
-        date(2025, 6, 19),
-        date(2025, 7, 4),
-        date(2025, 9, 1),
-        date(2025, 11, 27),
-        date(2025, 12, 25),
-        # 2026
-        date(2026, 1, 1),
-        date(2026, 1, 19),
-        date(2026, 2, 16),
-        date(2026, 4, 3),
-        date(2026, 5, 25),
-        date(2026, 6, 19),
-        date(2026, 7, 3),
-        date(2026, 9, 7),
-        date(2026, 11, 26),
-        date(2026, 12, 25),
-        # 2027
-        date(2027, 1, 1),
-        date(2027, 1, 18),
-        date(2027, 2, 15),
-        date(2027, 3, 26),
-        date(2027, 5, 31),
-        date(2027, 6, 18),
-        date(2027, 7, 5),
-        date(2027, 9, 6),
-        date(2027, 11, 25),
-        date(2027, 12, 24),
-    }
-)
-
 GET_MARKET_CONTEXT = "get_market_context"
 GET_ORDER_BOOK = "get_order_book"
 GET_NEWS_DIGEST = "get_news_digest"
@@ -448,7 +411,7 @@ class ContextToolbox:
         now_ny = now.astimezone(NEW_YORK)
         end_ny = (
             now_ny.date() - timedelta(days=1)
-            if interval is BarInterval.DAY and now_ny.time() < time(16, 0)
+            if interval is BarInterval.DAY and now_ny.time() < _session_close(now_ny.date())
             else now_ny.date()
         )
         start_ny = end_ny - timedelta(days=max(int(trading_days * 1.6) + 7, 15))
@@ -647,8 +610,13 @@ def _filter_backtest_window(
     by_end: dict[datetime, Bar] = {}
     for bar in bars:
         ny_dt = bar.end.astimezone(NEW_YORK)
-        in_session = interval is BarInterval.DAY or time(9, 30) < ny_dt.time() <= time(16, 0)
-        if in_session and _bar_completed_by(bar, now) and start_ny <= ny_dt.date() <= end_ny:
+        # Window first: only dates inside the lookback are looked up in the calendar.
+        if not start_ny <= ny_dt.date() <= end_ny:
+            continue
+        in_session = interval is BarInterval.DAY or (
+            REGULAR_OPEN < ny_dt.time() <= _session_close(ny_dt.date())
+        )
+        if in_session and _bar_completed_by(bar, now):
             by_end[bar.end] = bar
     return [by_end[ts] for ts in sorted(by_end)]
 
@@ -665,17 +633,17 @@ def _trim_backtest_bars(bars: Sequence[Bar], interval: BarInterval, trading_days
 
 
 def _is_nyse_trading_date(day: date) -> bool:
-    return day.weekday() < 5 and day not in _NYSE_HOLIDAYS
+    return market_calendar.is_trading_day(day)
+
+
+def _session_close(day: date) -> time:
+    """The regular close on `day` (13:00 on early-close days), or 16:00 on non-session days."""
+    session = market_calendar.session_for(day)
+    return session.close.time() if session is not None else REGULAR_CLOSE
 
 
 def _latest_completed_nyse_session(now_ny: datetime) -> date:
-    cursor = now_ny.date()
-    if _is_nyse_trading_date(cursor) and now_ny.time() >= time(16, 0):
-        return cursor
-    cursor -= timedelta(days=1)
-    while not _is_nyse_trading_date(cursor):
-        cursor -= timedelta(days=1)
-    return cursor
+    return market_calendar.latest_completed_session(now_ny)
 
 
 def _has_missing_trading_day(dates: Sequence[date]) -> bool:
@@ -720,14 +688,16 @@ def _is_fresh_complete_intraday(
 ) -> bool:
     today_ny = now_ny.date()
     step = _INTRADAY_STEP[interval]
-    first_close = (datetime.combine(today_ny, time(9, 30)) + step).time()
+    first_close = (datetime.combine(today_ny, REGULAR_OPEN) + step).time()
     by_session: dict[date, list[Bar]] = {}
     for bar in bars:
         by_session.setdefault(bar.end.astimezone(NEW_YORK).date(), []).append(bar)
     session_dates = sorted(by_session)
     if len(session_dates) < trading_days or _has_missing_trading_day(session_dates):
         return False
-    in_active_rth = _is_nyse_trading_date(today_ny) and first_close <= now_ny.time() < time(16, 0)
+    in_active_rth = _is_nyse_trading_date(
+        today_ny
+    ) and first_close <= now_ny.time() < _session_close(today_ny)
     if in_active_rth:
         if session_dates[-1] != today_ny or now - bars[-1].end > _BAR_FRESHNESS[interval]:
             return False
@@ -751,14 +721,12 @@ def _is_complete_intraday_session(
         return False
     if any(b2.end - b1.end > step for b1, b2 in itertools.pairwise(session)):
         return False
-    return not require_close or session[-1].end.astimezone(NEW_YORK).time() in (
-        time(16, 0),
-        time(13, 0),
-    )
+    last_end = session[-1].end.astimezone(NEW_YORK)
+    return not require_close or last_end.time() == _session_close(last_end.date())
 
 
 def _bar_completed_by(bar: Bar, now: datetime) -> bool:
     if bar.interval is BarInterval.DAY:
         bar_date = bar.end.astimezone(NEW_YORK).date()
-        return datetime.combine(bar_date, time(16, 0), tzinfo=NEW_YORK) <= now
+        return datetime.combine(bar_date, _session_close(bar_date), tzinfo=NEW_YORK) <= now
     return bar.end <= now

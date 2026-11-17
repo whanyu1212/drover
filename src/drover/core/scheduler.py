@@ -21,6 +21,7 @@ from drover.agent.decision import (
 from drover.agent.runtime import AgentRole, AgentRun, run_agent
 from drover.agent.tools import ContextToolbox
 from drover.broker.base import BrokerAdapter, BrokerAuthError, BrokerError
+from drover.core import market_calendar
 from drover.core.ingestion import Ingestor, TickUpdate
 from drover.core.models import (
     AgentRunRecord,
@@ -55,36 +56,14 @@ _CONTEXT_DAILY_BARS = 65
 _DAILY_REFRESH_COOLDOWN = timedelta(minutes=5)
 _MAX_SCREEN_BROKER_RETRIES = 3
 
-NYSE_HOLIDAYS_2026: frozenset[date] = frozenset(
-    {
-        date(2026, 1, 1),
-        date(2026, 1, 19),
-        date(2026, 2, 16),
-        date(2026, 4, 3),
-        date(2026, 5, 25),
-        date(2026, 6, 19),
-        date(2026, 7, 3),
-        date(2026, 9, 7),
-        date(2026, 11, 26),
-        date(2026, 12, 25),
-    }
-)
-
-_MARKET_OPEN = time(9, 30)
-_PRE_CLOSE_START = time(15, 45)
-_MARKET_CLOSE = time(16, 0)
-_SESSION_WINDOWS: tuple[tuple[str, time, time, TriggerType, str], ...] = (
-    ("screen_pre_open", time(8, 45), _MARKET_OPEN, TriggerType.SCREEN, "pre_open"),
+# Morning windows sit before any early close; the pre-close review window follows each
+# session's own close (see `_session_windows`).
+_MORNING_WINDOWS: tuple[tuple[str, time, time, TriggerType, str], ...] = (
+    ("screen_pre_open", time(8, 45), time(9, 30), TriggerType.SCREEN, "pre_open"),
     ("portfolio_review_open", time(9, 35), time(10, 5), TriggerType.PORTFOLIO_REVIEW, "open"),
     ("screen_post_open", time(10, 5), time(10, 45), TriggerType.SCREEN, "post_open"),
-    (
-        "portfolio_review_pre_close",
-        _PRE_CLOSE_START,
-        _MARKET_CLOSE,
-        TriggerType.PORTFOLIO_REVIEW,
-        "pre_close",
-    ),
 )
+_BOOTSTRAP_SCREEN_FROM = time(10, 45)
 _LANE1_PRIORITY = {
     TriggerType.RISK_REVIEW: 0,
     TriggerType.PORTFOLIO_REVIEW: 1,
@@ -130,27 +109,55 @@ def qoder_decision_runner(qoder_token: str) -> DecisionRunner:
 
 
 def is_trading_day(at: datetime) -> bool:
-    ny = at.astimezone(NEW_YORK)
-    return ny.weekday() < 5 and ny.date() not in NYSE_HOLIDAYS_2026
-
-
-def _in_ny_window(at: datetime, start: time, end: time) -> bool:
-    if not is_trading_day(at):
-        return False
-    ny_time = at.astimezone(NEW_YORK).time()
-    return start <= ny_time < end
+    return market_calendar.session_at(at) is not None
 
 
 def is_regular_session(at: datetime) -> bool:
-    return _in_ny_window(at, _MARKET_OPEN, _MARKET_CLOSE)
+    session = market_calendar.session_at(at)
+    return session is not None and session.open <= at < session.close
 
 
 def is_intraday_entry_window(at: datetime) -> bool:
-    return _in_ny_window(at, _MARKET_OPEN, _PRE_CLOSE_START)
+    session = market_calendar.session_at(at)
+    return session is not None and session.open <= at < session.pre_close_start
 
 
 def _is_pre_close_window(at: datetime) -> bool:
-    return _in_ny_window(at, _PRE_CLOSE_START, _MARKET_CLOSE)
+    session = market_calendar.session_at(at)
+    return session is not None and session.pre_close_start <= at < session.close
+
+
+def _overnight_gate_label(at: datetime) -> str:
+    """'15:45 ET' normally, '12:45 ET' on an early-close day."""
+    session = market_calendar.session_at(at)
+    if session is None:
+        return "pre-close"
+    return f"{session.pre_close_start:%H:%M} ET"
+
+
+def _session_windows(
+    session: market_calendar.Session,
+) -> list[tuple[str, datetime, datetime, TriggerType, str]]:
+    windows = [
+        (
+            key,
+            datetime.combine(session.day, start, tzinfo=NEW_YORK),
+            datetime.combine(session.day, end, tzinfo=NEW_YORK),
+            trig_type,
+            phase,
+        )
+        for key, start, end, trig_type, phase in _MORNING_WINDOWS
+    ]
+    windows.append(
+        (
+            "portfolio_review_pre_close",
+            session.pre_close_start,
+            session.close,
+            TriggerType.PORTFOLIO_REVIEW,
+            "pre_close",
+        )
+    )
+    return windows
 
 
 @dataclass(frozen=True)
@@ -302,6 +309,7 @@ class ThreeLaneScheduler:
             plan_by_sym = {p.symbol: p for p in plans}
             flattened: list[str] = []
             cfg_hash = self._risk.config.config_hash()
+            gate = _overnight_gate_label(at)
 
             for sym in sorted(held_syms):
                 plan = plan_by_sym.get(sym)
@@ -310,12 +318,12 @@ class ThreeLaneScheduler:
                 await self._save_gate_exit(
                     sym,
                     thesis=plan.thesis if plan is not None else "Pre-close overnight gate exit.",
-                    reason="15:45 ET overnight gate: hold_overnight/stop_price not satisfied.",
+                    reason=f"{gate} overnight gate: hold_overnight/stop_price not satisfied.",
                     at=at,
                     cfg_hash=cfg_hash,
                 )
                 flattened.append(sym)
-                logger.warning("15:45 ET overnight gate forced EXIT on %s", sym)
+                logger.warning("%s overnight gate forced EXIT on %s", gate, sym)
 
             for plan in plans:
                 if (
@@ -327,13 +335,13 @@ class ThreeLaneScheduler:
                 await self._save_gate_exit(
                     plan.symbol,
                     thesis=plan.thesis,
-                    reason="15:45 ET overnight gate: cancel non-overnight target before close.",
+                    reason=f"{gate} overnight gate: cancel non-overnight target before close.",
                     at=at,
                     cfg_hash=cfg_hash,
                 )
                 flattened.append(plan.symbol)
                 logger.warning(
-                    "15:45 ET overnight gate cancelled non-overnight target %s", plan.symbol
+                    "%s overnight gate cancelled non-overnight target %s", gate, plan.symbol
                 )
 
             return flattened
@@ -879,7 +887,10 @@ class ThreeLaneScheduler:
             and update.stance is PlanStance.TARGET
             and not update.hold_overnight
         ):
-            return f"{update.symbol}: TARGET after 15:45 ET requires hold_overnight=True"
+            return (
+                f"{update.symbol}: TARGET after {_overnight_gate_label(eval_at)} "
+                "requires hold_overnight=True"
+            )
         evaluation = await asyncio.to_thread(
             self._risk.evaluate_plan,
             update,
@@ -1080,6 +1091,7 @@ class DroverCore:
     async def _startup(self) -> list[Any]:
         """Rebuild broker state into SQLite, initialize risk mode and prime news baselines."""
         now = self._clock()
+        market_calendar.ensure_coverage(now.astimezone(NEW_YORK).date())
         persisted_watchlist = (
             await asyncio.to_thread(self._store.watchlist) if self._enable_discovery else []
         )
@@ -1092,9 +1104,10 @@ class DroverCore:
         tradable = self._ingestor.tradable_symbols()
         await self._detector.prime_quotes(await asyncio.to_thread(self._store.quotes), tradable)
         await self._detector.prime_news(tradable, at=now)
-        if self._enable_discovery and is_trading_day(now):
+        session = market_calendar.session_at(now)
+        if self._enable_discovery and session is not None:
             ny_now = now.astimezone(NEW_YORK)
-            if time(10, 45) <= ny_now.time() < _PRE_CLOSE_START:
+            if ny_now.time() >= _BOOTSTRAP_SCREEN_FROM and now < session.pre_close_start:
                 watchlist_at = await asyncio.to_thread(self._store.watchlist_updated_at)
                 fresh_today = (
                     bool(persisted_watchlist)
@@ -1192,16 +1205,15 @@ class DroverCore:
     async def _advance_session(self, at: datetime) -> None:
         async with self._session_lock:
             await self._maybe_heartbeat(at)
-            if not is_trading_day(at):
+            session = market_calendar.session_at(at)
+            if session is None:
                 return
-            ny = at.astimezone(NEW_YORK)
-            ny_date = ny.date()
-            ny_time = ny.time()
+            ny_date = session.day
 
-            woke = await self._enqueue_session_windows(ny_date, ny_time, at)
+            woke = await self._enqueue_session_windows(session, at)
             if _is_pre_close_window(at):
                 await self._maybe_continuous_overnight_gate(ny_date, at)
-            if ny_time >= _MARKET_CLOSE:
+            if at >= session.close:
                 last_close = await asyncio.to_thread(
                     self._store.last_session_event, "session_close"
                 )
@@ -1210,13 +1222,15 @@ class DroverCore:
             if woke:
                 self._wake_event.set()
 
-    async def _enqueue_session_windows(self, ny_date: date, ny_time: time, at: datetime) -> bool:
-        day_start_utc = datetime.combine(ny_date, time(0, 0), tzinfo=NEW_YORK).astimezone(UTC)
+    async def _enqueue_session_windows(
+        self, session: market_calendar.Session, at: datetime
+    ) -> bool:
+        day_start_utc = datetime.combine(session.day, time(0, 0), tzinfo=NEW_YORK).astimezone(UTC)
         woke = False
-        for key, start_t, end_t, trig_type, phase in _SESSION_WINDOWS:
+        for key, start, end, trig_type, phase in _session_windows(session):
             if trig_type is TriggerType.SCREEN and not self._has_screen_handler:
                 continue
-            if not (start_t <= ny_time < end_t):
+            if not (start <= at < end):
                 continue
             enqueued = await asyncio.to_thread(
                 self._store.enqueue_session_trigger,
@@ -1267,7 +1281,7 @@ class DroverCore:
                     await asyncio.to_thread(self._store.save_cash, cash, at, snapshot=True)
             await self._ingestor.poll_daily_bars()
             await asyncio.to_thread(self._store.record_session_event, "session_close", at)
-            logger.info("completed 16:00 ET session_close housekeeping")
+            logger.info("completed session_close housekeeping")
             return True
         except BrokerAuthError:
             raise
@@ -1287,22 +1301,11 @@ class DroverCore:
                 logger.exception("on_heartbeat callback failed")
 
 
-def _latest_completed_session_date(at: datetime) -> date:
-    ny = at.astimezone(NEW_YORK)
-    ny_date = ny.date()
-    if is_trading_day(at) and ny.time() >= _MARKET_CLOSE:
-        return ny_date
-    cursor = ny_date - timedelta(days=1)
-    while cursor.weekday() >= 5 or cursor in NYSE_HOLIDAYS_2026:
-        cursor -= timedelta(days=1)
-    return cursor
-
-
 def _daily_bars_fresh(daily_bars: Sequence[Bar], *, at: datetime) -> bool:
     if not daily_bars:
         return False
     latest_date = daily_bars[-1].end.astimezone(NEW_YORK).date()
-    return latest_date >= _latest_completed_session_date(at)
+    return latest_date >= market_calendar.latest_completed_session(at)
 
 
 def _lane1_reviewed_symbols(
