@@ -1061,13 +1061,12 @@ class DroverCore:
             woke = await self._enqueue_session_windows(ny_date, ny_time, at)
             if _is_pre_close_window(at):
                 await self._maybe_continuous_overnight_gate(ny_date, at)
-            if _MARKET_CLOSE <= ny_time < time(16, 30):
+            if ny_time >= _MARKET_CLOSE:
                 last_close = await asyncio.to_thread(
                     self._store.last_session_event, "session_close"
                 )
                 if last_close is None or last_close.astimezone(NEW_YORK).date() != ny_date:
-                    await self._run_session_close(at)
-                    woke = True
+                    woke = await self._run_session_close(at) or woke
             if woke:
                 self._wake_event.set()
 
@@ -1103,7 +1102,7 @@ class DroverCore:
         if flattened:
             await self._scheduler.converge_if_market_open()
 
-    async def _run_session_close(self, at: datetime) -> None:
+    async def _run_session_close(self, at: datetime) -> bool:
         try:
             async with self._execution_lock:
                 _, cancel_fills = await self._executor.cancel_all_open(at=at)
@@ -1113,6 +1112,13 @@ class DroverCore:
             if poll_fills:
                 await record_fill_triggers(self._store, poll_fills)
             async with self._execution_lock:
+                remaining_open = await asyncio.to_thread(self._store.orders, open_only=True)
+                if remaining_open:
+                    logger.warning(
+                        "session_close still has %d open orders; retrying on next tick",
+                        len(remaining_open),
+                    )
+                    return bool(cancel_fills or poll_fills)
                 cash = await asyncio.to_thread(self._store.cash)
                 last_pt = await asyncio.to_thread(self._store.last_equity_time)
                 if cash is not None and last_pt != at:
@@ -1120,10 +1126,12 @@ class DroverCore:
             await self._ingestor.poll_daily_bars()
             await asyncio.to_thread(self._store.record_session_event, "session_close", at)
             logger.info("completed 16:00 ET session_close housekeeping")
+            return True
         except BrokerAuthError:
             raise
         except BrokerError:
             logger.exception("session_close failed; will retry on next tick")
+            return False
 
     async def _maybe_heartbeat(self, at: datetime) -> None:
         last = await asyncio.to_thread(self._store.last_heartbeat)

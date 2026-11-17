@@ -2040,3 +2040,70 @@ async def test_daily_bars_refresh_across_sessions_and_respect_holidays(tmp_path:
     store.add_trigger(PendingTrigger(type=TriggerType.PRICE_BREAK, symbol="US.NVDA", ts=clock.now))
     assert await core.scheduler.step_once() is True
     assert broker.day_fetches == fetches_after_startup + 3
+
+
+async def test_session_close_retries_until_open_orders_confirm_terminal(tmp_path: Path) -> None:
+    """session_close stays unrecorded and retries past 16:30 ET until open orders confirm closed."""
+    clock = Clock(datetime(2026, 11, 16, 21, 1, tzinfo=UTC))  # 16:01 ET
+
+    class RejectFirstCancelBroker(FakeBroker):
+        def __init__(self) -> None:
+            super().__init__(cash=1_000_000.0, clock=clock)
+            self.cancel_attempts = 0
+
+        async def cancel_order(self, order_id: str) -> None:
+            self.cancel_attempts += 1
+            if self.cancel_attempts == 1:
+                raise BrokerApiError("sim_trade_cancel_order", 1, "cancel pending")
+            await super().cancel_order(order_id)
+
+    async def noop_runner(
+        role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]
+    ) -> AgentRun:
+        return AgentRun()
+
+    broker = RejectFirstCancelBroker()
+    broker.set_quote(_quote("US.SPY", 600.0, clock.now))
+    broker.set_quote(_quote("US.NVDA", 141.0, clock.now))
+    store = StateStore(tmp_path / "close_retry.db")
+    ingestor = Ingestor(
+        broker,
+        store,
+        ("US.NVDA",),
+        IngestionConfig(quote_every_s=0.0, account_every_s=0.0, daily_backfill_bars=0),
+        clock=clock,
+        regime_symbols=("US.SPY",),
+    )
+    core = DroverCore.build(
+        store=store,
+        broker=broker,
+        ingestor=ingestor,
+        decision_runner=noop_runner,
+        clock=clock,
+    )
+    await broker.place_limit_order(
+        OrderRequest(
+            symbol="US.NVDA", side=OrderSide.BUY, qty=10, limit_price=140.0, ref="plan-1:1"
+        )
+    )
+    await core.startup()
+
+    # First attempt at 16:01 ET fails cancel -> order remains SUBMITTED, session_close not recorded.
+    await core.step()
+    assert broker.cancel_attempts == 1
+    assert len(store.orders(open_only=True)) == 1
+    assert store.last_session_event("session_close") is None
+
+    # Retry at 16:35 ET (past 16:30 ET) confirms cancel and records session_close once.
+    clock.now = datetime(2026, 11, 16, 21, 35, tzinfo=UTC)
+    await core.step()
+    assert broker.cancel_attempts == 2
+    assert store.orders(open_only=True) == []
+    completed_at = clock.now
+    assert store.last_session_event("session_close") == completed_at
+
+    # Subsequent tick does not repeat session_close for the same session.
+    clock.now += timedelta(minutes=1)
+    await core.step()
+    assert broker.cancel_attempts == 2
+    assert store.last_session_event("session_close") == completed_at
