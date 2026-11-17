@@ -11,6 +11,7 @@ from drover.core.ingestion import DEFAULT_REGIME_SYMBOLS, IngestionConfig, Inges
 from drover.core.models import (
     Bar,
     BarInterval,
+    CashBalance,
     Order,
     OrderRequest,
     OrderSide,
@@ -449,3 +450,29 @@ async def test_loop_stops_on_lost_login(store: StateStore) -> None:
 
     with pytest.raises(BrokerAuthError):
         await asyncio.wait_for(Ingestor(broker, store, [], regime_symbols=()).run(stop), timeout=5)
+
+
+async def test_failed_refresh_keeps_freshness(tmp_path: Path, clock: Clock) -> None:
+    class FailingCashBroker(FakeBroker):
+        fail = False
+
+        async def get_cash(self) -> CashBalance:
+            if self.fail:
+                raise BrokerTransportError("cash unavailable")
+            return await super().get_cash()
+
+    broker = FailingCashBroker(clock=clock)
+    store = StateStore(tmp_path / "atomic.db")
+    ingestor = Ingestor(broker, store, [], clock=clock, regime_symbols=())
+    await ingestor.poll_account()
+    original = store.dashboard_state()
+    clock.now += timedelta(seconds=15)
+    await broker.place_limit_order(_buy("US.AAPL", 10, "manual"))
+    broker.fail = True
+    with pytest.raises(BrokerTransportError):
+        await ingestor.poll_account()
+    current = store.dashboard_state()
+    assert current.account_updated_at == original.account_updated_at == T0
+    assert current.orders == original.orders == ()
+    assert current.cash == original.cash
+    store.close()

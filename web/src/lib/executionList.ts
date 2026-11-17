@@ -27,10 +27,9 @@ function renderMcpRow(trace: McpCallTrace): string {
     </div>`;
 }
 
-function renderCard(record: ExecutionRecord): string {
+function renderCard(record: ExecutionRecord, open: boolean): string {
   const tone = VALID_TONES.has(record.pillTone) ? record.pillTone : 'amber';
   const id = escapeHtml(record.id);
-  const open = false;
   const mcpRows = (record.mcp ?? []).map(renderMcpRow).join('');
   return `
     <article class="qt-panel qt-exec-card" data-tags="${escapeHtml((record.tags ?? []).join(','))}">
@@ -44,10 +43,10 @@ function renderCard(record: ExecutionRecord): string {
         <span class="qt-mono text-muted" style="font-size: 12px;">${escapeHtml(record.stats)}</span>
       </div>
       <div class="qt-pipeline-grid">
-        <div class="qt-well qt-pipe-node" style="border-left: 3px solid var(--qt-cyan);"><div class="qt-mono text-cyan" style="margin-bottom: 3px;">01 TRIGGER_BURST</div><div class="text-fg" style="font-weight: 500;">${escapeHtml(record.n1)}</div></div>
-        <div class="qt-well qt-pipe-node" style="border-left: 3px solid var(--qt-amber);"><div class="qt-mono text-amber" style="margin-bottom: 3px;">02 PLAN_UPDATE</div><div class="qt-mono text-fg" style="font-weight: 500;">${escapeHtml(record.n2)}</div></div>
-        <div class="qt-well qt-pipe-node" style="border-left: 3px solid var(--qt-crimson);"><div class="qt-mono text-crimson" style="margin-bottom: 3px;">03 RISK_ENGINE</div><div class="text-fg" style="font-weight: 500;">${escapeHtml(record.n3)}</div></div>
-        <div class="qt-well qt-pipe-node" style="border-left: 3px solid var(--qt-emerald);"><div class="qt-mono text-emerald" style="margin-bottom: 3px;">04 CONVERGENCE_EXEC</div><div class="qt-mono text-fg" style="font-weight: 500;">${escapeHtml(record.n4)}</div></div>
+        <div class="qt-well qt-pipe-node" style="border-left: 3px solid var(--qt-cyan);"><div class="qt-mono text-cyan" style="margin-bottom: 3px;">RUN</div><div class="text-fg" style="font-weight: 500;">${escapeHtml(record.n1)}</div></div>
+        <div class="qt-well qt-pipe-node" style="border-left: 3px solid var(--qt-amber);"><div class="qt-mono text-amber" style="margin-bottom: 3px;">ACCEPTED SUBMISSIONS</div><div class="qt-mono text-fg" style="font-weight: 500;">${escapeHtml(record.n2)}</div></div>
+        <div class="qt-well qt-pipe-node" style="border-left: 3px solid var(--qt-crimson);"><div class="qt-mono text-crimson" style="margin-bottom: 3px;">RECORDED ERRORS</div><div class="text-fg" style="font-weight: 500;">${escapeHtml(record.n3)}</div></div>
+        <div class="qt-well qt-pipe-node" style="border-left: 3px solid var(--qt-emerald);"><div class="qt-mono text-emerald" style="margin-bottom: 3px;">ORDER LINKAGE</div><div class="qt-mono text-fg" style="font-weight: 500;">${escapeHtml(record.n4)}</div></div>
       </div>
       <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; font-size: 12px;">
         <p class="text-muted" style="max-width: 78ch;">${escapeHtml(record.thesis)}</p>
@@ -58,7 +57,7 @@ function renderCard(record: ExecutionRecord): string {
       <div id="mcp-${id}" class="qt-well qt-mcp-drawer" ${open ? '' : 'hidden'}>
         <div class="qt-mono" style="display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; font-size: 12px;">
           <span class="text-fg" style="font-weight: 700;">MEDIATED DROVER MCP CALL LATENCY</span>
-          <span class="text-emerald">tools=[] · HTML stripped · 0 broker tokens</span>
+          <span class="text-muted">${record.mcp.length ? `${record.mcp.length} recorded calls` : 'No per-call telemetry recorded'}</span>
         </div>
         <div style="display: flex; flex-direction: column; gap: 8px;">${mcpRows}</div>
       </div>
@@ -83,5 +82,9 @@ export function renderExecutionCards(
   container: HTMLElement,
   records: readonly ExecutionRecord[],
 ): void {
-  container.innerHTML = records.map(renderCard).join('');
+  const expanded = new Set(
+    Array.from(container.querySelectorAll<HTMLButtonElement>('[data-mcp-toggle][aria-expanded="true"]'))
+      .map((button) => button.dataset.mcpToggle),
+  );
+  container.innerHTML = records.map((record) => renderCard(record, expanded.has(record.id))).join('');
 }

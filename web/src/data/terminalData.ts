@@ -16,12 +16,13 @@ export interface RegimeQuote {
 export interface EquityTick {
   t: string;
   eq: number;
-  spyRet: number;
-  exp: number;
+  spyRet: number | null;
+  exp: number | null;
   fill: { kind: 'up' | 'down'; label: string } | null;
 }
 
 export interface ChartSeries {
+  benchmarkAvailable?: boolean;
   yMin: number;
   yMax: number;
   yLabels: readonly number[];
@@ -37,17 +38,17 @@ export interface SymbolPlanItem {
   holdOvernight: boolean;
   qty: number;
   avgCost: number | null;
-  last: number;
-  dayPct: number;
-  currentWeight: number;
-  approvedWeight: number;
-  stop: number;
+  last: number | null;
+  dayPct: number | null;
+  currentWeight: number | null;
+  approvedWeight: number | null;
+  stop: number | null;
   band: readonly [number, number] | null;
-  watch: number;
-  tp: number;
+  watch: number | null;
+  tp: number | null;
   pl: number | null;
   orderRef: string;
-  confidence: number;
+  confidence: number | null;
   urgency: 'PASSIVE' | 'NORMAL' | 'IMMEDIATE';
   spark: readonly number[];
   thesis: string;

@@ -65,9 +65,9 @@ export function projectEquitySeries(series: ChartSeries): ProjectedPoint[] {
   return points.map((p, i) => {
     const x = x0 + (i / xDenom) * (x1 - x0);
     const yEq = y1 - ((p.eq - yMin) / eqSpan) * (y1 - y0);
-    const spyEq = baseEq * (1 + p.spyRet / 100);
+    const spyEq = baseEq * (1 + (p.spyRet ?? 0) / 100);
     const ySpy = y1 - ((spyEq - yMin) / eqSpan) * (y1 - y0);
-    const yExp = expBot - (Math.min(p.exp, expMax) / expMax) * (expBot - expTop);
+    const yExp = expBot - (Math.min(p.exp ?? 0, expMax) / expMax) * (expBot - expTop);
     const eqRet = ((p.eq - baseEq) / baseEq) * 100;
     return { ...p, x, yEq, ySpy, yExp, eqRet };
   });
@@ -119,4 +119,9 @@ export function computeDonutArcs(
     offset += len;
     return arc;
   });
+}
+
+/** Format equity ticks in dollars without collapsing small accounts into millions. */
+export function formatEquityAxisLabel(value: number): string {
+  return `$${value.toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
 }

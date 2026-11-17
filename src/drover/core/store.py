@@ -12,7 +12,7 @@ import sqlite3
 import threading
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -21,7 +21,12 @@ from drover.core.models import (
     Bar,
     BarInterval,
     CashBalance,
+    CoreRuntime,
+    DashboardState,
+    EquitySnapshot,
+    ExecutionEvent,
     Fill,
+    LaneActivity,
     Order,
     OrderSide,
     OrderStatus,
@@ -201,7 +206,24 @@ _MIGRATIONS: list[str] = [
     ALTER TABLE risk_state ADD COLUMN halted_us INTEGER;
     UPDATE risk_state SET halted_us = updated_us WHERE mode = 'HALTED';
     """,
+    """
+    CREATE TABLE core_runtime (
+        id INTEGER PRIMARY KEY CHECK (id = 1), instance_id TEXT NOT NULL,
+        started_us INTEGER NOT NULL, status TEXT NOT NULL, updated_us INTEGER NOT NULL
+    );
+    CREATE TABLE lane_activity (
+        lane INTEGER PRIMARY KEY, operation TEXT NOT NULL, status TEXT NOT NULL,
+        updated_us INTEGER NOT NULL, instance_id TEXT
+    );
+    CREATE TABLE execution_events (
+        event_id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, symbol TEXT NOT NULL,
+        detail TEXT NOT NULL, order_id TEXT, ref TEXT, at_us INTEGER NOT NULL, resolved_us INTEGER
+    );
+    CREATE TABLE quote_receipts (symbol TEXT PRIMARY KEY, received_us INTEGER NOT NULL);
+    """,
 ]
+
+STATE_SCHEMA_VERSION = len(_MIGRATIONS)
 
 _ORDER_SYNC_KEY = "orders"
 _HEARTBEAT_KEY = "heartbeat"
@@ -261,8 +283,14 @@ class StateStore:
 
     @contextmanager
     def _transaction(self) -> Generator[sqlite3.Connection]:
-        with self._lock, self._db:
-            yield self._db
+        with self._lock:
+            if self._db.in_transaction:
+                # Nested store operations participate in their caller's atomic publication.
+                yield self._db
+            else:
+                with self._db:
+                    self._db.execute("BEGIN")
+                    yield self._db
 
     # Bars and quotes
 
@@ -313,7 +341,9 @@ class StateStore:
             for row in reversed(rows)
         ]
 
-    def upsert_quotes(self, quotes: Sequence[Quote]) -> None:
+    def upsert_quotes(
+        self, quotes: Sequence[Quote], *, received_at: datetime | None = None
+    ) -> None:
         with self._transaction() as db:
             db.executemany(
                 "INSERT OR REPLACE INTO quotes VALUES (?,?,?,?,?,?,?,?)",
@@ -332,15 +362,24 @@ class StateStore:
                 ],
             )
 
+            if received_at is not None:
+                db.executemany(
+                    "INSERT OR REPLACE INTO quote_receipts VALUES (?,?)",
+                    [(quote.symbol, _us(received_at)) for quote in quotes],
+                )
+                self._save_sync_time("quotes_received", received_at)
+
     def quote(self, symbol: str) -> Quote | None:
         with self._lock:
             row = self._db.execute("SELECT * FROM quotes WHERE symbol=?", (symbol,)).fetchone()
         return _row_to_quote(row) if row is not None else None
 
-    def quotes(self, symbols: Sequence[str] | None = None) -> list[Quote]:
+    def quotes(self, symbols: Sequence[str] | None = None, *, limit: int = -1) -> list[Quote]:
         with self._lock:
             if symbols is None:
-                rows = self._db.execute("SELECT * FROM quotes ORDER BY symbol").fetchall()
+                rows = self._db.execute(
+                    "SELECT * FROM quotes ORDER BY symbol LIMIT ?", (limit,)
+                ).fetchall()
             elif not symbols:
                 return []
             else:
@@ -353,6 +392,38 @@ class StateStore:
 
     # Account
 
+    def publish_account(
+        self,
+        orders: Sequence[Order],
+        positions: Sequence[Position],
+        cash: CashBalance,
+        *,
+        at: datetime,
+        snapshot: bool = False,
+        equity_every: timedelta | None = None,
+    ) -> list[Fill]:
+        """Publish one complete broker refresh and its successful receipt time atomically."""
+        with self._transaction():
+            fills = self.apply_orders(orders, synced_at=at)
+            self.replace_positions(positions)
+            last = self.last_equity_time()
+            due = equity_every is not None and (last is None or at - last >= equity_every)
+            self.save_cash(cash, at, snapshot=snapshot or bool(fills) or due)
+            self._save_sync_time("account_updated", at)
+            for order in orders:
+                self._db.execute(
+                    "UPDATE execution_events SET resolved_us=? WHERE kind='OUTCOME_UNKNOWN' "
+                    "AND ref=? AND resolved_us IS NULL",
+                    (_us(at), order.ref),
+                )
+                if order.status in (OrderStatus.FILLED, OrderStatus.CANCELLED):
+                    self._db.execute(
+                        "UPDATE execution_events SET resolved_us=? WHERE kind='CANCEL_FAILED' "
+                        "AND order_id=? AND resolved_us IS NULL",
+                        (_us(at), order.order_id),
+                    )
+        return fills
+
     def replace_positions(self, positions: Sequence[Position]) -> None:
         """Replace the whole position snapshot: the broker is the truth."""
         with self._transaction() as db:
@@ -362,9 +433,11 @@ class StateStore:
                 [(p.symbol, p.qty, p.avg_cost, p.market_value) for p in positions],
             )
 
-    def positions(self) -> list[Position]:
+    def positions(self, *, limit: int = -1) -> list[Position]:
         with self._lock:
-            rows = self._db.execute("SELECT * FROM positions ORDER BY symbol").fetchall()
+            rows = self._db.execute(
+                "SELECT * FROM positions ORDER BY symbol LIMIT ?", (limit,)
+            ).fetchall()
         return [
             Position(
                 symbol=row["symbol"],
@@ -466,14 +539,24 @@ class StateStore:
                 _order_tuple(order),
             )
 
-    def orders(self, *, open_only: bool = False) -> list[Order]:
+    def orders(
+        self, *, open_only: bool = False, limit: int | None = None, current_first: bool = False
+    ) -> list[Order]:
         query = "SELECT * FROM orders"
-        params: tuple[str, ...] = ()
+        params: tuple[str | int, ...] = ()
         if open_only:
             query += " WHERE status IN (?, ?)"
             params = _OPEN_STATUSES
+        if current_first:
+            query += " ORDER BY CASE WHEN status IN (?, ?) THEN 0 ELSE 1 END, created_us DESC"
+            params = (*params, *_OPEN_STATUSES)
+        else:
+            query += " ORDER BY created_us DESC"
+        if limit is not None:
+            query += " LIMIT ?"
+            params = (*params, limit)
         with self._lock:
-            rows = self._db.execute(query + " ORDER BY created_us DESC", params).fetchall()
+            rows = self._db.execute(query, params).fetchall()
         return [
             Order(
                 order_id=row["order_id"],
@@ -524,9 +607,16 @@ class StateStore:
             ).fetchone()
         return _dt(row[0]) if row[0] is not None else None
 
-    def fills(self) -> list[Fill]:
+    def fills(self, *, limit: int | None = None) -> list[Fill]:
         with self._lock:
-            rows = self._db.execute("SELECT * FROM fills ORDER BY ts_us, cum_qty").fetchall()
+            rows = self._db.execute(
+                "SELECT * FROM fills ORDER BY ts_us, cum_qty"
+                if limit is None
+                else "SELECT * FROM (SELECT * FROM fills "
+                "ORDER BY ts_us DESC, cum_qty DESC LIMIT ?) "
+                "ORDER BY ts_us, cum_qty",
+                () if limit is None else (limit,),
+            ).fetchall()
         return [
             Fill(
                 order_id=row["order_id"],
@@ -561,10 +651,10 @@ class StateStore:
                 ],
             )
 
-    def watchlist(self) -> list[WatchlistEntry]:
+    def watchlist(self, *, limit: int = -1) -> list[WatchlistEntry]:
         with self._lock:
             rows = self._db.execute(
-                "SELECT * FROM watchlist ORDER BY screen_score DESC, symbol ASC"
+                "SELECT * FROM watchlist ORDER BY screen_score DESC, symbol ASC LIMIT ?", (limit,)
             ).fetchall()
         return [
             WatchlistEntry(
@@ -661,9 +751,11 @@ class StateStore:
             ).fetchone()
         return _row_to_plan(row) if row is not None else None
 
-    def plans(self) -> list[SymbolPlan]:
+    def plans(self, *, limit: int = -1) -> list[SymbolPlan]:
         with self._lock:
-            rows = self._db.execute("SELECT * FROM symbol_plans ORDER BY symbol").fetchall()
+            rows = self._db.execute(
+                "SELECT * FROM symbol_plans ORDER BY symbol LIMIT ?", (limit,)
+            ).fetchall()
         return [_row_to_plan(row) for row in rows]
 
     def plan_history(self, symbol: str | None = None, *, limit: int = 50) -> list[SymbolPlan]:
@@ -817,6 +909,156 @@ class StateStore:
             )
             for row in rows
         ]
+
+    def start_runtime(self, instance_id: str, at: datetime) -> None:
+        with self._transaction() as db:
+            db.execute(
+                "INSERT OR REPLACE INTO core_runtime VALUES (1,?,?,?,?)",
+                (instance_id, _us(at), "starting", _us(at)),
+            )
+            db.execute("DELETE FROM lane_activity")
+            db.execute("DELETE FROM sync_state WHERE key=?", (_HEARTBEAT_KEY,))
+
+    def runtime_status(
+        self, status: Literal["starting", "running", "stopped", "failed"], at: datetime
+    ) -> None:
+        with self._transaction() as db:
+            db.execute(
+                "UPDATE core_runtime SET status=?, updated_us=? WHERE id=1", (status, _us(at))
+            )
+
+    def record_lane_activity(
+        self,
+        lane: Literal[0, 1, 2],
+        operation: str,
+        status: Literal["running", "idle", "failed", "cancelled"],
+        at: datetime,
+    ) -> None:
+        with self._transaction() as db:
+            # An invocation may handle its own failure and return normally. Preserve that result
+            # until the next invocation starts, rather than letting context cleanup erase it.
+            previous = db.execute(
+                "SELECT status FROM lane_activity WHERE lane=?", (lane,)
+            ).fetchone()
+            if status == "idle" and previous is not None and previous[0] == "failed":
+                return
+            row = db.execute("SELECT instance_id FROM core_runtime WHERE id=1").fetchone()
+            db.execute(
+                "INSERT OR REPLACE INTO lane_activity VALUES (?,?,?,?,?)",
+                (lane, operation, status, _us(at), row[0] if row else None),
+            )
+
+    def record_execution_event(self, event: ExecutionEvent) -> None:
+        """Persist fixed execution descriptions; callers must never pass broker exception text."""
+        with self._transaction() as db:
+            db.execute(
+                "INSERT INTO execution_events "
+                "(kind,symbol,detail,order_id,ref,at_us,resolved_us) VALUES (?,?,?,?,?,?,?)",
+                (
+                    event.kind,
+                    event.symbol,
+                    event.detail,
+                    event.order_id,
+                    event.ref,
+                    _us(event.at),
+                    _us(event.resolved_at) if event.resolved_at else None,
+                ),
+            )
+
+    def dashboard_state(self, *, limit: int = 100, equity_limit: int = 2500) -> DashboardState:
+        """Read bounded dashboard state from one SQLite snapshot, including on a WAL reader."""
+        if not 1 <= limit <= 500 or not 1 <= equity_limit <= 5000:
+            raise ValueError("dashboard limits require 1..500 rows and 1..5000 equity points")
+        with self._lock:
+            self._db.execute("BEGIN")
+            try:
+                runtime_row = self._db.execute("SELECT * FROM core_runtime WHERE id=1").fetchone()
+                runtime = (
+                    CoreRuntime(
+                        instance_id=runtime_row["instance_id"],
+                        started_at=_dt(runtime_row["started_us"]),
+                        status=runtime_row["status"],
+                        updated_at=_dt(runtime_row["updated_us"]),
+                    )
+                    if runtime_row
+                    else None
+                )
+                lanes = self._db.execute("SELECT * FROM lane_activity ORDER BY lane").fetchall()
+                events = self._db.execute(
+                    "SELECT * FROM execution_events ORDER BY CASE WHEN resolved_us IS NULL "
+                    "AND kind IN ('OUTCOME_UNKNOWN', 'CANCEL_FAILED') THEN 0 ELSE 1 END, "
+                    "event_id DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+                equity = self._db.execute(
+                    "SELECT * FROM equity_snapshots ORDER BY ts_us DESC LIMIT ?", (equity_limit,)
+                ).fetchall()
+                triggers = self._db.execute(
+                    "SELECT * FROM triggers WHERE consumed_by_run_id IS NULL "
+                    "ORDER BY ts_us, trigger_id LIMIT ?",
+                    (limit,),
+                ).fetchall()
+                receipts = self._db.execute(
+                    "SELECT * FROM quote_receipts ORDER BY symbol LIMIT ?", (limit,)
+                ).fetchall()
+                return DashboardState(
+                    cash=self.cash(),
+                    positions=tuple(self.positions(limit=limit)),
+                    quotes=tuple(self.quotes(limit=limit)),
+                    plans=tuple(self.plans(limit=limit)),
+                    watchlist=tuple(self.watchlist(limit=limit)),
+                    risk_state=self.risk_state(),
+                    orders=tuple(self.orders(limit=limit, current_first=True)),
+                    open_order_count=self._db.execute(
+                        "SELECT COUNT(*) FROM orders WHERE status IN (?, ?)", _OPEN_STATUSES
+                    ).fetchone()[0],
+                    unresolved_execution_count=self._db.execute(
+                        "SELECT COUNT(*) FROM execution_events WHERE resolved_us IS NULL "
+                        "AND kind IN ('OUTCOME_UNKNOWN', 'CANCEL_FAILED')"
+                    ).fetchone()[0],
+                    fills=tuple(self.fills(limit=limit)),
+                    triggers=tuple(_row_to_trigger(row) for row in triggers),
+                    agent_runs=tuple(self.agent_runs(limit=limit)),
+                    equity=tuple(
+                        EquitySnapshot(
+                            at=_dt(row["ts_us"]),
+                            total_assets=row["total_assets"],
+                            cash=row["cash"],
+                            market_value=row["market_value"],
+                        )
+                        for row in reversed(equity)
+                    ),
+                    runtime=runtime,
+                    lane_activity=tuple(
+                        LaneActivity(
+                            lane=row["lane"],
+                            operation=row["operation"],
+                            status=row["status"],
+                            updated_at=_dt(row["updated_us"]),
+                            instance_id=row["instance_id"],
+                        )
+                        for row in lanes
+                    ),
+                    execution_events=tuple(
+                        ExecutionEvent(
+                            event_id=row["event_id"],
+                            kind=row["kind"],
+                            symbol=row["symbol"],
+                            detail=row["detail"],
+                            order_id=row["order_id"],
+                            ref=row["ref"],
+                            at=_dt(row["at_us"]),
+                            resolved_at=_dt(row["resolved_us"]) if row["resolved_us"] else None,
+                        )
+                        for row in events
+                    ),
+                    account_updated_at=self._read_sync_time("account_updated"),
+                    quotes_received_at=self._read_sync_time("quotes_received"),
+                    quote_receipts={row["symbol"]: _dt(row["received_us"]) for row in receipts},
+                    heartbeat_at=self.last_heartbeat(),
+                )
+            finally:
+                self._db.rollback()
 
 
 def _insert_trigger(db: sqlite3.Connection, trigger: PendingTrigger) -> PendingTrigger:

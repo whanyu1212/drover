@@ -3,10 +3,11 @@
 import asyncio
 import contextlib
 import logging
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
-from typing import Any
+from typing import Any, Literal
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from qoder_agent_sdk import SdkMcpTool
@@ -92,6 +93,27 @@ _HIGH_ROUTINE = frozenset({TriggerType.PRICE_BREAK, TriggerType.NEWS, TriggerTyp
 
 type DecisionRunner = Callable[[AgentRole, str, Sequence[SdkMcpTool[Any]]], Awaitable[AgentRun]]
 type ScreenHandler = Callable[[PendingTrigger], Awaitable[None]]
+
+
+@contextlib.asynccontextmanager
+async def _lane_activity(
+    store: StateStore,
+    lane: Literal[0, 1, 2],
+    operation: str,
+    clock: Callable[[], datetime],
+) -> AsyncGenerator[None]:
+    await asyncio.to_thread(store.record_lane_activity, lane, operation, "running", clock())
+    status: Literal["idle", "failed", "cancelled"] = "idle"
+    try:
+        yield
+    except asyncio.CancelledError:
+        status = "cancelled"
+        raise
+    except BaseException:
+        status = "failed"
+        raise
+    finally:
+        await asyncio.to_thread(store.record_lane_activity, lane, operation, status, clock())
 
 
 def qoder_decision_runner(qoder_token: str) -> DecisionRunner:
@@ -202,13 +224,15 @@ class ThreeLaneScheduler:
 
         lane1 = [t for t in pending if t.symbol is None]
         if lane1:
-            return await self._process_lane1(lane1, at=now)
+            async with _lane_activity(self._store, 1, "portfolio review / screening", self._clock):
+                return await self._process_lane1(lane1, at=now)
 
         by_symbol: dict[str, list[PendingTrigger]] = {}
         for trig in pending:
             assert trig.symbol is not None
             by_symbol.setdefault(trig.symbol, []).append(trig)
-        return await self._process_lane2(by_symbol, at=now)
+        async with _lane_activity(self._store, 2, "symbol decisions", self._clock):
+            return await self._process_lane2(by_symbol, at=now)
 
     def next_ready_in(self, at: datetime) -> float | None:
         """Seconds until the earliest pending work item is eligible after cooldown/backoff."""
@@ -357,6 +381,9 @@ class ThreeLaneScheduler:
             except (BrokerAuthError, asyncio.CancelledError):
                 raise
             except Exception:
+                await asyncio.to_thread(
+                    self._store.record_lane_activity, 1, "screening", "failed", self._clock()
+                )
                 logger.exception("SCREEN failed; keeping previous watchlist and SymbolPlans intact")
         await asyncio.to_thread(self._store.consume_triggers, consumed_ids)
 
@@ -398,7 +425,7 @@ class ThreeLaneScheduler:
         )
         role = decision_role(tradable, lane=1)
         accepted, rejected, run, started_at, runner_failed = await self._invoke_decision(
-            role, prompt
+            role, prompt, lane=1
         )
         if runner_failed:
             await self._record_run(
@@ -578,7 +605,7 @@ class ThreeLaneScheduler:
         )
         role = decision_role(tradable, lane=2)
         accepted, rejected, run, started_at, runner_failed = await self._invoke_decision(
-            role, prompt
+            role, prompt, lane=2
         )
         if runner_failed:
             await self._record_run(
@@ -724,7 +751,7 @@ class ThreeLaneScheduler:
         )
 
     async def _invoke_decision(
-        self, role: AgentRole, prompt: str
+        self, role: AgentRole, prompt: str, *, lane: Literal[1, 2]
     ) -> tuple[list[PlanUpdate], list[str], AgentRun, datetime, bool]:
         accepted: list[PlanUpdate] = []
         rejected: list[str] = []
@@ -739,6 +766,9 @@ class ThreeLaneScheduler:
             failed_at = self._clock()
             duration = max(0.0, (failed_at - started_at).total_seconds())
             self._note_runner_failure(failed_at)
+            await asyncio.to_thread(
+                self._store.record_lane_activity, lane, "agent decision", "failed", failed_at
+            )
             return (
                 [],
                 [f"decision runner error: {type(exc).__name__}: {exc}"],
@@ -981,6 +1011,16 @@ class DroverCore:
         return self._scheduler
 
     async def startup(self) -> list[Any]:
+        await asyncio.to_thread(self._store.start_runtime, uuid4().hex, self._clock())
+        try:
+            fills = await self._startup()
+        except BaseException:
+            await asyncio.to_thread(self._store.runtime_status, "failed", self._clock())
+            raise
+        await asyncio.to_thread(self._store.runtime_status, "running", self._clock())
+        return fills
+
+    async def _startup(self) -> list[Any]:
         """Rebuild broker state into SQLite, initialize risk mode and prime news baselines."""
         now = self._clock()
         fills = await self._ingestor.rebuild()
@@ -1004,6 +1044,18 @@ class DroverCore:
             pass
 
     async def run(self, stop: asyncio.Event) -> None:
+        status: Literal["stopped", "failed"] = "stopped"
+        try:
+            await self._run(stop)
+        except asyncio.CancelledError:
+            raise
+        except BaseException:
+            status = "failed"
+            raise
+        finally:
+            await asyncio.to_thread(self._store.runtime_status, status, self._clock())
+
+    async def _run(self, stop: asyncio.Event) -> None:
         """Run fast ingestion/Lane 0 concurrently with the slow Lane 1/2 agent worker."""
         try:
             async with asyncio.TaskGroup() as tg:
@@ -1035,7 +1087,10 @@ class DroverCore:
         now = update.at
         market_open = is_regular_session(now)
         try:
-            async with self._execution_lock:
+            async with (
+                self._execution_lock,
+                _lane_activity(self._store, 0, "risk and execution", self._clock),
+            ):
                 outcome = await self._lane0.on_tick(update, market_open=market_open)
             if market_open and outcome.risk_mode is not PortfolioRiskMode.HALTED:
                 tradable = self._ingestor.tradable_symbols()

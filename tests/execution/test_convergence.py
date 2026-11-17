@@ -133,6 +133,9 @@ async def test_waits_for_cancel_confirmation(
     assert all(action.kind is not ActionKind.PLACED for action in blocked)
     assert [order.order_id for order in store.orders(open_only=True)] == [placed.order_id]
     assert len(await broker.list_orders(T0)) == 1
+    if cancel_rejected:
+        failed = [e for e in store.dashboard_state().execution_events if e.kind == "CANCEL_FAILED"]
+        assert len(failed) == 1 and failed[0].resolved_at is None
 
     # The gate must also survive an executor restart while cancellation is still pending.
     executor = OrderExecutor(broker, store, risk.config)
@@ -141,6 +144,9 @@ async def test_waits_for_cancel_confirmation(
     broker.blocked = False
     recovered, _ = await executor.converge(at=clock.now)
     assert [action.kind for action in recovered] == [ActionKind.CANCELLED, ActionKind.PLACED]
+    if cancel_rejected:
+        failed = [e for e in store.dashboard_state().execution_events if e.kind == "CANCEL_FAILED"]
+        assert failed and all(event.resolved_at == clock.now for event in failed)
     [working] = store.orders(open_only=True)
     assert (working.side, working.qty) == (
         (OrderSide.SELL, 400) if reverse else (OrderSide.BUY, 1000)
@@ -183,6 +189,10 @@ async def test_rejection_keeps_ingestion_running(tmp_path: Path, clock: Clock) -
     await asyncio.wait_for(ingestor.run(stop, on_tick=on_tick), timeout=5)
 
     assert ticks == 2
+    rejected = [
+        event for event in store.dashboard_state().execution_events if event.kind == "REJECTED"
+    ]
+    assert rejected and all(event.detail == "broker rejected order" for event in rejected)
     [exit_order] = store.orders(open_only=True)
     assert (exit_order.symbol, exit_order.side, exit_order.qty) == ("US.NVDA", OrderSide.SELL, 1000)
 
@@ -435,6 +445,10 @@ async def test_unknown_order_outcome_pauses_until_account_sync(
     risk.evaluate_plan(_target("US.NVDA", 0.10), tradable_symbols={"US.NVDA"}, at=clock.now)
     first, _ = await executor.converge(at=clock.now)
     assert [a.kind for a in first] == [ActionKind.OUTCOME_UNKNOWN]
+    unknown_event = store.dashboard_state().execution_events[0]
+    assert unknown_event.kind == "OUTCOME_UNKNOWN"
+    assert unknown_event.ref == first[0].ref
+    assert unknown_event.resolved_at is None
 
     # Before poll_account runs, a second converge stays paused rather than risking a duplicate.
     clock.now += timedelta(seconds=5)
@@ -447,6 +461,9 @@ async def test_unknown_order_outcome_pauses_until_account_sync(
     retried, _ = await executor.converge(at=clock.now)
     assert [a.kind for a in retried] == [ActionKind.PLACED]
     assert retried[0].ref == "plan-1:2"
+    events = store.dashboard_state().execution_events
+    assert events[0].kind == "OUTCOME_UNKNOWN" and events[0].resolved_at is None
+    assert events[1].kind == "PLACED"
 
 
 async def test_lane0_fires_virtual_stop_and_queues_stop_exit_trigger(

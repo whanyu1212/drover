@@ -12,9 +12,11 @@ from zoneinfo import ZoneInfo
 from drover.broker.base import (
     BrokerAdapter,
     BrokerApiError,
+    BrokerError,
     OrderOutcomeUnknownError,
 )
 from drover.core.models import (
+    ExecutionEvent,
     Fill,
     Order,
     OrderRequest,
@@ -48,6 +50,7 @@ class ActionKind(StrEnum):
     RATE_LIMITED = "RATE_LIMITED"
     OUTCOME_UNKNOWN = "OUTCOME_UNKNOWN"
     REJECTED = "REJECTED"
+    CANCEL_FAILED = "CANCEL_FAILED"
 
 
 @dataclass(frozen=True)
@@ -194,6 +197,7 @@ class OrderExecutor:
             plan=plan, side=side, qty=abs(delta), quote=quote, all_orders=all_orders, at=at
         )
         if placed is not None:
+            await self._record_action(placed, at=at)
             actions.append(placed)
         return actions, fills
 
@@ -273,7 +277,7 @@ class OrderExecutor:
             return OrderAction(
                 kind=ActionKind.REJECTED,
                 symbol=plan.symbol,
-                detail=str(err),
+                detail="broker rejected order",
                 ref=ref,
             )
         except OrderOutcomeUnknownError:
@@ -328,18 +332,44 @@ class OrderExecutor:
         actions: list[OrderAction] = []
         oldest = min(o.created_at for o in orders)
         for order in orders:
-            if await self._cancel_quietly(order.order_id):
-                actions.append(
+            try:
+                cancelled = await self._cancel_quietly(order.order_id)
+            except BrokerError:
+                await self._record_action(
                     OrderAction(
-                        kind=ActionKind.CANCELLED,
+                        kind=ActionKind.CANCEL_FAILED,
                         symbol=order.symbol,
-                        detail=reason,
+                        detail="cancel outcome unknown; awaiting broker sync",
                         order_id=order.order_id,
                         ref=order.ref,
-                    )
+                    ),
+                    at=at,
                 )
+                raise
+            action = OrderAction(
+                kind=ActionKind.CANCELLED if cancelled else ActionKind.CANCEL_FAILED,
+                symbol=order.symbol,
+                detail=reason if cancelled else "broker rejected cancellation",
+                order_id=order.order_id,
+                ref=order.ref,
+            )
+            await self._record_action(action, at=at)
+            actions.append(action)
         fills = await self._reconcile_broker(since=oldest - _SYNC_MARGIN, at=at)
         return actions, fills
+
+    async def _record_action(self, action: OrderAction, *, at: datetime) -> None:
+        await asyncio.to_thread(
+            self._store.record_execution_event,
+            ExecutionEvent(
+                kind=action.kind.value,
+                symbol=action.symbol,
+                detail=action.detail,
+                order_id=action.order_id,
+                ref=action.ref,
+                at=at,
+            ),
+        )
 
     async def _cancel_quietly(self, order_id: str) -> bool:
         try:
@@ -363,9 +393,13 @@ class OrderExecutor:
         orders = await self._broker.list_orders(since)
         positions = await self._broker.get_positions()
         cash = await self._broker.get_cash()
-        fills = await asyncio.to_thread(self._store.apply_orders, orders, synced_at=at)
-        await asyncio.to_thread(self._store.replace_positions, positions)
-        await asyncio.to_thread(self._store.save_cash, cash, at, snapshot=bool(fills))
+        fills = await asyncio.to_thread(
+            self._store.publish_account,
+            orders,
+            positions,
+            cash,
+            at=at,
+        )
         self._unknown_since.clear()
         return fills
 
