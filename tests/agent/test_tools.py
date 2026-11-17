@@ -1,5 +1,5 @@
 from collections.abc import Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -7,6 +7,7 @@ import pytest
 from drover.agent.tools import (
     GET_ORDER_BOOK,
     GET_SECTOR_MOVERS,
+    RUN_BACKTEST,
     SCREEN_MARKET,
     ContextToolbox,
 )
@@ -254,3 +255,202 @@ async def test_shortlist_read_tools_screen_and_sectors_sanitize_names(store: Sta
     assert "[untrusted_tag]" in sec["content"][0]["text"]
     assert "US.NVDA, US.AMD" in sec["content"][0]["text"]
     assert bad["is_error"] is True
+
+
+async def test_run_backtest_tool_caches_history_bars_and_blocks_future_bars(
+    store: StateStore,
+) -> None:
+    class _HistoryBroker(FakeBroker):
+        def __init__(self) -> None:
+            super().__init__()
+            self.history_calls: list[tuple[str, BarInterval, date, date]] = []
+
+        async def get_history_bars(
+            self, symbol: str, interval: BarInterval, *, start: date, end: date
+        ) -> list[Bar]:
+            self.history_calls.append((symbol, interval, start, end))
+            return await super().get_history_bars(symbol, interval, start=start, end=end)
+
+    now = datetime(2026, 11, 16, 17, 0, tzinfo=UTC)  # 12:00 ET
+    broker = _HistoryBroker()
+    session_open = datetime(2026, 11, 16, 14, 45, tzinfo=UTC)  # 09:45 ET
+    nvda_bars = [
+        Bar(
+            symbol="US.NVDA",
+            interval=BarInterval.M15,
+            end=session_open + timedelta(minutes=15 * i),
+            open=100.0 + i,
+            high=102.5 + i,
+            low=99.0 + i * 0.2,
+            close=102.2 + i,
+            volume=150_000,
+        )
+        for i in range(6)
+    ]
+    # Add a future bar beyond `now` that must NEVER reach the backtester (zero lookahead).
+    nvda_bars.append(
+        Bar(
+            symbol="US.NVDA",
+            interval=BarInterval.M15,
+            end=now + timedelta(minutes=15),
+            open=110.0,
+            high=112.0,
+            low=109.0,
+            close=111.0,
+            volume=200_000,
+        )
+    )
+    broker.set_bars("US.NVDA", BarInterval.M15, nvda_bars)
+
+    # Seed StateStore with 25 completed daily bars ending 2026-11-15 plus an unclosed 2026-11-16
+    # bar stamped 05:00 UTC (<= now=12:00 ET); unclosed same-day bar must be excluded.
+    day_base = datetime(2026, 11, 15, 5, 0, tzinfo=UTC) - timedelta(days=24)
+    amd_daily = [
+        Bar(
+            symbol="US.AMD",
+            interval=BarInterval.DAY,
+            end=day_base + timedelta(days=i),
+            open=100.0 if i <= 20 else 108.0,
+            high=102.0 if i < 20 else 111.0,
+            low=98.0 if i < 20 else 106.0,
+            close=100.0 if i < 20 else 110.0,
+            volume=1_000_000 if i < 20 else 1_800_000,
+        )
+        for i in range(25)
+    ]
+    amd_daily.append(
+        Bar(
+            symbol="US.AMD",
+            interval=BarInterval.DAY,
+            end=datetime(2026, 11, 16, 5, 0, tzinfo=UTC),
+            open=90.0,
+            high=91.0,
+            low=80.0,
+            close=85.0,
+            volume=2_000_000,
+        )
+    )
+    store.upsert_bars(amd_daily, now=now)
+
+    current_time = now
+    toolbox = ContextToolbox(store, broker, clock=lambda: current_time)
+    assert RUN_BACKTEST in {t.name for t in toolbox.shortlist_read_tools()}
+    tool = toolbox.run_backtest_tool()
+
+    orb = await tool.handler({"symbol": "US.NVDA", "preset": "orb_breakout", "days": 5})
+    vwap = await tool.handler({"symbol": "US.NVDA", "preset": "vwap_pullback", "days": 5})
+    swing = await tool.handler({"symbol": "US.AMD", "preset": "momentum_swing", "days": 25})
+    current_time = now + timedelta(minutes=25)  # Exceeds 20m M15 freshness TTL
+    orb_refreshed = await tool.handler({"symbol": "US.NVDA", "preset": "orb_breakout", "days": 5})
+    bad = await tool.handler({"symbol": "US.NVDA", "preset": "invalid_preset"})
+
+    assert len(broker.history_calls) == 2
+    assert "6 bars" in orb["content"][0]["text"]
+    assert "7 bars" in orb_refreshed["content"][0]["text"]
+    assert "Cost sensitivity:" in orb["content"][0]["text"]
+    assert not vwap.get("is_error")
+    assert "25 bars" in swing["content"][0]["text"]
+    assert "Trades: 1" in swing["content"][0]["text"]
+    assert bad["is_error"] is True
+
+
+async def test_run_backtest_tool_m15_sqlite_cache_with_forming_bar_and_no_stale_promotion(
+    store: StateStore,
+) -> None:
+    class _HistoryBroker(FakeBroker):
+        def __init__(self) -> None:
+            super().__init__()
+            self.history_calls = 0
+
+        async def get_history_bars(
+            self, symbol: str, interval: BarInterval, *, start: date, end: date
+        ) -> list[Bar]:
+            self.history_calls += 1
+            return await super().get_history_bars(symbol, interval, start=start, end=end)
+
+    # 1. Completed bars up to 10:45 ET + uncompleted 11:00 ET forming bar polled at 10:50 ET.
+    #    Re-calling within 20m TTL at 11:01 ET must not promote the stale 10:50 snapshot.
+    session_start = datetime(2026, 11, 16, 14, 45, tzinfo=UTC)  # 09:45 ET
+    now_1050 = datetime(2026, 11, 16, 15, 50, tzinfo=UTC)  # 10:50 ET
+    nvda_bars = [
+        Bar(
+            symbol="US.NVDA",
+            interval=BarInterval.M15,
+            end=session_start + timedelta(minutes=15 * i),
+            open=100.0,
+            high=102.0,
+            low=99.0,
+            close=101.0,
+            volume=100_000,
+        )
+        for i in range(5)  # 09:45 .. 10:45 ET
+    ]
+    nvda_bars.append(
+        Bar(
+            symbol="US.NVDA",
+            interval=BarInterval.M15,
+            end=session_start + timedelta(minutes=75),  # 11:00 ET forming bar
+            open=105.0,
+            high=200.0,
+            low=50.0,
+            close=180.0,
+            volume=500_000,
+        )
+    )
+    broker = _HistoryBroker()
+    broker.set_bars("US.NVDA", BarInterval.M15, nvda_bars)
+
+    current_time = now_1050
+    toolbox = ContextToolbox(store, broker, clock=lambda: current_time)
+    tool = toolbox.run_backtest_tool()
+
+    first = await tool.handler({"symbol": "US.NVDA", "preset": "orb_breakout", "days": 5})
+    current_time = datetime(2026, 11, 16, 16, 1, tzinfo=UTC)  # 11:01 ET (within 20m TTL)
+    second = await tool.handler({"symbol": "US.NVDA", "preset": "vwap_pullback", "days": 5})
+
+    assert broker.history_calls == 1
+    assert "5 bars" in first["content"][0]["text"]
+    assert "5 bars" in second["content"][0]["text"]
+
+    # 2. Seed SQLite with 5 complete M15 sessions (130 bars ending 16:00 ET) + 1 forming bar;
+    #    _bars_for_backtest hits SQLite directly without invoking get_history_bars.
+    trading_days = [
+        datetime(2026, 11, 10, 14, 45, tzinfo=UTC),
+        datetime(2026, 11, 11, 14, 45, tzinfo=UTC),
+        datetime(2026, 11, 12, 14, 45, tzinfo=UTC),
+        datetime(2026, 11, 13, 14, 45, tzinfo=UTC),
+        datetime(2026, 11, 16, 14, 45, tzinfo=UTC),
+    ]
+    msft_bars = [
+        Bar(
+            symbol="US.MSFT",
+            interval=BarInterval.M15,
+            end=day_open + timedelta(minutes=15 * i),
+            open=400.0,
+            high=402.0,
+            low=399.0,
+            close=401.0,
+            volume=100_000,
+        )
+        for day_open in trading_days
+        for i in range(26)
+    ]
+    msft_bars.append(
+        Bar(
+            symbol="US.MSFT",
+            interval=BarInterval.M15,
+            end=datetime(2026, 11, 16, 21, 15, tzinfo=UTC),  # 16:15 ET (> now=16:05 ET)
+            open=401.0,
+            high=402.0,
+            low=400.0,
+            close=401.5,
+            volume=50_000,
+        )
+    )
+    current_time = datetime(2026, 11, 16, 21, 5, tzinfo=UTC)  # 16:05 ET
+    store.upsert_bars(msft_bars, now=current_time)
+
+    msft_reply = await tool.handler({"symbol": "US.MSFT", "preset": "orb_breakout", "days": 5})
+
+    assert broker.history_calls == 1
+    assert "130 bars" in msft_reply["content"][0]["text"]

@@ -9,10 +9,18 @@ from drover.agent.shortlist import (
     shortlist_role,
     submit_watchlist_tool,
 )
-from drover.agent.tools import ContextToolbox
+from drover.agent.tools import (
+    GET_SECTOR_MOVERS,
+    RUN_BACKTEST,
+    SCREEN_MARKET,
+    ContextToolbox,
+)
 
 __all__ = [
     "DECISION_TOOLS",
+    "GET_SECTOR_MOVERS",
+    "RUN_BACKTEST",
+    "SCREEN_MARKET",
     "SHORTLIST_TOOLS",
     "SUBMIT_PLAN",
     "SUBMIT_WATCHLIST",

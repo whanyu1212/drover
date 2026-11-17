@@ -1,10 +1,12 @@
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 
 from drover.broker.base import BrokerAdapter, BrokerApiError
 from drover.broker.fake import FakeBroker
 from drover.core.models import (
+    Bar,
+    BarInterval,
     OrderRequest,
     OrderSide,
     OrderStatus,
@@ -124,3 +126,51 @@ async def test_fake_broker_synthesizes_screen_snapshots_and_sectors() -> None:
     assert [s.symbol for s in screened] == ["US.NVDA", "US.AMD"]
     assert [s.symbol for s in snaps] == ["US.NVDA", "US.AMD"]
     assert movers[0].leaders == ("US.NVDA", "US.AMD")
+
+
+async def test_fake_broker_get_history_bars_filters_ny_date_range() -> None:
+    broker = FakeBroker(clock=lambda: NOW)
+    # 2026-11-13 15:45 ET, 2026-11-16 09:45 ET, 2026-11-17 09:45 ET
+    bars = [
+        Bar(
+            symbol="US.NVDA",
+            interval=BarInterval.M15,
+            end=datetime(2026, 11, 13, 20, 45, tzinfo=UTC),
+            open=150.0,
+            high=151.0,
+            low=149.0,
+            close=150.5,
+            volume=1_000,
+        ),
+        Bar(
+            symbol="US.NVDA",
+            interval=BarInterval.M15,
+            end=datetime(2026, 11, 16, 14, 45, tzinfo=UTC),
+            open=151.0,
+            high=152.0,
+            low=150.0,
+            close=151.5,
+            volume=2_000,
+        ),
+        Bar(
+            symbol="US.NVDA",
+            interval=BarInterval.M15,
+            end=datetime(2026, 11, 17, 14, 45, tzinfo=UTC) + timedelta(minutes=15),
+            open=152.0,
+            high=153.0,
+            low=151.0,
+            close=152.5,
+            volume=3_000,
+        ),
+    ]
+    broker.set_bars("US.NVDA", BarInterval.M15, bars)
+
+    scoped = await broker.get_history_bars(
+        "US.NVDA", BarInterval.M15, start=date(2026, 11, 14), end=date(2026, 11, 16)
+    )
+    assert [b.close for b in scoped] == [151.5]
+
+    with pytest.raises(ValueError, match="precedes start"):
+        await broker.get_history_bars(
+            "US.NVDA", BarInterval.M15, start=date(2026, 11, 17), end=date(2026, 11, 16)
+        )

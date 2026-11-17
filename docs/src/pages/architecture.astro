@@ -35,11 +35,11 @@ const toc = [
 
   <section id="status" class="ed-section">
     <h2 class="ed-h2">Implementation Baseline · 17 Nov 2026</h2>
-    <p class="ed-p">The paper-trading core, dynamic stock discovery, read-only polling diagnostics, and chart-first FastAPI SSE dashboard are implemented: ingestion, SQLite state, two-pass screening &amp; Shortlist role, Decision-agent mediation, portfolio reviews, risk controls, order convergence, live telemetry, and sanitized polling measurements. Trading-side freshness gates, historical replay/backtesting, and managed core deployment remain planned.</p>
+    <p class="ed-p">The paper-trading core, dynamic stock discovery, zero-credit preset backtesting (<span class="ed-mono">run_backtest</span>), read-only polling diagnostics, and chart-first FastAPI SSE dashboard are implemented: ingestion, SQLite state, two-pass screening &amp; Shortlist role, Decision-agent mediation, portfolio reviews, risk controls, order convergence, live telemetry, and sanitized polling measurements. Trading-side freshness gates, historical replay/evaluation (<span class="ed-mono">ReplayBroker</span>, <span class="ed-mono">HistoricalSim</span>), and managed core deployment remain planned.</p>
     <div class="ed-card">
       <ul style="padding-left: 18px; display: flex; flex-direction: column; gap: 10px;">
         <li><strong>Implemented:</strong> source exists and is wired into the shipped entrypoint; this does not imply operational validation.</li>
-        <li><strong>Locally tested:</strong> automated behavior checks pass (325 Python tests, 18 frontend tests) with fakes and recorded payloads. No live full-session paper run was executed for this review.</li>
+        <li><strong>Locally tested:</strong> automated behavior checks pass (339 Python tests, 18 frontend tests) with fakes and recorded payloads. No live full-session paper run was executed for this review.</li>
         <li><strong>Planned:</strong> requirement or extension point only; not available in the shipped runtime.</li>
         <li><strong>Paper-session validated:</strong> reserved for dated, retained end-to-end session evidence. No full-session readiness claim is made here; individual historical probes are listed separately.</li>
       </ul>

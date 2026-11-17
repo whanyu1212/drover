@@ -1,5 +1,5 @@
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -520,3 +520,116 @@ async def test_sector_movers_skips_null_plate_quotes() -> None:
     movers = await broker.get_sector_movers(limit=2, leaders_per_sector=1)
 
     assert [m.plate_code for m in movers] == ["US.LIST2431"]
+
+
+async def test_get_history_bars_day_and_intraday_end_date_handling() -> None:
+    # 2026-11-16 09:45 ET (1794840300000 ms) and 2026-11-17 09:45 ET (1794926700000 ms)
+    m15_reply = payloads.history_kline_page(
+        [
+            payloads.history_kline_item(time_key_ms=1794840300000, close_px=155.8),
+            payloads.history_kline_item(time_key_ms=1794926700000, close_px=157.2),
+        ]
+    )
+    broker, caller = await _verified_broker(
+        {"quote_history_kline": [payloads.HISTORY_KLINE_DAY, m15_reply]}
+    )
+
+    daily = await broker.get_history_bars(
+        "US.NVDA", BarInterval.DAY, start=date(2026, 11, 13), end=date(2026, 11, 16)
+    )
+    m15 = await broker.get_history_bars(
+        "US.NVDA", BarInterval.M15, start=date(2026, 11, 16), end=date(2026, 11, 16)
+    )
+
+    hist_calls = [args for tool, args in caller.calls if tool == "quote_history_kline"]
+    assert hist_calls[0] == {
+        "symbol": "US.NVDA",
+        "ktype": 2,
+        "start": "2026-11-13",
+        "end": "2026-11-16",
+    }
+    # Intraday advances `end` by +1 day for Moomoo while locally filtering 11-17 out.
+    assert hist_calls[1] == {
+        "symbol": "US.NVDA",
+        "ktype": 7,
+        "start": "2026-11-16",
+        "end": "2026-11-17",
+    }
+    assert [b.close for b in daily] == [162.85, 156.14]
+    assert all(b.symbol == "US.NVDA" for b in daily)
+    assert [b.close for b in m15] == [155.8]
+
+
+async def test_get_history_bars_paginates_forward_at_1000_cap_and_stops_on_stall() -> None:
+    t0 = datetime(2026, 9, 1, 13, 45, tzinfo=UTC)  # 09:45 ET
+    page1_items = [
+        payloads.history_kline_item(
+            time_key_ms=int((t0 + timedelta(minutes=15 * i)).timestamp() * 1000),
+            close_px=100.0 + i * 0.01,
+        )
+        for i in range(1000)
+    ]
+    # Include overlapping bar (999) + 2 new bars on page 2.
+    page2_items = [
+        payloads.history_kline_item(
+            time_key_ms=int((t0 + timedelta(minutes=15 * (999 + j))).timestamp() * 1000),
+            close_px=109.99 + j * 0.01,
+        )
+        for j in range(3)
+    ]
+    broker, caller = await _verified_broker(
+        {
+            "quote_history_kline": [
+                payloads.history_kline_page(page1_items),
+                payloads.history_kline_page(page2_items),
+                # Simulate stall: two identical 1000-bar pages terminate cleanly without looping.
+                payloads.history_kline_page(page1_items),
+                payloads.history_kline_page(page1_items),
+            ]
+        }
+    )
+
+    bars = await broker.get_history_bars(
+        "US.NVDA", BarInterval.M15, start=date(2026, 9, 1), end=date(2026, 11, 16)
+    )
+    stalled = await broker.get_history_bars(
+        "US.NVDA", BarInterval.M15, start=date(2026, 9, 1), end=date(2026, 11, 16)
+    )
+
+    assert len(bars) == 1002
+    assert bars[0].end < bars[-1].end
+    assert len(stalled) == 1000
+    assert len([c for c in caller.calls if c[0] == "quote_history_kline"]) == 4
+
+    with pytest.raises(ValueError, match="precedes start"):
+        await broker.get_history_bars(
+            "US.NVDA", BarInterval.DAY, start=date(2026, 11, 16), end=date(2026, 11, 15)
+        )
+
+
+async def test_get_history_bars_stops_when_page_max_exceeds_end() -> None:
+    t0 = datetime(2026, 10, 1, 13, 45, tzinfo=UTC)  # 09:45 ET on 2026-10-01
+    items = [
+        payloads.history_kline_item(
+            time_key_ms=int((t0 + timedelta(minutes=15 * i)).timestamp() * 1000),
+            close_px=150.0 + i * 0.01,
+        )
+        for i in range(999)  # ends 2026-10-11 19:15 ET
+    ]
+    # 1000th bar lands on 2026-10-12 09:45 ET (> requested end=2026-10-11).
+    items.append(
+        payloads.history_kline_item(
+            time_key_ms=int(datetime(2026, 10, 12, 13, 45, tzinfo=UTC).timestamp() * 1000),
+            close_px=160.0,
+        )
+    )
+    broker, caller = await _verified_broker(
+        {"quote_history_kline": [payloads.history_kline_page(items)]}
+    )
+
+    bars = await broker.get_history_bars(
+        "US.NVDA", BarInterval.M15, start=date(2026, 10, 1), end=date(2026, 10, 11)
+    )
+
+    assert len(bars) == 999
+    assert len([c for c in caller.calls if c[0] == "quote_history_kline"]) == 1

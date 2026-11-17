@@ -155,7 +155,7 @@ export const ROLE_TOOLSETS: readonly McpToolSpec[] = [
   { tool: 'get_macro_calendar()', decision: 'Yes', shortlist: 'Yes', backend: 'Economic calendar adapter; session calendar handled separately' },
   { tool: 'screen_market(filters)', decision: 'No', shortlist: 'Yes (1..50 rows)', backend: 'BrokerAdapter (quote_stock_screen)' },
   { tool: 'get_sector_movers()', decision: 'No', shortlist: 'Yes (top US plates)', backend: 'quote_plate_list + quote_stock_quote + quote_plate_stock' },
-  { tool: 'run_backtest(symbol, preset)', decision: 'No', shortlist: 'Planned', backend: 'Local 15m/1d bar harness (zero credits)' },
+  { tool: 'run_backtest(symbol, preset)', decision: 'No', shortlist: 'Yes (3 presets · 0 cr)', backend: 'drover.research preset harness (StateStore + quote_history_kline)' },
   { tool: 'submit_plan(...)', decision: 'Sole output', shortlist: 'No', backend: 'Pydantic PlanUpdate validator → Risk Engine' },
   { tool: 'submit_watchlist(...)', decision: 'No', shortlist: 'Sole output', backend: 'Pydantic WatchlistSubmission → Reconciler & StateStore' },
 ];
@@ -279,6 +279,6 @@ export const MODULE_MAP: readonly ModuleStatusRow[] = [
   { pkg: 'drover.execution', role: 'Urgency-aware limit convergence, ref-idempotent retries, Lane 0 virtual stops', status: 'implemented · local tests', tone: 'up' },
   { pkg: 'drover.screener', role: 'Two-pass US universe filter, phase-aware quant ranker, DiscoveryService & rotation reconciler', status: 'implemented · local tests', tone: 'up' },
   { pkg: 'drover.diagnostics', role: 'Sanitized read-only Moomoo polling latency, receipt-gap, and quote-age measurement harness', status: 'implemented · local tests', tone: 'up' },
-  { pkg: 'drover.research', role: 'Historical 15m/1d bar backtest harness, ReplayBroker, nightly drift report', status: 'planned', tone: 'muted' },
+  { pkg: 'drover.research', role: 'Preset 15m/1d bar backtest harness (implemented); ReplayBroker & attribution planned', status: 'backtest built · replay planned', tone: 'accent' },
   { pkg: 'drover.dashboard', role: 'Read-only FastAPI SSE backend, freshness/readiness probes, and chart-first Quant Terminal; replay planned', status: 'implemented · replay planned', tone: 'accent' },
 ];

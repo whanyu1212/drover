@@ -1,7 +1,7 @@
 """The interface every broker path implements, and the errors it raises."""
 
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import date, datetime
 from typing import Protocol
 
 from drover.core.models import (
@@ -74,6 +74,17 @@ class BrokerAdapter(Protocol):
 
     async def get_bars(self, symbol: str, interval: BarInterval, count: int) -> list[Bar]:
         """Return the latest `count` bars, oldest first."""
+        ...
+
+    async def get_history_bars(
+        self,
+        symbol: str,
+        interval: BarInterval,
+        *,
+        start: date,
+        end: date,
+    ) -> list[Bar]:
+        """Return bars whose New York session date is in `[start, end]`, oldest first."""
         ...
 
     async def get_order_book(self, symbol: str, depth: int = 5) -> OrderBookSnapshot: ...

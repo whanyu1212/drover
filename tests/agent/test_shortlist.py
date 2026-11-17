@@ -3,7 +3,7 @@ from typing import Any
 
 import pytest
 
-from drover.agent.decision import SUBMIT_PLAN
+from drover.agent.decision import DECISION_TOOLS, SUBMIT_PLAN, decision_role
 from drover.agent.runtime import AgentRole, PermissionGate, drover_tool
 from drover.agent.shortlist import (
     SHORTLIST_TOOLS,
@@ -12,7 +12,7 @@ from drover.agent.shortlist import (
     shortlist_role,
     submit_watchlist_tool,
 )
-from drover.agent.tools import GET_ORDER_BOOK, GET_SECTOR_MOVERS, SCREEN_MARKET
+from drover.agent.tools import GET_ORDER_BOOK, GET_SECTOR_MOVERS, RUN_BACKTEST, SCREEN_MARKET
 from drover.core.models import (
     CashBalance,
     MacroEvent,
@@ -43,17 +43,31 @@ def test_shortlist_role_toolset_and_limits() -> None:
 
     assert role.name == "shortlist"
     assert (role.max_turns, role.timeout_s) == (12, 75.0)
-    assert {SCREEN_MARKET, GET_SECTOR_MOVERS, SUBMIT_WATCHLIST} <= SHORTLIST_TOOLS
+    assert {SCREEN_MARKET, GET_SECTOR_MOVERS, RUN_BACKTEST, SUBMIT_WATCHLIST} <= SHORTLIST_TOOLS
     assert GET_ORDER_BOOK not in SHORTLIST_TOOLS
     assert SUBMIT_PLAN not in SHORTLIST_TOOLS
+    assert RUN_BACKTEST not in DECISION_TOOLS
 
     from drover.agent.runtime import AgentRun
 
     run = AgentRun()
     gate = PermissionGate(role, run)
+    dec_gate = PermissionGate(decision_role(["US.NVDA"]), run)
     assert gate.decide(drover_tool(GET_ORDER_BOOK), {"symbol": "US.NVDA"}) is not None
     assert gate.decide(drover_tool(SUBMIT_PLAN), {"symbol": "US.NVDA"}) is not None
     assert gate.decide(drover_tool(SCREEN_MARKET), {"limit": 20}) is None
+    assert (
+        gate.decide(drover_tool(RUN_BACKTEST), {"symbol": "US.NVDA", "preset": "orb_breakout"})
+        is None
+    )
+    assert (
+        gate.decide(drover_tool(RUN_BACKTEST), {"symbol": "HK.00700", "preset": "orb_breakout"})
+        is not None
+    )
+    assert (
+        dec_gate.decide(drover_tool(RUN_BACKTEST), {"symbol": "US.NVDA", "preset": "orb_breakout"})
+        is not None
+    )
     assert gate.decide(drover_tool("get_market_context"), {"symbols": ["HK.00700"]}) is not None
 
 
