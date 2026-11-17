@@ -80,6 +80,14 @@ async def _submit(tools: Sequence[SdkMcpTool[Any]], payload: dict[str, Any]) -> 
     return await tool.handler(payload)
 
 
+async def _poll_inputs(broker: FakeBroker, store: StateStore, clock: Clock) -> None:
+    """Refresh quotes for every stored symbol and the account, as the live loop would."""
+    symbols = sorted({q.symbol for q in store.quotes()})
+    ingestor = Ingestor(broker, store, symbols, clock=clock, regime_symbols=())
+    await ingestor.poll_quotes()
+    await ingestor.poll_account()
+
+
 def _make_core(
     tmp_path: Path,
     clock: Clock,
@@ -1003,6 +1011,7 @@ async def test_lane1_orders_exits_and_trims_before_adds_and_rejects_late_non_ove
         updated_at=clock.now - timedelta(minutes=25),
     )
     clock.now += timedelta(minutes=25)
+    await _poll_inputs(broker, store, clock)
     store.add_trigger(PendingTrigger(type=TriggerType.PORTFOLIO_REVIEW, ts=clock.now))
     assert await core.scheduler.step_once() is True
 
@@ -1122,6 +1131,7 @@ async def test_lane1_apply_order_sequence_via_plan_ids(tmp_path: Path) -> None:
         updated_at=clock.now - timedelta(minutes=25),
     )
     clock.now += timedelta(minutes=25)
+    await _poll_inputs(broker, store, clock)
     store.add_trigger(PendingTrigger(type=TriggerType.PORTFOLIO_REVIEW, ts=clock.now))
     assert await core.scheduler.step_once() is True
 
@@ -1449,7 +1459,7 @@ async def test_execution_lock_serializes_apply_with_lane0_stop_exit(tmp_path: Pa
 
     risk = RiskEngine(store, DEFAULT_RISK_CONFIG)
     risk.update_risk_mode(at=clock.now)
-    executor = OrderExecutor(broker, store, DEFAULT_RISK_CONFIG)
+    executor = OrderExecutor(broker, store, DEFAULT_RISK_CONFIG, clock=clock)
     lane0 = Lane0Runner(store, risk, executor)
     lock = asyncio.Lock()
     scheduler = ThreeLaneScheduler(
@@ -1698,7 +1708,7 @@ async def test_core_run_contains_runner_error_while_lane0_keeps_running(tmp_path
         regime_symbols=("US.SPY",),
     )
     risk = RiskEngine(store, DEFAULT_RISK_CONFIG)
-    executor = OrderExecutor(broker, store, DEFAULT_RISK_CONFIG)
+    executor = OrderExecutor(broker, store, DEFAULT_RISK_CONFIG, clock=clock)
     execution_lock = asyncio.Lock()
     scheduler = ThreeLaneScheduler(
         store,

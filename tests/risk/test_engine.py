@@ -56,12 +56,14 @@ def _target(symbol: str = "US.NVDA", weight: float = 0.10, **overrides: Any) -> 
 @pytest.fixture
 def store(tmp_path: Path) -> StateStore:
     s = StateStore(tmp_path / "drover.db")
-    s.save_cash(
+    s.publish_account(
+        [],
+        [],
         CashBalance(cash=1_000_000, buying_power=2_000_000, total_assets=1_000_000, market_value=0),
-        T0,
+        at=T0,
         snapshot=True,
     )
-    s.upsert_quotes([_quote("US.NVDA", 100.0), _quote("US.AAPL", 200.0)])
+    s.upsert_quotes([_quote("US.NVDA", 100.0), _quote("US.AAPL", 200.0)], received_at=T0)
     return s
 
 
@@ -293,3 +295,79 @@ def test_defensive_blocks_adds_but_allows_trims_and_keep_carries_stop(store: Sta
     assert trim.verdict is PlanVerdict.APPROVED
     assert keep.verdict is PlanVerdict.APPROVED and keep.plan is not None
     assert keep.plan.stop_price == pytest.approx(96.0)
+
+
+@pytest.mark.parametrize(
+    ("symbol", "quote_age_s", "account_age_s", "reason"),
+    [
+        ("US.NVDA", 15, 45, None),
+        ("US.NVDA", -5, 0, None),
+        ("US.NVDA", 16, 0, "stale inputs: US.NVDA quote received 16s ago (limit 15s)"),
+        ("US.NVDA", -6, 0, "stale inputs: US.NVDA quote is timestamped 6s in the future"),
+        ("US.NVDA", 0, 46, "stale inputs: account received 46s ago (limit 45s)"),
+        ("US.MSFT", None, 0, "stale inputs: no quote received for US.MSFT"),
+    ],
+)
+def test_stale_inputs_block_risk_increase(
+    store: StateStore,
+    symbol: str,
+    quote_age_s: int | None,
+    account_age_s: int,
+    reason: str | None,
+) -> None:
+    """Limits are inclusive, receipts over 5s in the future (a clock step back) count as stale,
+    and a quote stored without a receipt time counts as never received."""
+    at = T0 + timedelta(minutes=1)
+    received_at = None if quote_age_s is None else at - timedelta(seconds=quote_age_s)
+    store.upsert_quotes([_quote(symbol, 100.0, at)], received_at=received_at)
+    cash = store.cash()
+    assert cash is not None
+    store.publish_account([], [], cash, at=at - timedelta(seconds=account_age_s))
+
+    ev = RiskEngine(store).evaluate_plan(_target(symbol), tradable_symbols={symbol}, at=at)
+
+    assert ev.rejection_reason == reason
+    assert (ev.verdict is PlanVerdict.APPROVED) is (reason is None)
+
+
+def test_stale_inputs_allow_reductions(store: StateStore) -> None:
+    """With every input stale, trims, KEEPs and EXITs still pass; only adds are blocked."""
+    held = Position(symbol="US.NVDA", qty=1000, avg_cost=100, market_value=1e5)
+    cash = CashBalance(
+        cash=900_000, buying_power=1_800_000, total_assets=1_000_000, market_value=1e5
+    )
+    store.publish_account([], [held], cash, at=T0)
+    engine = RiskEngine(store)
+    at = T0 + timedelta(minutes=5)
+    tradable = {"US.NVDA"}
+
+    add = engine.evaluate_plan(_target("US.NVDA", 0.15), tradable_symbols=tradable, at=at)
+    trim = engine.evaluate_plan(_target("US.NVDA", 0.05), tradable_symbols=tradable, at=at)
+    keep = engine.evaluate_plan(
+        PlanUpdate(
+            symbol="US.NVDA",
+            stance=PlanStance.KEEP,
+            confidence=0.7,
+            thesis="Hold.",
+            invalidation="Below 96.",
+            reason="Keep.",
+        ),
+        tradable_symbols=tradable,
+        at=at,
+    )
+    exit_ = engine.evaluate_plan(
+        PlanUpdate(
+            symbol="US.NVDA",
+            stance=PlanStance.EXIT,
+            urgency=Urgency.IMMEDIATE,
+            confidence=1.0,
+            thesis="Exit.",
+            invalidation="Reversal.",
+            reason="Exit.",
+        ),
+        tradable_symbols=tradable,
+        at=at,
+    )
+
+    assert add.rejection_reason is not None and add.rejection_reason.startswith("stale inputs")
+    assert [ev.verdict for ev in (trim, keep, exit_)] == [PlanVerdict.APPROVED] * 3

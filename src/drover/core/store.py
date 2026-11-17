@@ -227,6 +227,7 @@ STATE_SCHEMA_VERSION = len(_MIGRATIONS)
 
 _ORDER_SYNC_KEY = "orders"
 _HEARTBEAT_KEY = "heartbeat"
+_ACCOUNT_SYNC_KEY = "account_updated"
 _SESSION_KEY_PREFIX = "session:"
 _OPEN_STATUSES = (OrderStatus.SUBMITTED.value, OrderStatus.PARTIALLY_FILLED.value)
 
@@ -401,15 +402,21 @@ class StateStore:
         at: datetime,
         snapshot: bool = False,
         equity_every: timedelta | None = None,
+        complete: bool = True,
     ) -> list[Fill]:
-        """Publish one complete broker refresh and its successful receipt time atomically."""
+        """Publish a broker refresh and its successful receipt time atomically.
+
+        Pass `complete=False` when `orders` covers only a recent window: the refresh is still
+        applied, but it does not count as a full account sync for freshness checks.
+        """
         with self._transaction():
             fills = self.apply_orders(orders, synced_at=at)
             self.replace_positions(positions)
             last = self.last_equity_time()
             due = equity_every is not None and (last is None or at - last >= equity_every)
             self.save_cash(cash, at, snapshot=snapshot or bool(fills) or due)
-            self._save_sync_time("account_updated", at)
+            if complete:
+                self._save_sync_time(_ACCOUNT_SYNC_KEY, at)
             for order in orders:
                 self._db.execute(
                     "UPDATE execution_events SET resolved_us=? WHERE kind='OUTCOME_UNKNOWN' "
@@ -587,6 +594,16 @@ class StateStore:
     def last_order_sync(self) -> datetime | None:
         """When the broker's orders were last stored, or None before the first sync."""
         return self._read_sync_time(_ORDER_SYNC_KEY)
+
+    def last_account_update(self) -> datetime | None:
+        """When a complete account refresh (orders, positions and cash) was last stored."""
+        return self._read_sync_time(_ACCOUNT_SYNC_KEY)
+
+    def quote_receipts(self) -> dict[str, datetime]:
+        """When the latest quote for each symbol was received from the broker."""
+        with self._lock:
+            rows = self._db.execute("SELECT symbol, received_us FROM quote_receipts").fetchall()
+        return {row["symbol"]: _dt(row["received_us"]) for row in rows}
 
     def record_heartbeat(self, at: datetime) -> None:
         self._save_sync_time(_HEARTBEAT_KEY, at)
@@ -953,6 +970,16 @@ class StateStore:
                 (lane, operation, status, _us(at), row[0] if row else None),
             )
 
+    def count_cancellations(self, *, ref_prefix: str, reason_prefix: str) -> int:
+        """Count orders cancelled with a reason starting `reason_prefix`, by ref prefix."""
+        with self._lock:
+            row = self._db.execute(
+                "SELECT COUNT(*) FROM execution_events WHERE kind='CANCELLED' "
+                "AND substr(ref, 1, ?) = ? AND substr(detail, 1, ?) = ?",
+                (len(ref_prefix), ref_prefix, len(reason_prefix), reason_prefix),
+            ).fetchone()
+        return int(row[0])
+
     def record_execution_event(self, event: ExecutionEvent) -> None:
         """Persist fixed execution descriptions; callers must never pass broker exception text."""
         with self._transaction() as db:
@@ -1057,7 +1084,7 @@ class StateStore:
                         )
                         for row in events
                     ),
-                    account_updated_at=self._read_sync_time("account_updated"),
+                    account_updated_at=self._read_sync_time(_ACCOUNT_SYNC_KEY),
                     quotes_received_at=self._read_sync_time("quotes_received"),
                     quote_receipts={row["symbol"]: _dt(row["received_us"]) for row in receipts},
                     heartbeat_at=self.last_heartbeat(),

@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -85,9 +86,14 @@ async def _environment(
     await ingestor.rebuild()
     cfg = RiskConfig(kill_switch_path=tmp_path / "KILL")
     risk = RiskEngine(store, cfg)
-    executor = OrderExecutor(broker, store, cfg)
+    executor = OrderExecutor(broker, store, cfg, clock=clock)
     lane0 = Lane0Runner(store, risk, executor)
     return broker, store, risk, executor, lane0
+
+
+def _poller(broker: FakeBroker, store: StateStore, clock: Clock) -> Ingestor:
+    """Poll quotes/account as the live loop does after time passes, keeping inputs fresh."""
+    return Ingestor(broker, store, ["US.NVDA", "US.AAPL"], clock=clock, regime_symbols=())
 
 
 @pytest.mark.parametrize("cancel_rejected", [False, True])
@@ -127,6 +133,7 @@ async def test_waits_for_cancel_confirmation(
             bypass_min_hold=True,
         )
     clock.now += timedelta(seconds=21)
+    await _poller(broker, store, clock).poll_quotes()
 
     blocked, _ = await executor.converge(at=clock.now)
 
@@ -138,7 +145,7 @@ async def test_waits_for_cancel_confirmation(
         assert len(failed) == 1 and failed[0].resolved_at is None
 
     # The gate must also survive an executor restart while cancellation is still pending.
-    executor = OrderExecutor(broker, store, risk.config)
+    executor = OrderExecutor(broker, store, risk.config, clock=clock)
     still_blocked, _ = await executor.converge(at=clock.now)
     assert all(action.kind is not ActionKind.PLACED for action in still_blocked)
     broker.blocked = False
@@ -231,7 +238,7 @@ async def test_rehalt_replaces_exhausted_emergency(tmp_path: Path, clock: Clock)
     clock.now += timedelta(minutes=2)
     risk.config.kill_switch_path.touch()
     risk.update_risk_mode(at=clock.now)  # Crash after risk persistence, before scheduling exits.
-    restarted = Lane0Runner(store, risk, OrderExecutor(broker, store, risk.config))
+    restarted = Lane0Runner(store, risk, OrderExecutor(broker, store, risk.config, clock=clock))
 
     await restarted.on_tick(TickUpdate(at=clock.now))
 
@@ -304,7 +311,7 @@ async def test_halt_revises_existing_exit(
         f"plan-{emergency.plan_id}:1",
     )
     clock.now += timedelta(seconds=5)
-    restarted = Lane0Runner(store, risk, OrderExecutor(broker, store, risk.config))
+    restarted = Lane0Runner(store, risk, OrderExecutor(broker, store, risk.config, clock=clock))
     await restarted.on_tick(TickUpdate(at=clock.now))
     assert store.plan("US.NVDA") == emergency
     assert [order.order_id for order in store.orders(open_only=True)] == [working.order_id]
@@ -314,7 +321,7 @@ async def test_immediate_convergence_places_once_and_reprices_after_20s(
     env: tuple[FakeBroker, StateStore, RiskEngine, OrderExecutor, Lane0Runner],
     clock: Clock,
 ) -> None:
-    broker, _store, risk, executor, _ = env
+    broker, store, risk, executor, _ = env
     ev = risk.evaluate_plan(_target("US.NVDA", 0.10), tradable_symbols={"US.NVDA"}, at=clock.now)
     assert ev.plan is not None
 
@@ -322,6 +329,7 @@ async def test_immediate_convergence_places_once_and_reprices_after_20s(
     clock.now += timedelta(seconds=5)  # before 15s account sync, before 20s reprice
     second, _ = await executor.converge(at=clock.now)
     clock.now += timedelta(seconds=16)  # 21s elapsed >= 20s -> reprices once
+    await _poller(broker, store, clock).poll_quotes()
     repriced, _ = await executor.converge(at=clock.now)
 
     assert [a.kind for a in first] == [ActionKind.PLACED]
@@ -353,7 +361,9 @@ async def test_normal_repegs_once_and_cancels_outside_limit_band(
     # After 45s while still inside limit_band, cancels attempt 1 and re-pegs attempt 2.
     clock.now += timedelta(seconds=46)
     broker.set_quote(_quote("US.NVDA", 100.20, clock.now))
-    store.upsert_quotes([_quote("US.NVDA", 100.20, clock.now)])
+    poller = _poller(broker, store, clock)
+    await poller.poll_quotes()
+    await poller.poll_account()
     repegged, _ = await executor.converge(at=clock.now)
     assert [a.kind for a in repegged] == [ActionKind.CANCELLED, ActionKind.PLACED]
     assert repegged[-1].ref == "plan-1:2"
@@ -361,7 +371,7 @@ async def test_normal_repegs_once_and_cancels_outside_limit_band(
     # Price runs above limit_band (101.0 > 100.5): cancels cleanly without chasing.
     clock.now += timedelta(seconds=10)
     broker.set_quote(_quote("US.NVDA", 101.0, clock.now))
-    store.upsert_quotes([_quote("US.NVDA", 101.0, clock.now)])
+    await poller.poll_quotes()
     chased, _ = await executor.converge(at=clock.now)
     assert [a.kind for a in chased] == [ActionKind.CANCELLED]
     assert store.orders(open_only=True) == []
@@ -439,7 +449,7 @@ async def test_unknown_order_outcome_pauses_until_account_sync(
     ingestor = Ingestor(broker, store, ["US.NVDA"], clock=clock, regime_symbols=())
     await ingestor.rebuild()
     risk = RiskEngine(store)
-    executor = OrderExecutor(broker, store)
+    executor = OrderExecutor(broker, store, clock=clock)
 
     clock.now += timedelta(seconds=5)
     risk.evaluate_plan(_target("US.NVDA", 0.10), tradable_symbols={"US.NVDA"}, at=clock.now)
@@ -457,6 +467,7 @@ async def test_unknown_order_outcome_pauses_until_account_sync(
 
     # Once poll_account syncs orders, executor unfreezes and places with incremented ref plan-1:2.
     clock.now += timedelta(seconds=10)
+    await ingestor.poll_quotes()
     await ingestor.poll_account()
     retried, _ = await executor.converge(at=clock.now)
     assert [a.kind for a in retried] == [ActionKind.PLACED]
@@ -544,7 +555,7 @@ async def test_rate_limit_prioritises_exit_ahead_of_new_buy(tmp_path: Path, cloc
     await Ingestor(broker, store, ["US.AAPL", "US.NVDA"], clock=clock, regime_symbols=()).rebuild()
     cfg = RiskConfig(max_orders_per_min=1)
     risk = RiskEngine(store, cfg)
-    executor = OrderExecutor(broker, store, cfg)
+    executor = OrderExecutor(broker, store, cfg, clock=clock)
 
     # AAPL sorts before NVDA, so without priority sorting AAPL BUY would take the 1 slot.
     risk.evaluate_plan(
@@ -591,8 +602,12 @@ async def test_lane0_fires_take_profit_and_passive_order_expires(
     aapl_placed, _ = await executor.converge(at=clock.now)
     assert [a.kind for a in aapl_placed] == [ActionKind.PLACED]
     clock.now += timedelta(minutes=16)
+    await ingestor.poll_quotes()
+    await ingestor.poll_account()
     expired, _ = await executor.converge(at=clock.now)
-    assert [a.kind for a in expired] == [ActionKind.CANCELLED]
+    assert [(a.kind, a.detail) for a in expired] == [
+        (ActionKind.CANCELLED, "PASSIVE order expired")
+    ]
 
     # NVDA position hits take_profit_price -> Lane 0 exits immediately.
     risk.evaluate_plan(
@@ -728,3 +743,180 @@ async def test_off_hours_halt_cancels_preexisting_orders_on_open_only(
     assert [(o.symbol, o.side, o.qty) for o in store.orders(open_only=True)] == [
         ("US.NVDA", OrderSide.SELL, 1000)
     ]
+
+
+async def test_partial_outage_blocks_stale_symbol(
+    env: tuple[FakeBroker, StateStore, RiskEngine, OrderExecutor, Lane0Runner],
+    clock: Clock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger="drover.execution.executor")
+    broker, store, risk, executor, _ = env
+    risk.evaluate_plan(_target("US.NVDA"), tradable_symbols={"US.NVDA"}, at=clock.now)
+    risk.evaluate_plan(
+        _target("US.AAPL", stop_price=192.0), tradable_symbols={"US.AAPL"}, at=clock.now
+    )
+    clock.now += timedelta(seconds=16)
+    store.upsert_quotes([_quote("US.AAPL", 200.0, clock.now)], received_at=clock.now)
+
+    outage, _ = await executor.converge(at=clock.now)
+    await _poller(broker, store, clock).poll_quotes()
+    recovered, _ = await executor.converge(at=clock.now)
+
+    assert [(a.symbol, a.kind) for a in outage] == [("US.AAPL", ActionKind.PLACED)]
+    assert [(a.symbol, a.kind) for a in recovered] == [("US.NVDA", ActionKind.PLACED)]
+    # Degraded operation is flagged once on entry and once on recovery.
+    assert [(r.levelname, r.getMessage()) for r in caplog.records] == [
+        (
+            "WARNING",
+            "degraded: US.NVDA buy blocked "
+            "(stale inputs: US.NVDA quote received 16s ago (limit 15s))",
+        ),
+        ("INFO", "no buys blocked by stale inputs"),
+    ]
+
+
+async def test_stale_account_cancels_buys(
+    env: tuple[FakeBroker, StateStore, RiskEngine, OrderExecutor, Lane0Runner],
+    clock: Clock,
+) -> None:
+    broker, store, risk, executor, _ = env
+    risk.evaluate_plan(_target("US.NVDA"), tradable_symbols={"US.NVDA"}, at=clock.now)
+    [placed], _ = await executor.converge(at=clock.now)
+    poller = _poller(broker, store, clock)
+    clock.now += timedelta(seconds=46)
+    await poller.poll_quotes()
+
+    stale, _ = await executor.converge(at=clock.now)
+    assert [(a.kind, a.order_id) for a in stale] == [(ActionKind.CANCELLED, placed.order_id)]
+    assert stale[0].detail == "stale inputs: account received 46s ago (limit 45s)"
+    assert store.orders(open_only=True) == []
+
+    # The cancel's windowed reconcile is not a full account sync, so buys stay blocked.
+    still_stale, _ = await executor.converge(at=clock.now)
+    assert still_stale == []
+
+    await poller.poll_account()
+    resumed, _ = await executor.converge(at=clock.now)
+    assert [(a.kind, a.ref) for a in resumed] == [(ActionKind.PLACED, "plan-1:2")]
+
+
+async def test_stale_cancel_keeps_attempt_budget(
+    env: tuple[FakeBroker, StateStore, RiskEngine, OrderExecutor, Lane0Runner],
+    clock: Clock,
+) -> None:
+    """A PASSIVE plan has one attempt; a polling gap pauses it rather than spending it."""
+    broker, store, risk, executor, _ = env
+    risk.evaluate_plan(
+        _target("US.NVDA", urgency=Urgency.PASSIVE), tradable_symbols={"US.NVDA"}, at=clock.now
+    )
+    [placed], _ = await executor.converge(at=clock.now)
+    clock.now += timedelta(seconds=16)
+    paused, _ = await executor.converge(at=clock.now)
+    poller = _poller(broker, store, clock)
+    await poller.poll_quotes()
+    await poller.poll_account()
+
+    # A restarted executor reads the paused attempt back from the store.
+    restarted = OrderExecutor(broker, store, risk.config, clock=clock)
+    resumed, _ = await restarted.converge(at=clock.now)
+
+    assert [(a.kind, a.order_id) for a in paused] == [(ActionKind.CANCELLED, placed.order_id)]
+    assert [(a.kind, a.ref) for a in resumed] == [(ActionKind.PLACED, "plan-1:2")]
+
+
+async def test_stale_pauses_are_capped(
+    env: tuple[FakeBroker, StateStore, RiskEngine, OrderExecutor, Lane0Runner],
+    clock: Clock,
+) -> None:
+    """A flapping feed re-places a PASSIVE entry twice, then the attempt budget applies."""
+    broker, store, risk, executor, _ = env
+    risk.evaluate_plan(
+        _target("US.NVDA", urgency=Urgency.PASSIVE), tradable_symbols={"US.NVDA"}, at=clock.now
+    )
+    poller = _poller(broker, store, clock)
+    refs: list[str | None] = []
+    for _ in range(4):
+        placed, _ = await executor.converge(at=clock.now)
+        refs.extend(a.ref for a in placed if a.kind is ActionKind.PLACED)
+        clock.now += timedelta(seconds=16)
+        await executor.converge(at=clock.now)  # stale: cancels any resting buy
+        await poller.poll_quotes()
+        await poller.poll_account()
+
+    assert refs == ["plan-1:1", "plan-1:2", "plan-1:3"]
+
+
+async def test_buy_rechecked_before_submit(tmp_path: Path, clock: Clock) -> None:
+    """A slow reprice cancel lets the quote expire mid-pass; the replacement buy is skipped."""
+
+    class SlowCancelBroker(FakeBroker):
+        async def cancel_order(self, order_id: str) -> None:
+            clock.now += timedelta(seconds=16)
+            await super().cancel_order(order_id)
+
+    broker = SlowCancelBroker(cash=1_000_000.0, clock=clock)
+    _, store, risk, executor, _ = await _environment(broker, tmp_path, clock)
+    risk.evaluate_plan(_target("US.NVDA"), tradable_symbols={"US.NVDA"}, at=clock.now)
+    await executor.converge(at=clock.now)
+    clock.now += timedelta(seconds=21)
+    poller = _poller(broker, store, clock)
+    await poller.poll_quotes()
+    await poller.poll_account()
+
+    actions, _ = await executor.converge(at=clock.now)
+
+    assert [(a.kind, a.detail) for a in actions] == [
+        (ActionKind.CANCELLED, "repricing IMMEDIATE order"),
+        (ActionKind.SKIPPED_STALE, "stale inputs: US.NVDA quote received 16s ago (limit 15s)"),
+    ]
+    assert store.orders(open_only=True) == []
+
+
+async def test_freshness_uses_current_clock(
+    env: tuple[FakeBroker, StateStore, RiskEngine, OrderExecutor, Lane0Runner],
+    clock: Clock,
+) -> None:
+    """Lane 0 converges with its tick start time; quote ages are judged at the current time."""
+    _, store, risk, executor, _ = env
+    tick_start = clock.now
+    risk.evaluate_plan(_target("US.NVDA"), tradable_symbols={"US.NVDA"}, at=tick_start)
+    clock.now += timedelta(seconds=16)
+
+    actions, _ = await executor.converge(at=tick_start)
+
+    assert actions == []
+    assert store.orders(open_only=True) == []
+
+
+async def test_stale_inputs_still_place_exits(
+    env: tuple[FakeBroker, StateStore, RiskEngine, OrderExecutor, Lane0Runner],
+    clock: Clock,
+) -> None:
+    broker, store, risk, executor, _ = env
+    risk.evaluate_plan(_target("US.NVDA"), tradable_symbols={"US.NVDA"}, at=clock.now)
+    [placed], _ = await executor.converge(at=clock.now)
+    assert placed.order_id is not None
+    broker.fill(placed.order_id, 1000, 100.0)
+    await _poller(broker, store, clock).poll_account()
+    clock.now += timedelta(minutes=5)
+    risk.evaluate_plan(
+        PlanUpdate(
+            symbol="US.NVDA",
+            stance=PlanStance.EXIT,
+            urgency=Urgency.IMMEDIATE,
+            confidence=1.0,
+            thesis="Exit.",
+            invalidation="Reversal.",
+            reason="Exit.",
+        ),
+        tradable_symbols={"US.NVDA"},
+        at=clock.now,
+        bypass_min_hold=True,
+    )
+
+    [sell], _ = await executor.converge(at=clock.now)
+
+    assert sell.kind is ActionKind.PLACED
+    [order] = store.orders(open_only=True)
+    assert (order.side, order.qty) == (OrderSide.SELL, 1000)

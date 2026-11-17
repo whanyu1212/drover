@@ -1016,7 +1016,7 @@ class DroverCore:
         """Assemble the full v1.0 deterministic core + mediated scheduler stack."""
         execution_lock = asyncio.Lock()
         risk = RiskEngine(store, risk_config)
-        executor = OrderExecutor(broker, store, risk_config)
+        executor = OrderExecutor(broker, store, risk_config, clock=clock)
         lane0 = Lane0Runner(store, risk, executor)
         detector = TriggerDetector(store, broker, trigger_config)
         toolbox = ContextToolbox(store, broker, clock=clock)

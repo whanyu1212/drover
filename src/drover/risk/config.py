@@ -29,6 +29,9 @@ class RiskConfig(BaseModel):
     immediate_reprice_after_s: float = Field(default=20.0, gt=0.0)
     normal_repeg_after_s: float = Field(default=45.0, gt=0.0)
     passive_expire_after_s: float = Field(default=900.0, gt=0.0)
+    # Provisional limits pending regular-session polling measurements (nominal polls 5s/15s).
+    max_quote_age_s: float = Field(default=15.0, gt=0.0)
+    max_account_age_s: float = Field(default=45.0, gt=0.0)
     kill_switch_path: Path | None = None
 
     @model_validator(mode="after")

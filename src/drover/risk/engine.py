@@ -22,6 +22,7 @@ from drover.core.models import (
 )
 from drover.core.store import StateStore
 from drover.risk.config import DEFAULT_RISK_CONFIG, RiskConfig
+from drover.risk.freshness import InputFreshness
 
 logger = logging.getLogger(__name__)
 
@@ -258,6 +259,10 @@ class RiskEngine:
             return _reject(
                 f"DEFENSIVE blocks increasing {update.symbol} above {current_weight:.3f}"
             )
+        if update.target_weight > current_weight:
+            freshness = InputFreshness.from_store(self._store, self._config, at=at)
+            if (block := freshness.risk_increase_block(update.symbol)) is not None:
+                return _reject(block)
 
         adjustments: list[str] = []
         approved_weight = self._clamp_weight(
