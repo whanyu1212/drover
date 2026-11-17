@@ -32,6 +32,7 @@ from drover.core.models import (
 from drover.core.store import StateStore
 from drover.risk.config import DEFAULT_RISK_CONFIG, RiskConfig
 from drover.risk.engine import mark_equity
+from drover.risk.freshness import InputFreshness
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +91,7 @@ class OrderExecutor:
         self._config = config
         self._unknown_since: dict[str, datetime] = {}
         self._attempt_floor: dict[int, int] = {}
+        self._stale_symbols: frozenset[str] = frozenset()
 
     async def cancel_all_open(self, *, at: datetime) -> tuple[list[OrderAction], list[Fill]]:
         open_orders = await asyncio.to_thread(self._store.orders, open_only=True)
@@ -116,11 +118,17 @@ class OrderExecutor:
         ordered = sorted(
             plans, key=lambda p: _plan_priority(p, positions.get(p.symbol), quotes, equity)
         )
+        freshness = await asyncio.to_thread(
+            InputFreshness.from_store, self._store, self._config, at=at
+        )
+        self._log_freshness_change(freshness, [p.symbol for p in plans])
 
         actions: list[OrderAction] = []
         discovered_fills: list[Fill] = []
         for plan in ordered:
-            sym_actions, sym_fills = await self._step_symbol(plan, at=at, risk_mode=risk_mode)
+            sym_actions, sym_fills = await self._step_symbol(
+                plan, at=at, risk_mode=risk_mode, freshness=freshness
+            )
             actions.extend(sym_actions)
             discovered_fills.extend(sym_fills)
         return actions, discovered_fills
@@ -131,6 +139,7 @@ class OrderExecutor:
         *,
         at: datetime,
         risk_mode: PortfolioRiskMode,
+        freshness: InputFreshness,
     ) -> tuple[list[OrderAction], list[Fill]]:
         if await self._awaiting_unknown_sync(plan.symbol):
             return [], []
@@ -152,11 +161,9 @@ class OrderExecutor:
             return actions, fills
 
         sym_open = await self._open_orders_for(plan.symbol)
-        if delta > 0 and risk_mode is not PortfolioRiskMode.NORMAL:
+        if (buy_block := _buy_block_reason(delta, plan.symbol, risk_mode, freshness)) is not None:
             c_act, c_fills = await self._cancel_orders(
-                [o for o in sym_open if o.side is OrderSide.BUY],
-                reason=f"{risk_mode} blocks open buy orders",
-                at=at,
+                [o for o in sym_open if o.side is OrderSide.BUY], reason=buy_block, at=at
             )
             return [*actions, *c_act], [*fills, *c_fills]
 
@@ -200,6 +207,19 @@ class OrderExecutor:
             await self._record_action(placed, at=at)
             actions.append(placed)
         return actions, fills
+
+    def _log_freshness_change(self, freshness: InputFreshness, symbols: list[str]) -> None:
+        stale = frozenset(s for s in symbols if freshness.risk_increase_block(s) is not None)
+        if stale == self._stale_symbols:
+            return
+        if stale:
+            reason = freshness.account_stale_reason or "quotes stale"
+            logger.warning(
+                "degraded: risk increases blocked for %s (%s)", ", ".join(sorted(stale)), reason
+            )
+        else:
+            logger.info("inputs fresh again; risk increases resumed")
+        self._stale_symbols = stale
 
     async def _clear_superseded_orders(
         self, plan: SymbolPlan, *, at: datetime
@@ -429,6 +449,16 @@ def _working_cancel_reason(
     if plan.urgency is Urgency.PASSIVE and age_s >= config.passive_expire_after_s:
         return "PASSIVE order expired"
     return None
+
+
+def _buy_block_reason(
+    delta: int, symbol: str, risk_mode: PortfolioRiskMode, freshness: InputFreshness
+) -> str | None:
+    if delta <= 0:
+        return None
+    if risk_mode is not PortfolioRiskMode.NORMAL:
+        return f"{risk_mode} blocks open buy orders"
+    return freshness.risk_increase_block(symbol)
 
 
 def _plan_priority(

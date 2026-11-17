@@ -15,6 +15,7 @@ from fastapi.responses import JSONResponse
 from sse_starlette.sse import EventSourceResponse
 
 from drover.dashboard.snapshot import TerminalSnapshot, read_snapshot
+from drover.risk.config import DEFAULT_RISK_CONFIG
 
 
 @dataclass(frozen=True)
@@ -24,8 +25,9 @@ class DashboardConfig:
     db_path: Path
     refresh_seconds: float = 2.0
     allowed_origins: tuple[str, ...] = ("http://localhost:4321", "http://127.0.0.1:4321")
-    quote_stale_seconds: float = 30.0
-    account_stale_seconds: float = 60.0
+    # Match the trading freshness gate so the terminal turns stale when risk increases stop.
+    quote_stale_seconds: float = DEFAULT_RISK_CONFIG.max_quote_age_s
+    account_stale_seconds: float = DEFAULT_RISK_CONFIG.max_account_age_s
     core_stale_seconds: float = 150.0
 
     def __post_init__(self) -> None:

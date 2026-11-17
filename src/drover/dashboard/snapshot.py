@@ -29,6 +29,7 @@ from drover.dashboard.models import (
     TerminalSnapshot,
     WorkingOrder,
 )
+from drover.risk.config import DEFAULT_RISK_CONFIG
 
 NEW_YORK = ZoneInfo("America/New_York")
 _OPEN = {OrderStatus.SUBMITTED, OrderStatus.PARTIALLY_FILLED}
@@ -41,8 +42,8 @@ def read_snapshot(
     at: datetime,
     stream_id: str,
     sequence: int,
-    quote_stale_seconds: float = 30,
-    account_stale_seconds: float = 60,
+    quote_stale_seconds: float = DEFAULT_RISK_CONFIG.max_quote_age_s,
+    account_stale_seconds: float = DEFAULT_RISK_CONFIG.max_account_age_s,
     core_stale_seconds: float = 150,
 ) -> TerminalSnapshot:
     """Read without creating/migrating a database; expose safe unavailability on I/O errors."""
