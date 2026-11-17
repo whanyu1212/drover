@@ -73,6 +73,8 @@ def store(tmp_path: Path) -> StateStore:
         {"defensive_day_loss_pct": 0.03, "halted_day_loss_pct": 0.03},
         {"max_symbol_weight": 0.6, "max_gross_exposure": 0.5},
         {"marketable_offset_pct": 0.02, "sanity_collar_pct": 0.01},
+        {"max_orders_per_min": 2, "reserved_exit_orders_per_min": 2},
+        {"max_orders_per_day": 10, "reserved_exit_orders_per_day": 10},
     ],
 )
 def test_rejects_inconsistent_risk_config(bad_kwargs: dict[str, Any]) -> None:
@@ -371,3 +373,34 @@ def test_stale_inputs_allow_reductions(store: StateStore) -> None:
 
     assert add.rejection_reason is not None and add.rejection_reason.startswith("stale inputs")
     assert [ev.verdict for ev in (trim, keep, exit_)] == [PlanVerdict.APPROVED] * 3
+
+
+def test_reissued_exit_keeps_plan(store: StateStore) -> None:
+    """Re-submitting an EXIT keeps the working plan unless it raises urgency."""
+    engine = RiskEngine(store)
+    held = Position(symbol="US.NVDA", qty=1000, avg_cost=100, market_value=1e5)
+    cash = CashBalance(
+        cash=900_000, buying_power=1_800_000, total_assets=1_000_000, market_value=1e5
+    )
+    store.publish_account([], [held], cash, at=T0)
+
+    def exit_with(urgency: Urgency) -> int:
+        update = PlanUpdate(
+            symbol="US.NVDA",
+            stance=PlanStance.EXIT,
+            urgency=urgency,
+            confidence=1.0,
+            thesis="Exit.",
+            invalidation="Reversal.",
+            reason="Exit.",
+        )
+        ev = engine.evaluate_plan(update, tradable_symbols={"US.NVDA"}, at=T0)
+        assert ev.verdict is PlanVerdict.APPROVED and ev.plan is not None
+        return ev.plan.plan_id
+
+    normal = exit_with(Urgency.NORMAL)
+    assert exit_with(Urgency.NORMAL) == normal
+    assert exit_with(Urgency.PASSIVE) == normal
+    immediate = exit_with(Urgency.IMMEDIATE)
+    assert immediate != normal
+    assert exit_with(Urgency.NORMAL) == immediate

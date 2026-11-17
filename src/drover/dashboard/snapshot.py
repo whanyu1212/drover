@@ -33,7 +33,8 @@ from drover.risk.config import DEFAULT_RISK_CONFIG
 
 NEW_YORK = ZoneInfo("America/New_York")
 _OPEN = {OrderStatus.SUBMITTED, OrderStatus.PARTIALLY_FILLED}
-_FAILURES = {"REJECTED", "OUTCOME_UNKNOWN", "CANCEL_FAILED"}
+_ALERTS = {"OUTCOME_UNKNOWN", "CANCEL_FAILED", "EXIT_BLOCKED"}
+_FAILURES = {"REJECTED", *_ALERTS}
 
 
 def read_snapshot(
@@ -353,8 +354,7 @@ def project_snapshot(
     overflow: list[Issue] = []
     omitted_orders = state.open_order_count - len(snapshot.orders)
     returned_unresolved = sum(
-        e.kind in {"OUTCOME_UNKNOWN", "CANCEL_FAILED"} and e.resolved_at is None
-        for e in state.execution_events
+        e.kind in _ALERTS and e.resolved_at is None for e in state.execution_events
     )
     omitted_issues = state.unresolved_execution_count - returned_unresolved
     for name, count in (("working orders", omitted_orders), ("unresolved issues", omitted_issues)):

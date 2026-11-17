@@ -1259,6 +1259,8 @@ class DroverCore:
                         len(remaining_open),
                     )
                     return bool(cancel_fills or poll_fills)
+                # Only once every order is terminal is the position left over final.
+                await self._executor.flag_residual_exits(at=at)
                 cash = await asyncio.to_thread(self._store.cash)
                 last_pt = await asyncio.to_thread(self._store.last_equity_time)
                 if cash is not None and last_pt != at:

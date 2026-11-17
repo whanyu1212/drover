@@ -10,7 +10,7 @@ Times are stored as UTC epoch microseconds and returned as UTC-aware datetimes.
 import json
 import sqlite3
 import threading
-from collections.abc import Generator, Sequence
+from collections.abc import Collection, Generator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -230,6 +230,9 @@ _HEARTBEAT_KEY = "heartbeat"
 _ACCOUNT_SYNC_KEY = "account_updated"
 _SESSION_KEY_PREFIX = "session:"
 _OPEN_STATUSES = (OrderStatus.SUBMITTED.value, OrderStatus.PARTIALLY_FILLED.value)
+# Execution events that stay open until resolved and surface as dashboard issues meanwhile.
+_ALERT_KINDS = ("OUTCOME_UNKNOWN", "CANCEL_FAILED", "EXIT_BLOCKED")
+_ALERT_KIND_SQL = ", ".join("?" * len(_ALERT_KINDS))
 
 
 def _us(moment: datetime) -> int:
@@ -980,6 +983,25 @@ class StateStore:
             ).fetchone()
         return int(row[0])
 
+    def unresolved_events(self, kind: str) -> set[tuple[str, str]]:
+        """`(symbol, detail)` of every unresolved execution event of `kind`."""
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT DISTINCT symbol, detail FROM execution_events "
+                "WHERE kind=? AND resolved_us IS NULL",
+                (kind,),
+            ).fetchall()
+        return {(row["symbol"], row["detail"]) for row in rows}
+
+    def resolve_events(self, kind: str, symbols: Collection[str], *, at: datetime) -> None:
+        """Mark every unresolved `kind` event for `symbols` as resolved at `at`."""
+        with self._transaction() as db:
+            db.executemany(
+                "UPDATE execution_events SET resolved_us=? "
+                "WHERE kind=? AND symbol=? AND resolved_us IS NULL",
+                [(_us(at), kind, symbol) for symbol in symbols],
+            )
+
     def record_execution_event(self, event: ExecutionEvent) -> None:
         """Persist fixed execution descriptions; callers must never pass broker exception text."""
         with self._transaction() as db:
@@ -1018,9 +1040,9 @@ class StateStore:
                 lanes = self._db.execute("SELECT * FROM lane_activity ORDER BY lane").fetchall()
                 events = self._db.execute(
                     "SELECT * FROM execution_events ORDER BY CASE WHEN resolved_us IS NULL "
-                    "AND kind IN ('OUTCOME_UNKNOWN', 'CANCEL_FAILED') THEN 0 ELSE 1 END, "
+                    f"AND kind IN ({_ALERT_KIND_SQL}) THEN 0 ELSE 1 END, "
                     "event_id DESC LIMIT ?",
-                    (limit,),
+                    (*_ALERT_KINDS, limit),
                 ).fetchall()
                 equity = self._db.execute(
                     "SELECT * FROM equity_snapshots ORDER BY ts_us DESC LIMIT ?", (equity_limit,)
@@ -1046,7 +1068,8 @@ class StateStore:
                     ).fetchone()[0],
                     unresolved_execution_count=self._db.execute(
                         "SELECT COUNT(*) FROM execution_events WHERE resolved_us IS NULL "
-                        "AND kind IN ('OUTCOME_UNKNOWN', 'CANCEL_FAILED')"
+                        f"AND kind IN ({_ALERT_KIND_SQL})",
+                        _ALERT_KINDS,
                     ).fetchone()[0],
                     fills=tuple(self.fills(limit=limit)),
                     triggers=tuple(_row_to_trigger(row) for row in triggers),
