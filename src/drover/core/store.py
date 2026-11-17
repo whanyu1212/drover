@@ -245,7 +245,13 @@ _SESSION_KEY_PREFIX = "session:"
 BENCHMARK_SYMBOL = "US.SPY"
 _OPEN_STATUSES = (OrderStatus.SUBMITTED.value, OrderStatus.PARTIALLY_FILLED.value)
 # Execution events that stay open until resolved and surface as dashboard issues meanwhile.
-_ALERT_KINDS = ("OUTCOME_UNKNOWN", "CANCEL_FAILED", "EXIT_BLOCKED", "STOP_UNPROTECTED")
+_ALERT_KINDS = (
+    "OUTCOME_UNKNOWN",
+    "CANCEL_FAILED",
+    "EXIT_BLOCKED",
+    "STOP_UNPROTECTED",
+    "AGENT_BUDGET_EXHAUSTED",
+)
 _ALERT_KIND_SQL = ", ".join("?" * len(_ALERT_KINDS))
 
 
@@ -973,6 +979,15 @@ class StateStore:
             if consumed_trigger_ids:
                 _mark_triggers_consumed(db, run_id, consumed_trigger_ids)
         return run_id
+
+    def credits_since(self, since: datetime) -> float:
+        """Agent credits spent by runs started at or after `since` (unreported counts as 0)."""
+        with self._lock:
+            row = self._db.execute(
+                "SELECT COALESCE(SUM(credits), 0) FROM agent_runs WHERE started_us >= ?",
+                (_us(since),),
+            ).fetchone()
+        return float(row[0])
 
     def complete_agent_run(
         self,
