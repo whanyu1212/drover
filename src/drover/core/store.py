@@ -586,13 +586,18 @@ class StateStore:
                 _order_tuple(order),
             )
 
-    def set_arrival_price(self, ref: str, price: float) -> None:
-        """Fill in the arrival price of an order first seen through a broker sync."""
+    def set_arrival_price(self, ref: str, price: float) -> bool:
+        """Fill in the arrival price of an order first seen through a broker sync.
+
+        Returns whether an order with `ref` is stored yet; until it is, the caller keeps the
+        price for a later sync.
+        """
         with self._transaction() as db:
             db.execute(
                 "UPDATE orders SET arrival_price=? WHERE ref=? AND arrival_price IS NULL",
                 (price, ref),
             )
+            return db.execute("SELECT 1 FROM orders WHERE ref=?", (ref,)).fetchone() is not None
 
     def orders(
         self, *, open_only: bool = False, limit: int | None = None, current_first: bool = False

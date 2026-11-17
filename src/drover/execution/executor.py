@@ -58,6 +58,7 @@ _ESCALATED_REPRICE = "escalated EXIT repriced below market"
 # Stale-input cancels refund their attempt at most this often per plan, so a flapping feed
 # cannot spend the shared order-rate caps that exits also depend on.
 _MAX_STALE_PAUSES = 2
+_UNKNOWN_ARRIVAL_TTL = timedelta(days=1)
 _OPEN = (OrderStatus.SUBMITTED, OrderStatus.PARTIALLY_FILLED)
 
 
@@ -128,9 +129,9 @@ class OrderExecutor:
         # passes its tick start, and broker calls during convergence take further time.
         self._clock = clock
         self._unknown_since: dict[str, datetime] = {}
-        # symbol -> (ref, price) of a placement whose outcome was unknown, so the order's
-        # arrival price can be filled in once a broker sync shows it.
-        self._unknown_arrival: dict[str, tuple[str, float]] = {}
+        # ref -> (price, when) for placements whose outcome was unknown, kept until a broker
+        # sync shows the order so its arrival price can be filled in.
+        self._unknown_arrival: dict[str, tuple[float, datetime]] = {}
         self._attempt_floor: dict[int, int] = {}
         self._stale_blocked: frozenset[str] = frozenset()
         # Symbols rate-limited on the previous pass: an episode is consecutive limited passes.
@@ -213,6 +214,7 @@ class OrderExecutor:
             return [], []
         positions = {p.symbol: p for p in await asyncio.to_thread(self._store.positions)}
         await self._resolve_exit_alerts(plans, positions, at=at)
+        await self._backfill_unknown_arrivals(at=at)
         if not plans:
             return [], []
 
@@ -590,7 +592,7 @@ class OrderExecutor:
             )
         except OrderOutcomeUnknownError:
             self._unknown_since[plan.symbol] = at
-            self._unknown_arrival[plan.symbol] = (ref, quote.last_price)
+            self._unknown_arrival[ref] = (quote.last_price, at)
             logger.error(
                 "order outcome unknown for %s (%s); pausing symbol until sync", plan.symbol, ref
             )
@@ -710,14 +712,18 @@ class OrderExecutor:
         if last_sync is None or last_sync <= unknown_at:
             return True
         self._unknown_since.pop(symbol, None)
-        await self._backfill_unknown_arrivals([symbol])
         return False
 
-    async def _backfill_unknown_arrivals(self, symbols: Sequence[str]) -> None:
-        for symbol in symbols:
-            pending = self._unknown_arrival.pop(symbol, None)
-            if pending is not None:
-                await asyncio.to_thread(self._store.set_arrival_price, *pending)
+    async def _backfill_unknown_arrivals(self, *, at: datetime) -> None:
+        """Fill in arrival prices for unknown-outcome orders a sync has since shown.
+
+        Orders not stored yet are retried on later passes; after a day the broker evidently
+        never placed them, so the entry is dropped.
+        """
+        for ref, (price, since) in list(self._unknown_arrival.items()):
+            found = await asyncio.to_thread(self._store.set_arrival_price, ref, price)
+            if found or at - since > _UNKNOWN_ARRIVAL_TTL:
+                del self._unknown_arrival[ref]
 
     async def _reconcile_broker(self, *, since: datetime, at: datetime) -> list[Fill]:
         orders = await self._broker.list_orders(since)
@@ -733,7 +739,7 @@ class OrderExecutor:
             complete=False,
         )
         self._unknown_since.clear()
-        await self._backfill_unknown_arrivals(list(self._unknown_arrival))
+        await self._backfill_unknown_arrivals(at=at)
         return fills
 
 

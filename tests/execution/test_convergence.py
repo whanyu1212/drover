@@ -16,6 +16,7 @@ from drover.broker.base import (
 from drover.broker.fake import FakeBroker
 from drover.core.ingestion import Ingestor, TickUpdate
 from drover.core.models import (
+    Order,
     OrderRequest,
     OrderSide,
     PlanStance,
@@ -1749,3 +1750,41 @@ async def test_unknown_outcome_order_gets_arrival_price(tmp_path: Path, clock: C
 
     [order] = store.orders(open_only=True)
     assert (order.ref, order.arrival_price) == ("plan-1:1", 100.0)
+
+
+async def test_arrival_backfill_waits_for_order(tmp_path: Path, clock: Clock) -> None:
+    """If the first sync after an unknown outcome does not show the order yet, its arrival
+    price is kept and filled in by a later sync that does."""
+
+    class SlowToList(FakeBroker):
+        fail_once = True
+        hide_orders = True
+
+        async def place_limit_order(self, request: OrderRequest) -> str:
+            order_id = await super().place_limit_order(request)
+            if self.fail_once:
+                self.fail_once = False
+                raise OrderOutcomeUnknownError(request.ref)
+            return order_id
+
+        async def list_orders(self, since: datetime) -> list[Order]:
+            return [] if self.hide_orders else await super().list_orders(since)
+
+    broker = SlowToList(cash=1_000_000.0, clock=clock)
+    _, store, risk, executor, _ = await _environment(broker, tmp_path, clock)
+    poller = _poller(broker, store, clock)
+    risk.evaluate_plan(_target("US.NVDA"), tradable_symbols={"US.NVDA"}, at=clock.now)
+    [unknown], _ = await executor.converge(at=clock.now)
+    assert unknown.kind is ActionKind.OUTCOME_UNKNOWN
+    clock.now += timedelta(seconds=10)
+    await poller.poll_account()  # the order is not listed yet
+    await executor.converge(at=clock.now)
+
+    broker.hide_orders = False
+    clock.now += timedelta(seconds=10)
+    await poller.poll_quotes()
+    await poller.poll_account()
+    await executor.converge(at=clock.now)
+
+    [order] = [o for o in store.orders() if o.ref == "plan-1:1"]
+    assert order.arrival_price == 100.0
