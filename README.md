@@ -172,9 +172,10 @@ comparison, full causal traces, per-tool timing, and recorded-session replay rem
 Histories are bounded (100 audit records, 2,500 equity points); current orders and unresolved
 execution issues take priority, with a warning when they exceed the display limit.
 
-Before the first paper session, confirm the account and core are running, check freshness
-and outstanding issues, and compare the displayed account state to the broker. This
-dashboard does not establish session reliability or authorize unattended operation.
+Before each paper session, follow [RUNBOOK.md](RUNBOOK.md): back up the database, start the
+core and dashboard, check freshness and outstanding issues, and compare the displayed account
+state to the broker after the close. This dashboard does not establish session reliability or
+authorize unattended operation.
 
 Frontend contract and reconnect tests:
 
