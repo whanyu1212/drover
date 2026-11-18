@@ -947,10 +947,17 @@ class StateStore:
             for row in rows
         ]
 
-    def record_fixed_watchlist(self, symbols: Collection[str], *, at: datetime) -> None:
-        """Record the operator's fixed watchlist, which never enters the `watchlist` table."""
+    def record_startup_watchlist(
+        self, symbols: Collection[str], *, at: datetime, fixed: bool
+    ) -> None:
+        """Record the watchlist a starting core trades, which may never enter `watchlist`.
+
+        `fixed` marks the operator's `--fixed-watchlist`; otherwise it is discovery mode's
+        stored or seed watchlist, in force until the next screen commits.
+        """
+        source: Literal["fixed", "startup"] = "fixed" if fixed else "startup"
         with self._transaction() as db:
-            _insert_watchlist_revision(db, _us(at), "fixed", None, sorted(symbols), ())
+            _insert_watchlist_revision(db, _us(at), source, None, sorted(symbols), ())
 
     def watchlist_history(self) -> list[WatchlistRevision]:
         """Every watchlist revision, oldest first."""
@@ -962,7 +969,7 @@ class StateStore:
             WatchlistRevision(
                 revision_id=row["revision_id"],
                 updated_at=_dt(row["updated_us"]),
-                source=cast(Literal["screen", "fixed"], row["source"]),
+                source=cast(Literal["screen", "fixed", "startup"], row["source"]),
                 screen_id=row["screen_id"],
                 symbols=_decode_strings(row["symbols_json"]),
                 entries=tuple(
@@ -1760,7 +1767,7 @@ def _insert_order_event(
 def _insert_watchlist_revision(
     db: sqlite3.Connection,
     stamp: int,
-    source: Literal["screen", "fixed"],
+    source: Literal["screen", "fixed", "startup"],
     screen_id: int | None,
     symbols: Sequence[str],
     entries: Sequence[WatchlistEntry],

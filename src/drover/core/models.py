@@ -609,11 +609,15 @@ class ScreenRecord(_Model):
 
 
 class WatchlistRevision(_Model):
-    """The tradable watchlist from `updated_at` until the next revision."""
+    """The tradable watchlist from `updated_at` until the next revision.
+
+    `source` is "screen" for a committed screen, "fixed" for `--fixed-watchlist`, and
+    "startup" for what a discovery-mode core trades from startup until its next screen.
+    """
 
     revision_id: int
     updated_at: datetime
-    source: Literal["screen", "fixed"]
+    source: Literal["screen", "fixed", "startup"]
     screen_id: int | None
     symbols: tuple[str, ...]
     entries: tuple[WatchlistEntry, ...]  # empty for a fixed watchlist

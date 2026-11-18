@@ -108,7 +108,8 @@ class AgentRun:
     credits: float | None = None
     duration_s: float = 0.0
     timed_out: bool = False
-    # The model the SDK reported answering with; None until an assistant message arrives.
+    # The models the run's usage was attributed to (comma-joined), else the model named on
+    # the assistant messages; None until either arrives.
     model: str | None = None
     # Set by the caller that built the role and tools, so failed runs carry it too.
     identity: AgentIdentity | None = None
@@ -123,6 +124,8 @@ class AgentRun:
         elif isinstance(message, ResultMessage):
             self.num_turns = message.num_turns
             self.credits = message.total_credits
+            if message.model_usage:
+                self.model = ",".join(sorted(message.model_usage))
 
     def record_tool_result(
         self, name: str, args: Mapping[str, Any], output: str, duration_ms: float

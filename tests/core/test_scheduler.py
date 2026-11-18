@@ -500,7 +500,8 @@ async def test_spent_budget_screens_without_shortlist(tmp_path: Path) -> None:
     assert screen_run.tools_sha256 is not None  # recorded though the agent never ran
     [screen] = store.screen_history()
     assert {c.symbol for c in screen.candidates} == {sym for sym, _ in picks}
-    [revision] = store.watchlist_history()
+    startup, revision = store.watchlist_history()
+    assert (startup.source, startup.symbols) == ("startup", ("US.NVDA",))  # seed until screened
     assert (revision.source, revision.screen_id) == ("screen", screen.screen_id)
     assert set(revision.symbols) == {sym for sym, _ in picks}
 

@@ -2,7 +2,7 @@ import asyncio
 import dataclasses
 import json
 from collections.abc import AsyncIterator, Mapping
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 
 import pytest
 import qoder_agent_sdk
@@ -84,6 +84,27 @@ def test_run_records_result() -> None:
 
     assert (run.final_text, run.num_turns, run.credits) == ("KEEP", 1, 0.056)
     assert run.model == "auto"
+
+
+def test_run_model_prefers_usage_attribution() -> None:
+    """The models usage was charged to name the run better than a routing label."""
+    run = AgentRun()
+    run.record(AssistantMessage(content=[TextBlock("KEEP")], model="auto"))
+    usage = cast(Any, {"inputTokens": 1, "outputTokens": 1})
+
+    run.record(
+        ResultMessage(
+            subtype="success",
+            duration_ms=1,
+            duration_api_ms=1,
+            is_error=False,
+            num_turns=1,
+            session_id="s",
+            model_usage={"qwen3-max": usage, "qwen3-coder": usage},
+        )
+    )
+
+    assert run.model == "qwen3-coder,qwen3-max"
 
 
 def _tool(description: str) -> SdkMcpTool[Any]:

@@ -1172,10 +1172,12 @@ class DroverCore:
         )
         if persisted_watchlist:
             self._ingestor.set_watchlist([entry.symbol for entry in persisted_watchlist])
-        if not self._enable_discovery:
-            await asyncio.to_thread(
-                self._store.record_fixed_watchlist, self._ingestor.watchlist_symbols(), at=now
-            )
+        await asyncio.to_thread(
+            self._store.record_startup_watchlist,
+            self._ingestor.watchlist_symbols(),
+            at=now,
+            fixed=not self._enable_discovery,
+        )
         fills = await self._ingestor.rebuild()
         if fills:
             await record_fill_triggers(self._store, fills)

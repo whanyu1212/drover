@@ -1151,7 +1151,7 @@ def test_screen_and_watchlist_history(store: StateStore) -> None:
         seed_stop_price=135.0,
     )
     entry = WatchlistEntry(symbol="US.NVDA", thesis="Breakout.", screen_score=0.9)
-    store.record_fixed_watchlist({"US.MSFT", "US.AAPL"}, at=T0)
+    store.record_startup_watchlist({"US.MSFT", "US.AAPL"}, at=T0, fixed=True)
 
     screen_id = store.record_screen(
         phase="pre_open", bootstrap=True, at=T0, universe_count=800, candidates=[candidate]
