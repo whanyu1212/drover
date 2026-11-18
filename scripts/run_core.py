@@ -14,6 +14,7 @@ import contextlib
 import logging
 import os
 import signal
+from datetime import UTC, datetime
 from pathlib import Path
 
 from drover.broker.moomoo import MoomooBroker
@@ -44,6 +45,8 @@ async def main(
     try:
         broker = MoomooBroker(HostedMcpCaller(MoomooTokenProvider()), PaperAccount(account_id))
         await broker.verify_account()
+        # Before anything writes: refuse a database that belongs to another account.
+        store.bind_account(account_id, at=datetime.now(UTC))
         ingestor = Ingestor(broker, store, watchlist, IngestionConfig())
         core = DroverCore.build(
             store=store,

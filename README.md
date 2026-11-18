@@ -93,6 +93,20 @@ uv run --env-file .env python scripts/screen_dry_run.py --account <PAPER_ACCOUNT
 uv run --env-file .env python scripts/run_core.py --account <PAPER_ACCOUNT_ID>
 ```
 
+Each state database (`--db`, default `data/drover.db`) belongs to one account. The first
+account to open it, after the broker confirms that account, is bound to it. Later runs with
+a different `--account` stop before writing, so give each account its own file, for
+example `--db data/drover-challenge.db`. The file stores a SHA-256 of the account ID, not
+the ID itself. This prevents mix-ups; it does not hide the ID, because short numeric IDs
+are easy to enumerate. Databases from before schema v8 are bound on their next run, with
+a warning if they already hold history.
+
+The core records point-in-time history for later replay: every polled quote with its
+receipt time, each order status or fill change as first seen, when each bar was first
+received closed, each screen's ranked candidates, every watchlist revision, the agent
+identity per run (model, prompt and tool hashes, SDK version), and data-quality ages on
+equity snapshots. Nothing is pruned yet.
+
 ### Read-only polling measurements
 
 Measure the current ingestion schedule before choosing execution freshness thresholds:

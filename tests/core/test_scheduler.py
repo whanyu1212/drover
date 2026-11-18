@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import sqlite3
 import time
 from collections.abc import Awaitable, Callable, Sequence
@@ -7,9 +8,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import qoder_agent_sdk
 from qoder_agent_sdk import SdkMcpTool
 
 from drover.agent.decision import SUBMIT_PLAN
+from drover.agent.decision import SYSTEM_PROMPT as DECISION_SYSTEM_PROMPT
 from drover.agent.runtime import AgentRole, AgentRun, ToolCall, drover_tool
 from drover.agent.shortlist import SUBMIT_WATCHLIST
 from drover.broker.base import BrokerApiError, BrokerAuthError, BrokerTransportError
@@ -304,6 +307,29 @@ async def test_plan_traces_to_agent_run(tmp_path: Path) -> None:
     assert order.ref == f"plan-{plan.plan_id}:1" and order.arrival_price == 141.0
 
 
+@pytest.mark.parametrize("fails", [False, True])
+async def test_run_records_agent_identity(tmp_path: Path, fails: bool) -> None:
+    """Prompt and tool hashes are recorded even when the runner fails; the model only if it ran."""
+    clock = Clock(T_OPEN_1012)
+
+    async def runner(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]) -> AgentRun:
+        if fails:
+            raise RuntimeError("agent unavailable")
+        return AgentRun(num_turns=1, model="qwen3-max")
+
+    _, store, core = _make_core(tmp_path, clock, runner)
+    await core.startup()
+    store.add_trigger(PendingTrigger(type=TriggerType.PRICE_BREAK, symbol="US.NVDA", ts=clock.now))
+
+    await core.scheduler.step_once()
+
+    [run] = store.agent_runs()
+    assert run.model == (None if fails else "qwen3-max")
+    assert run.system_prompt_sha256 == hashlib.sha256(DECISION_SYSTEM_PROMPT.encode()).hexdigest()
+    assert run.tools_sha256 is not None and len(run.tools_sha256) == 64
+    assert run.sdk_version == qoder_agent_sdk.__version__
+
+
 async def test_interrupted_run_left_incomplete(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -471,6 +497,12 @@ async def test_spent_budget_screens_without_shortlist(tmp_path: Path) -> None:
     screen_run = store.agent_runs()[0]
     assert screen_run.role == "shortlist" and screen_run.credits is None
     assert screen_run.rejected_errors[0].startswith("shortlist skipped: agent credit budget")
+    assert screen_run.tools_sha256 is not None  # recorded though the agent never ran
+    [screen] = store.screen_history()
+    assert {c.symbol for c in screen.candidates} == {sym for sym, _ in picks}
+    [revision] = store.watchlist_history()
+    assert (revision.source, revision.screen_id) == ("screen", screen.screen_id)
+    assert set(revision.symbols) == {sym for sym, _ in picks}
 
 
 async def test_startup_refuses_uncovered_calendar(tmp_path: Path) -> None:
@@ -3340,6 +3372,13 @@ async def test_fixed_watchlist_ignores_db_and_stale_watchlist_bootstraps_day2(
     await fixed_core.startup()
     assert fixed_ingestor.tradable_symbols() == ["US.NVDA"]
     assert fixed_store.pending_triggers() == []
+    seeded, fixed = fixed_store.watchlist_history()
+    assert (seeded.source, seeded.symbols) == ("screen", ("US.AMD",))
+    assert (fixed.source, fixed.symbols, fixed.updated_at) == (
+        "fixed",
+        ("US.NVDA",),
+        day2_midsession,
+    )
     fixed_store.close()
 
     # 2. With enable_discovery=True on Day 2 after 10:45 ET, stale Day-1 watchlist bootstraps.

@@ -10,6 +10,7 @@ Usage (after `spikes/moomoo_oauth.py login`):
 import argparse
 import asyncio
 import logging
+from datetime import UTC, datetime
 from pathlib import Path
 
 from drover.broker.moomoo import MoomooBroker
@@ -43,6 +44,8 @@ async def main(account_id: str, db_path: Path, watchlist: list[str], seconds: fl
     _report("before any poll", store, watchlist)
     broker = MoomooBroker(HostedMcpCaller(MoomooTokenProvider()), PaperAccount(account_id))
     await broker.verify_account()
+    # Before anything writes: refuse a database that belongs to another account.
+    store.bind_account(account_id, at=datetime.now(UTC))
     ingestor = Ingestor(broker, store, watchlist, IngestionConfig())
     fills = await ingestor.rebuild()
     logger.info("rebuild recorded %d new fills", len(fills))

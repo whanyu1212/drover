@@ -7,7 +7,9 @@ tables arrive as append-only migrations.
 Times are stored as UTC epoch microseconds and returned as UTC-aware datetimes.
 """
 
+import hashlib
 import json
+import logging
 import sqlite3
 import threading
 from collections.abc import Collection, Generator, Sequence
@@ -28,6 +30,7 @@ from drover.core.models import (
     Fill,
     LaneActivity,
     Order,
+    OrderEvent,
     OrderSide,
     OrderStatus,
     PendingTrigger,
@@ -36,14 +39,20 @@ from drover.core.models import (
     PortfolioRiskMode,
     Position,
     Quote,
+    RankedCandidate,
+    ReceivedQuote,
     RiskStateSnapshot,
+    ScreenRecord,
     SessionActivity,
     SessionReport,
     SymbolPlan,
     TriggerType,
     Urgency,
     WatchlistEntry,
+    WatchlistRevision,
 )
+
+logger = logging.getLogger(__name__)
 
 _MIGRATIONS: list[str] = [
     """
@@ -244,6 +253,65 @@ _MIGRATIONS: list[str] = [
         report_json TEXT NOT NULL
     );
     """,
+    # v8: point-in-time recording for replay. History tables are append-only; existing rows
+    # keep NULL in the new columns. account_binding holds a hash of the broker account ID.
+    """
+    CREATE TABLE quote_history (
+        quote_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        symbol TEXT NOT NULL,
+        last_price REAL NOT NULL,
+        prev_close REAL NOT NULL,
+        open REAL NOT NULL,
+        high REAL NOT NULL,
+        low REAL NOT NULL,
+        volume INTEGER NOT NULL,
+        ts_us INTEGER NOT NULL,
+        received_us INTEGER NOT NULL
+    );
+    CREATE INDEX quote_history_by_symbol ON quote_history (symbol, received_us);
+    CREATE TABLE order_events (
+        event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        order_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        status_code INTEGER NOT NULL,
+        filled_qty INTEGER NOT NULL,
+        avg_fill_price REAL,
+        broker_updated_us INTEGER NOT NULL,
+        seen_us INTEGER NOT NULL,
+        source TEXT NOT NULL
+    );
+    CREATE INDEX order_events_by_order ON order_events (order_id, event_id);
+    ALTER TABLE bars ADD COLUMN closed_received_us INTEGER;
+    ALTER TABLE agent_runs ADD COLUMN model TEXT;
+    ALTER TABLE agent_runs ADD COLUMN system_prompt_sha256 TEXT;
+    ALTER TABLE agent_runs ADD COLUMN tools_sha256 TEXT;
+    ALTER TABLE agent_runs ADD COLUMN sdk_version TEXT;
+    CREATE TABLE screen_history (
+        screen_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        phase TEXT NOT NULL,
+        bootstrap INTEGER NOT NULL,
+        at_us INTEGER NOT NULL,
+        universe_count INTEGER NOT NULL,
+        candidates_json TEXT NOT NULL
+    );
+    CREATE TABLE watchlist_history (
+        revision_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        updated_us INTEGER NOT NULL,
+        source TEXT NOT NULL,
+        screen_id INTEGER REFERENCES screen_history (screen_id),
+        symbols_json TEXT NOT NULL,
+        entries_json TEXT NOT NULL
+    );
+    ALTER TABLE equity_snapshots ADD COLUMN account_sync_age_s REAL;
+    ALTER TABLE equity_snapshots ADD COLUMN spy_quote_age_s REAL;
+    ALTER TABLE equity_snapshots ADD COLUMN max_position_quote_age_s REAL;
+    ALTER TABLE equity_snapshots ADD COLUMN missing_position_quotes INTEGER;
+    CREATE TABLE account_binding (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        account_sha256 TEXT NOT NULL,
+        bound_us INTEGER NOT NULL
+    );
+    """,
 ]
 
 STATE_SCHEMA_VERSION = len(_MIGRATIONS)
@@ -266,6 +334,19 @@ ALERT_KINDS = (
 _ALERT_KIND_SQL = ", ".join("?" * len(ALERT_KINDS))
 
 
+class AccountBindingError(RuntimeError):
+    """The state database was created for a different broker account."""
+
+
+def account_fingerprint(account_id: str) -> str:
+    """A SHA-256 of the account ID, so the ID itself is never stored.
+
+    It guards against opening the wrong file, not against disclosure: an account ID is a
+    short number, so the hash is easy to reverse by enumeration.
+    """
+    return hashlib.sha256(f"drover-account:{account_id}".encode()).hexdigest()
+
+
 def _us(moment: datetime) -> int:
     return int(moment.timestamp() * 1_000_000)
 
@@ -278,6 +359,7 @@ class StateStore:
     """Market data, account state, active SymbolPlans and audit history in one SQLite file."""
 
     def __init__(self, path: Path, *, read_only: bool = False) -> None:
+        self._path = path
         self._read_only = read_only
         self._lock = threading.RLock()
         if read_only:
@@ -322,6 +404,39 @@ class StateStore:
                     f"BEGIN;\n{script}\nPRAGMA user_version = {number};\nCOMMIT;"
                 )
 
+    def bind_account(self, account_id: str, *, at: datetime) -> None:
+        """Tie this database to one broker account, or refuse to run against another.
+
+        An unbound database (new, or created before schema v8) is bound to the first account
+        that opens it.
+
+        Raises:
+            AccountBindingError: The database is bound to a different account.
+        """
+        fingerprint = account_fingerprint(account_id)
+        with self._transaction() as db:
+            row = db.execute("SELECT account_sha256 FROM account_binding WHERE id=1").fetchone()
+            if row is not None:
+                if row["account_sha256"] != fingerprint:
+                    raise AccountBindingError(
+                        f"{self._path} belongs to account {row['account_sha256'][:12]}, "
+                        f"not {fingerprint[:12]}; pass the matching --account or another --db"
+                    )
+                return
+            db.execute("INSERT INTO account_binding VALUES (1, ?, ?)", (fingerprint, _us(at)))
+            has_history = db.execute(
+                "SELECT EXISTS (SELECT 1 FROM orders) OR EXISTS (SELECT 1 FROM equity_snapshots)"
+            ).fetchone()[0]
+        if has_history:
+            logger.warning(
+                "bound existing state database %s to account %s; it was unbound, so its "
+                "history is assumed to belong to this account",
+                self._path,
+                fingerprint[:12],
+            )
+        else:
+            logger.info("bound state database %s to account %s", self._path, fingerprint[:12])
+
     @contextmanager
     def _transaction(self) -> Generator[sqlite3.Connection]:
         with self._lock:
@@ -351,12 +466,26 @@ class StateStore:
                 ).fetchone()
                 if closed and (row is None or not row["closed"]):
                     newly_closed.append(bar)
+                # closed_received_us is when the bar was first stored closed: when a replay
+                # may first show its final values. Later re-polls never move it.
                 db.execute(
-                    """INSERT INTO bars VALUES (?,?,?,?,?,?,?,?,?)
+                    """INSERT INTO bars VALUES (?,?,?,?,?,?,?,?,?,?)
                     ON CONFLICT (symbol, interval, end_us) DO UPDATE SET
                         open=excluded.open, high=excluded.high, low=excluded.low,
-                        close=excluded.close, volume=excluded.volume, closed=excluded.closed""",
-                    (*key, bar.open, bar.high, bar.low, bar.close, bar.volume, int(closed)),
+                        close=excluded.close, volume=excluded.volume, closed=excluded.closed,
+                        closed_received_us=COALESCE(
+                            bars.closed_received_us, excluded.closed_received_us
+                        )""",
+                    (
+                        *key,
+                        bar.open,
+                        bar.high,
+                        bar.low,
+                        bar.close,
+                        bar.volume,
+                        int(closed),
+                        _us(now) if closed else None,
+                    ),
                 )
         return newly_closed
 
@@ -381,6 +510,16 @@ class StateStore:
             )
             for row in reversed(rows)
         ]
+
+    def bar_receipts(self, symbol: str, interval: BarInterval) -> dict[datetime, datetime]:
+        """When each closed bar, keyed by its end, was first stored closed."""
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT end_us, closed_received_us FROM bars WHERE symbol=? AND interval=? "
+                "AND closed_received_us IS NOT NULL",
+                (symbol, interval.value),
+            ).fetchall()
+        return {_dt(row["end_us"]): _dt(row["closed_received_us"]) for row in rows}
 
     def upsert_quotes(
         self, quotes: Sequence[Quote], *, received_at: datetime | None = None
@@ -408,7 +547,39 @@ class StateStore:
                     "INSERT OR REPLACE INTO quote_receipts VALUES (?,?)",
                     [(quote.symbol, _us(received_at)) for quote in quotes],
                 )
+                db.executemany(
+                    "INSERT INTO quote_history (symbol, last_price, prev_close, open, high, low, "
+                    "volume, ts_us, received_us) VALUES (?,?,?,?,?,?,?,?,?)",
+                    [
+                        (
+                            q.symbol,
+                            q.last_price,
+                            q.prev_close,
+                            q.open,
+                            q.high,
+                            q.low,
+                            q.volume,
+                            _us(q.ts),
+                            _us(received_at),
+                        )
+                        for q in quotes
+                    ],
+                )
                 self._save_sync_time("quotes_received", received_at)
+
+    def quote_history(self, symbol: str | None = None) -> list[ReceivedQuote]:
+        """Every quote stored with a receipt time, in the order received."""
+        query = "SELECT * FROM quote_history"
+        params: tuple[str, ...] = ()
+        if symbol is not None:
+            query += " WHERE symbol=?"
+            params = (symbol,)
+        with self._lock:
+            rows = self._db.execute(f"{query} ORDER BY quote_id", params).fetchall()
+        return [
+            ReceivedQuote(quote=_row_to_quote(row), received_at=_dt(row["received_us"]))
+            for row in rows
+        ]
 
     def quote(self, symbol: str) -> Quote | None:
         with self._lock:
@@ -454,9 +625,10 @@ class StateStore:
             self.replace_positions(positions)
             last = self.last_equity_time()
             due = equity_every is not None and (last is None or at - last >= equity_every)
-            self.save_cash(cash, at, snapshot=snapshot or bool(fills) or due)
             if complete:
+                # Saved first so a snapshot taken from this refresh records a sync age of 0.
                 self._save_sync_time(_ACCOUNT_SYNC_KEY, at)
+            self.save_cash(cash, at, snapshot=snapshot or bool(fills) or due)
             for order in orders:
                 self._db.execute(
                     "UPDATE execution_events SET resolved_us=? WHERE kind='OUTCOME_UNKNOWN' "
@@ -507,10 +679,12 @@ class StateStore:
                     "SELECT last_price FROM quotes WHERE symbol=?", (BENCHMARK_SYMBOL,)
                 ).fetchone()
                 risk = db.execute("SELECT mode FROM risk_state WHERE id=1").fetchone()
+                quality = _snapshot_quality(db, at)
                 db.execute(
                     "INSERT OR REPLACE INTO equity_snapshots "
-                    "(ts_us, total_assets, cash, market_value, spy_price, risk_mode) "
-                    "VALUES (?,?,?,?,?,?)",
+                    "(ts_us, total_assets, cash, market_value, spy_price, risk_mode, "
+                    "account_sync_age_s, spy_quote_age_s, max_position_quote_age_s, "
+                    "missing_position_quotes) VALUES (?,?,?,?,?,?,?,?,?,?)",
                     (
                         _us(at),
                         cash.total_assets,
@@ -518,6 +692,7 @@ class StateStore:
                         cash.market_value,
                         spy["last_price"] if spy is not None else None,
                         risk["mode"] if risk is not None else None,
+                        *quality,
                     ),
                 )
 
@@ -563,9 +738,15 @@ class StateStore:
             )
             for order in orders:
                 row = db.execute(
-                    "SELECT filled_qty, avg_fill_price FROM orders WHERE order_id=?",
+                    "SELECT status, filled_qty, avg_fill_price FROM orders WHERE order_id=?",
                     (order.order_id,),
                 ).fetchone()
+                if (
+                    row is None
+                    or row["status"] != order.status.value
+                    or row["filled_qty"] != order.filled_qty
+                ):
+                    _insert_order_event(db, order, seen_at=synced_at, source="sync")
                 old_qty = row["filled_qty"] if row else 0
                 old_avg = row["avg_fill_price"] if row and row["avg_fill_price"] else 0.0
                 fill = _new_fill(order, old_qty, old_avg)
@@ -598,10 +779,13 @@ class StateStore:
     def record_submitted_order(self, order: Order) -> None:
         """Record a newly placed order immediately so convergence sees it before the next sync."""
         with self._transaction() as db:
-            db.execute(
+            inserted = db.execute(
                 f"INSERT OR IGNORE INTO orders ({_ORDER_COLUMNS}) VALUES ({_ORDER_PLACEHOLDERS})",
                 _order_tuple(order),
-            )
+            ).rowcount
+            # A sync that already stored the order also recorded its first state.
+            if inserted:
+                _insert_order_event(db, order, seen_at=order.updated_at, source="submitted")
 
     def set_arrival_price(self, ref: str, price: float) -> bool:
         """Fill in the arrival price of an order first seen through a broker sync.
@@ -635,6 +819,29 @@ class StateStore:
         with self._lock:
             rows = self._db.execute(query, params).fetchall()
         return [_row_to_order(row) for row in rows]
+
+    def order_events(self, order_id: str | None = None) -> list[OrderEvent]:
+        """Each order state as first seen, oldest first."""
+        query = "SELECT * FROM order_events"
+        params: tuple[str, ...] = ()
+        if order_id is not None:
+            query += " WHERE order_id=?"
+            params = (order_id,)
+        with self._lock:
+            rows = self._db.execute(f"{query} ORDER BY event_id", params).fetchall()
+        return [
+            OrderEvent(
+                order_id=row["order_id"],
+                status=OrderStatus(row["status"]),
+                status_code=row["status_code"],
+                filled_qty=row["filled_qty"],
+                avg_fill_price=row["avg_fill_price"],
+                broker_updated_at=_dt(row["broker_updated_us"]),
+                seen_at=_dt(row["seen_us"]),
+                source=cast(Literal["submitted", "sync"], row["source"]),
+            )
+            for row in rows
+        ]
 
     def _save_sync_time(self, key: str, at: datetime) -> None:
         with self._transaction() as db:
@@ -692,9 +899,22 @@ class StateStore:
 
     # Watchlist
 
-    def replace_watchlist(self, entries: Sequence[WatchlistEntry], *, updated_at: datetime) -> None:
+    def replace_watchlist(
+        self,
+        entries: Sequence[WatchlistEntry],
+        *,
+        updated_at: datetime,
+        screen_id: int | None = None,
+    ) -> None:
+        """Replace the active watchlist and append it to `watchlist_history`.
+
+        `screen_id` names the `screen_history` pass that produced it, when there was one.
+        """
         stamp = _us(updated_at)
         with self._transaction() as db:
+            _insert_watchlist_revision(
+                db, stamp, "screen", screen_id, [e.symbol for e in entries], entries
+            )
             db.execute("DELETE FROM watchlist")
             db.executemany(
                 "INSERT INTO watchlist VALUES (?,?,?,?,?,?)",
@@ -723,6 +943,76 @@ class StateStore:
                 watch_levels=_decode_floats(row["watch_levels_json"]),
                 stop_price=row["stop_price"],
                 screen_score=row["screen_score"],
+            )
+            for row in rows
+        ]
+
+    def record_fixed_watchlist(self, symbols: Collection[str], *, at: datetime) -> None:
+        """Record the operator's fixed watchlist, which never enters the `watchlist` table."""
+        with self._transaction() as db:
+            _insert_watchlist_revision(db, _us(at), "fixed", None, sorted(symbols), ())
+
+    def watchlist_history(self) -> list[WatchlistRevision]:
+        """Every watchlist revision, oldest first."""
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM watchlist_history ORDER BY revision_id"
+            ).fetchall()
+        return [
+            WatchlistRevision(
+                revision_id=row["revision_id"],
+                updated_at=_dt(row["updated_us"]),
+                source=cast(Literal["screen", "fixed"], row["source"]),
+                screen_id=row["screen_id"],
+                symbols=_decode_strings(row["symbols_json"]),
+                entries=tuple(
+                    WatchlistEntry.model_validate(entry)
+                    for entry in json.loads(row["entries_json"])
+                ),
+            )
+            for row in rows
+        ]
+
+    def record_screen(
+        self,
+        *,
+        phase: Literal["pre_open", "post_open"],
+        bootstrap: bool,
+        at: datetime,
+        universe_count: int,
+        candidates: Sequence[RankedCandidate],
+    ) -> int:
+        """Append one screen pass with its ranked candidates; return its `screen_id`."""
+        with self._transaction() as db:
+            cursor = db.execute(
+                "INSERT INTO screen_history (phase, bootstrap, at_us, universe_count, "
+                "candidates_json) VALUES (?,?,?,?,?)",
+                (
+                    phase,
+                    int(bootstrap),
+                    _us(at),
+                    universe_count,
+                    json.dumps([c.model_dump(mode="json") for c in candidates]),
+                ),
+            )
+            if cursor.lastrowid is None:
+                raise RuntimeError("sqlite INSERT INTO screen_history returned no lastrowid")
+            return cursor.lastrowid
+
+    def screen_history(self) -> list[ScreenRecord]:
+        """Every recorded screen pass, oldest first."""
+        with self._lock:
+            rows = self._db.execute("SELECT * FROM screen_history ORDER BY screen_id").fetchall()
+        return [
+            ScreenRecord(
+                screen_id=row["screen_id"],
+                phase=cast(Literal["pre_open", "post_open"], row["phase"]),
+                bootstrap=bool(row["bootstrap"]),
+                at=_dt(row["at_us"]),
+                universe_count=row["universe_count"],
+                candidates=tuple(
+                    RankedCandidate.model_validate(c) for c in json.loads(row["candidates_json"])
+                ),
             )
             for row in rows
         ]
@@ -938,8 +1228,9 @@ class StateStore:
                 """INSERT INTO agent_runs (
                     lane, role, symbols_json, prompt, tool_calls_json,
                     accepted_count, rejected_json, num_turns, credits,
-                    duration_s, timed_out, started_us, completed
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    duration_s, timed_out, started_us, completed,
+                    model, system_prompt_sha256, tools_sha256, sdk_version
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     record.lane,
                     record.role,
@@ -954,6 +1245,10 @@ class StateStore:
                     int(record.timed_out),
                     _us(record.started_at),
                     int(record.completed),
+                    record.model,
+                    record.system_prompt_sha256,
+                    record.tools_sha256,
+                    record.sdk_version,
                 ),
             )
             run_id = cursor.lastrowid
@@ -1078,6 +1373,10 @@ class StateStore:
                 timed_out=bool(row["timed_out"]),
                 started_at=_dt(row["started_us"]),
                 completed=bool(row["completed"]),
+                model=row["model"],
+                system_prompt_sha256=row["system_prompt_sha256"],
+                tools_sha256=row["tools_sha256"],
+                sdk_version=row["sdk_version"],
             )
             for row in rows
         ]
@@ -1339,6 +1638,10 @@ def _row_to_equity(row: sqlite3.Row) -> EquitySnapshot:
         market_value=row["market_value"],
         spy_price=row["spy_price"],
         risk_mode=PortfolioRiskMode(row["risk_mode"]) if row["risk_mode"] else None,
+        account_sync_age_s=row["account_sync_age_s"],
+        spy_quote_age_s=row["spy_quote_age_s"],
+        max_position_quote_age_s=row["max_position_quote_age_s"],
+        missing_position_quotes=row["missing_position_quotes"],
     )
 
 
@@ -1428,6 +1731,79 @@ def _order_tuple(order: Order) -> tuple[Any, ...]:
         _us(order.created_at),
         _us(order.updated_at),
         order.arrival_price,
+    )
+
+
+def _insert_order_event(
+    db: sqlite3.Connection,
+    order: Order,
+    *,
+    seen_at: datetime,
+    source: Literal["submitted", "sync"],
+) -> None:
+    db.execute(
+        "INSERT INTO order_events (order_id, status, status_code, filled_qty, avg_fill_price, "
+        "broker_updated_us, seen_us, source) VALUES (?,?,?,?,?,?,?,?)",
+        (
+            order.order_id,
+            order.status.value,
+            order.status_code,
+            order.filled_qty,
+            order.avg_fill_price,
+            _us(order.updated_at),
+            _us(seen_at),
+            source,
+        ),
+    )
+
+
+def _insert_watchlist_revision(
+    db: sqlite3.Connection,
+    stamp: int,
+    source: Literal["screen", "fixed"],
+    screen_id: int | None,
+    symbols: Sequence[str],
+    entries: Sequence[WatchlistEntry],
+) -> None:
+    db.execute(
+        "INSERT INTO watchlist_history (updated_us, source, screen_id, symbols_json, "
+        "entries_json) VALUES (?,?,?,?,?)",
+        (
+            stamp,
+            source,
+            screen_id,
+            json.dumps(list(symbols)),
+            json.dumps([e.model_dump(mode="json") for e in entries]),
+        ),
+    )
+
+
+def _snapshot_quality(
+    db: sqlite3.Connection, at: datetime
+) -> tuple[float | None, float | None, float | None, int]:
+    """Account sync age, SPY quote age, oldest held-position quote age, held symbols unquoted.
+
+    Ages are seconds from receipt to `at`, matching the trading-side freshness gate.
+    """
+    stamp = _us(at)
+
+    def age(received_us: int | None) -> float | None:
+        return (stamp - received_us) / 1_000_000 if received_us is not None else None
+
+    sync = db.execute("SELECT ts_us FROM sync_state WHERE key=?", (_ACCOUNT_SYNC_KEY,)).fetchone()
+    spy = db.execute(
+        "SELECT received_us FROM quote_receipts WHERE symbol=?", (BENCHMARK_SYMBOL,)
+    ).fetchone()
+    held = db.execute(
+        "SELECT r.received_us FROM positions p "
+        "LEFT JOIN quote_receipts r ON r.symbol = p.symbol WHERE p.qty != 0"
+    ).fetchall()
+    received = [row["received_us"] for row in held if row["received_us"] is not None]
+    return (
+        age(sync["ts_us"] if sync is not None else None),
+        age(spy["received_us"] if spy is not None else None),
+        age(min(received)) if received else None,
+        len(held) - len(received),
     )
 
 

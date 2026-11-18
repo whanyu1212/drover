@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator, Mapping
 from typing import Any, ClassVar
 
 import pytest
+import qoder_agent_sdk
 from qoder_agent_sdk import (
     AssistantMessage,
     PermissionResultAllow,
@@ -22,6 +23,7 @@ from drover.agent.runtime import (
     AgentRole,
     AgentRun,
     PermissionGate,
+    agent_identity,
     drover_tool,
 )
 
@@ -81,6 +83,30 @@ def test_run_records_result() -> None:
     )
 
     assert (run.final_text, run.num_turns, run.credits) == ("KEEP", 1, 0.056)
+    assert run.model == "auto"
+
+
+def _tool(description: str) -> SdkMcpTool[Any]:
+    async def handler(args: dict[str, Any]) -> dict[str, Any]:
+        return {}
+
+    return SdkMcpTool("get_market_context", description, {"type": "object"}, handler)
+
+
+def test_identity_tracks_prompt_and_tools() -> None:
+    """Equal inputs hash equally; any change to the prompt or a tool definition shows."""
+    base = agent_identity(ROLE, [_tool("Read quotes.")])
+
+    assert base == agent_identity(ROLE, [_tool("Read quotes.")])
+    assert base.sdk_version == qoder_agent_sdk.__version__
+    reworded = agent_identity(ROLE, [_tool("Read quotes and bars.")])
+    assert reworded.tools_sha256 != base.tools_sha256
+    assert reworded.system_prompt_sha256 == base.system_prompt_sha256
+    reprompted = agent_identity(
+        dataclasses.replace(ROLE, system_prompt="other"), [_tool("Read quotes.")]
+    )
+    assert reprompted.system_prompt_sha256 != base.system_prompt_sha256
+    assert reprompted.tools_sha256 == base.tools_sha256
 
 
 async def test_callback_denies_off_list() -> None:

@@ -21,13 +21,14 @@ from drover.core.models import (
     PortfolioRiskMode,
     Position,
     Quote,
+    RankedCandidate,
     RiskStateSnapshot,
     SessionReport,
     TriggerType,
     Urgency,
     WatchlistEntry,
 )
-from drover.core.store import STATE_SCHEMA_VERSION, StateStore
+from drover.core.store import STATE_SCHEMA_VERSION, AccountBindingError, StateStore
 
 T0 = datetime(2026, 11, 16, 15, 0, tzinfo=UTC)
 
@@ -227,6 +228,19 @@ _DROP_V6_COLUMNS = (
 )
 _DROP_V6_RUN_COLUMN = "ALTER TABLE agent_runs DROP COLUMN completed; "
 _DROP_V7 = "DROP TABLE session_reports; "
+_DROP_V8 = (
+    "DROP TABLE quote_history; DROP TABLE order_events; DROP TABLE screen_history; "
+    "DROP TABLE watchlist_history; DROP TABLE account_binding; "
+    "ALTER TABLE bars DROP COLUMN closed_received_us; "
+    "ALTER TABLE agent_runs DROP COLUMN model; "
+    "ALTER TABLE agent_runs DROP COLUMN system_prompt_sha256; "
+    "ALTER TABLE agent_runs DROP COLUMN tools_sha256; "
+    "ALTER TABLE agent_runs DROP COLUMN sdk_version; "
+    "ALTER TABLE equity_snapshots DROP COLUMN account_sync_age_s; "
+    "ALTER TABLE equity_snapshots DROP COLUMN spy_quote_age_s; "
+    "ALTER TABLE equity_snapshots DROP COLUMN max_position_quote_age_s; "
+    "ALTER TABLE equity_snapshots DROP COLUMN missing_position_quotes; "
+)
 
 
 def test_upgrades_older_schema(db_path: Path) -> None:
@@ -249,6 +263,16 @@ def test_upgrades_older_schema(db_path: Path) -> None:
         DROP TABLE triggers;
         DROP TABLE agent_runs;
         DROP TABLE session_reports;
+        DROP TABLE quote_history;
+        DROP TABLE order_events;
+        DROP TABLE screen_history;
+        DROP TABLE watchlist_history;
+        DROP TABLE account_binding;
+        ALTER TABLE bars DROP COLUMN closed_received_us;
+        ALTER TABLE equity_snapshots DROP COLUMN account_sync_age_s;
+        ALTER TABLE equity_snapshots DROP COLUMN spy_quote_age_s;
+        ALTER TABLE equity_snapshots DROP COLUMN max_position_quote_age_s;
+        ALTER TABLE equity_snapshots DROP COLUMN missing_position_quotes;
         ALTER TABLE orders DROP COLUMN arrival_price;
         ALTER TABLE equity_snapshots DROP COLUMN spy_price;
         ALTER TABLE equity_snapshots DROP COLUMN risk_mode;
@@ -289,6 +313,7 @@ def test_upgrades_halt_timestamp(db_path: Path, mode: PortfolioRiskMode) -> None
             + _DROP_V6_COLUMNS
             + _DROP_V6_RUN_COLUMN
             + _DROP_V7
+            + _DROP_V8
             + "PRAGMA user_version = 3;"
         )
 
@@ -779,7 +804,11 @@ def test_upgrades_v5_keeping_data(db_path: Path) -> None:
     store.close()
     with sqlite3.connect(db_path) as raw:
         raw.executescript(
-            _DROP_V6_COLUMNS + _DROP_V6_RUN_COLUMN + _DROP_V7 + "PRAGMA user_version = 5;"
+            _DROP_V6_COLUMNS
+            + _DROP_V6_RUN_COLUMN
+            + _DROP_V7
+            + _DROP_V8
+            + "PRAGMA user_version = 5;"
         )
 
     upgraded = StateStore(db_path)
@@ -944,3 +973,234 @@ def test_session_report_round_trip_replaces(store: StateStore) -> None:
     saved = store.session_report(T0.date())
     assert saved is not None and saved.agent_credits == 2.0
     assert store.session_report(T0.date() - timedelta(days=1)) is None
+
+
+def _quote(symbol: str, price: float, ts: datetime = T0) -> Quote:
+    return Quote(
+        symbol=symbol,
+        last_price=price,
+        prev_close=price,
+        open=price,
+        high=price,
+        low=price,
+        volume=1,
+        ts=ts,
+    )
+
+
+def _cash(total: float = 1e6) -> CashBalance:
+    return CashBalance(cash=total, buying_power=total, total_assets=total, market_value=0)
+
+
+def test_upgrades_v7_keeping_data(db_path: Path) -> None:
+    """A v7 file keeps its rows through v8; new columns start NULL and it starts unbound."""
+    store = StateStore(db_path)
+    store.upsert_bars([_bar(T0)], T0)
+    store.record_submitted_order(_order())
+    store.save_cash(_cash(), T0, snapshot=True)
+    store.record_agent_run(
+        AgentRunRecord(
+            lane=2, role="decision", prompt="p", accepted_count=0, duration_s=1.0, started_at=T0
+        )
+    )
+    store.close()
+    with sqlite3.connect(db_path) as raw:
+        raw.executescript(_DROP_V8 + "PRAGMA user_version = 7;")
+
+    upgraded = StateStore(db_path)
+
+    assert upgraded.schema_version == STATE_SCHEMA_VERSION
+    assert [b.end for b in upgraded.bars("US.AAPL", BarInterval.M15, 5)] == [T0]
+    assert upgraded.bar_receipts("US.AAPL", BarInterval.M15) == {}
+    assert [o.order_id for o in upgraded.orders()] == ["1"]
+    assert upgraded.order_events() == []
+    [equity] = upgraded.dashboard_state().equity
+    assert (equity.total_assets, equity.account_sync_age_s, equity.missing_position_quotes) == (
+        1e6,
+        None,
+        None,
+    )
+    [run] = upgraded.agent_runs()
+    assert (run.model, run.tools_sha256) == (None, None)
+    upgraded.bind_account("5817449", at=T0)  # an unbound file binds to its first account
+
+
+def test_account_binding_refuses_other_account(db_path: Path) -> None:
+    store = StateStore(db_path)
+    store.bind_account("5817449", at=T0)
+    store.close()
+
+    reopened = StateStore(db_path)
+    reopened.bind_account("5817449", at=T0 + timedelta(days=1))
+    with pytest.raises(AccountBindingError, match="belongs to account") as refused:
+        reopened.bind_account("5829921", at=T0 + timedelta(days=1))
+    reopened.close()
+
+    assert "5817449" not in str(refused.value) and "5829921" not in str(refused.value)
+    assert b"5817449" not in db_path.read_bytes()
+
+
+def test_quote_history_keeps_every_receipt(store: StateStore) -> None:
+    """Two writers receiving the same symbol at the same instant both keep their row."""
+    later = T0 + timedelta(seconds=5)
+    store.upsert_quotes([_quote("US.AAPL", 100.0), _quote("US.SPY", 600.0)], received_at=T0)
+    store.upsert_quotes([_quote("US.AAPL", 100.5)], received_at=T0)
+    store.upsert_quotes([_quote("US.AAPL", 101.0, later)], received_at=later)
+    store.upsert_quotes([_quote("US.AAPL", 99.0)])  # no receipt time: current state only
+
+    history = store.quote_history("US.AAPL")
+
+    assert [(h.quote.last_price, h.received_at) for h in history] == [
+        (100.0, T0),
+        (100.5, T0),
+        (101.0, later),
+    ]
+    assert history[-1].quote.ts == later
+    assert len(store.quote_history()) == 4
+
+
+def test_bar_receipt_is_first_closed_time(store: StateStore) -> None:
+    """A re-polled closed bar keeps the time it first arrived closed, even if revised."""
+    end = T0 + timedelta(minutes=15)
+    store.upsert_bars([_bar(end, close=100.0)], T0)  # still forming
+    assert store.bar_receipts("US.AAPL", BarInterval.M15) == {}
+
+    first_closed = end + timedelta(seconds=5)
+    store.upsert_bars([_bar(end, close=100.2)], first_closed)
+    store.upsert_bars([_bar(end, close=100.4)], end + timedelta(minutes=15))
+
+    assert store.bar_receipts("US.AAPL", BarInterval.M15) == {end: first_closed}
+    assert store.bars("US.AAPL", BarInterval.M15, 1)[0].close == 100.4
+
+
+def test_order_events_record_each_change(store: StateStore) -> None:
+    """A new state is logged when status or filled quantity changes, each on its own."""
+    later = T0 + timedelta(seconds=15)
+
+    def partial(qty: int) -> Order:
+        return _order(
+            status=OrderStatus.PARTIALLY_FILLED,
+            filled_qty=qty,
+            avg_fill_price=101.0,
+            updated_at=later,
+        )
+
+    store.record_submitted_order(_order())
+    store.apply_orders([_order()], synced_at=T0 + timedelta(seconds=1))  # unchanged
+    store.apply_orders([partial(4)], synced_at=later)
+    store.apply_orders([partial(4)], synced_at=later + timedelta(seconds=15))  # unchanged
+    store.apply_orders([partial(7)], synced_at=later + timedelta(seconds=30))  # quantity only
+    cancelled = _order(
+        status=OrderStatus.CANCELLED, filled_qty=7, avg_fill_price=101.0, updated_at=later
+    )
+    store.apply_orders([cancelled], synced_at=later + timedelta(seconds=45))  # status only
+
+    events = store.order_events("1")
+
+    assert [(e.source, e.status, e.filled_qty, e.seen_at) for e in events] == [
+        ("submitted", OrderStatus.SUBMITTED, 0, T0),
+        ("sync", OrderStatus.PARTIALLY_FILLED, 4, later),
+        ("sync", OrderStatus.PARTIALLY_FILLED, 7, later + timedelta(seconds=30)),
+        ("sync", OrderStatus.CANCELLED, 7, later + timedelta(seconds=45)),
+    ]
+
+
+def test_order_seen_by_sync_first_has_no_submitted_event(store: StateStore) -> None:
+    """A sync that beat the placement record already logged the order's first state."""
+    store.apply_orders([_order()], synced_at=T0)
+    store.record_submitted_order(_order())
+
+    assert [e.source for e in store.order_events()] == ["sync"]
+
+
+@pytest.mark.parametrize(("complete", "sync_age"), [(True, 0.0), (False, 30.0)])
+def test_equity_snapshot_data_quality(store: StateStore, complete: bool, sync_age: float) -> None:
+    """Ages are from receipt; a partial refresh does not count as an account sync."""
+    store.publish_account([], [], _cash(), at=T0)
+    store.upsert_quotes([_quote("US.SPY", 600.0), _quote("US.AAPL", 100.0)], received_at=T0)
+    held = [
+        Position(symbol="US.AAPL", qty=5, avg_cost=100, market_value=500),
+        Position(symbol="US.MSFT", qty=2, avg_cost=400, market_value=800),
+    ]
+    at = T0 + timedelta(seconds=30)
+
+    store.publish_account([], held, _cash(), at=at, snapshot=True, complete=complete)
+
+    equity = store.dashboard_state().equity[0]
+    assert equity.at == at
+    assert (
+        equity.account_sync_age_s,
+        equity.spy_quote_age_s,
+        equity.max_position_quote_age_s,
+        equity.missing_position_quotes,
+    ) == (sync_age, 30.0, 30.0, 1)
+
+
+def test_screen_and_watchlist_history(store: StateStore) -> None:
+    candidate = RankedCandidate(
+        symbol="US.NVDA",
+        last_price=140.0,
+        move_pct=2.0,
+        change_20d_pct=5.0,
+        rvol=1.5,
+        range_pct=3.0,
+        avg_turnover_20d=1e9,
+        market_cap=3e12,
+        screen_score=0.9,
+        seed_watch_levels=(145.0,),
+        seed_stop_price=135.0,
+    )
+    entry = WatchlistEntry(symbol="US.NVDA", thesis="Breakout.", screen_score=0.9)
+    store.record_fixed_watchlist({"US.MSFT", "US.AAPL"}, at=T0)
+
+    screen_id = store.record_screen(
+        phase="pre_open", bootstrap=True, at=T0, universe_count=800, candidates=[candidate]
+    )
+    store.replace_watchlist([entry], updated_at=T0 + timedelta(minutes=1), screen_id=screen_id)
+
+    [screen] = store.screen_history()
+    assert (screen.screen_id, screen.phase, screen.bootstrap, screen.universe_count) == (
+        screen_id,
+        "pre_open",
+        True,
+        800,
+    )
+    assert screen.candidates == (candidate,)
+    fixed, screened = store.watchlist_history()
+    assert (fixed.source, fixed.symbols, fixed.entries, fixed.screen_id) == (
+        "fixed",
+        ("US.AAPL", "US.MSFT"),
+        (),
+        None,
+    )
+    assert (screened.source, screened.screen_id, screened.entries) == (
+        "screen",
+        screen_id,
+        (entry,),
+    )
+    assert screened.updated_at == T0 + timedelta(minutes=1)
+
+
+def test_agent_identity_round_trip(store: StateStore) -> None:
+    store.record_agent_run(
+        AgentRunRecord(
+            lane=1,
+            role="decision",
+            prompt="p",
+            accepted_count=0,
+            duration_s=1.0,
+            started_at=T0,
+            model="qwen3-max",
+            system_prompt_sha256="a" * 64,
+            tools_sha256="b" * 64,
+            sdk_version="1.0.17",
+        )
+    )
+
+    [run] = store.agent_runs()
+    assert (run.model, run.system_prompt_sha256, run.tools_sha256, run.sdk_version) == (
+        "qwen3-max",
+        "a" * 64,
+        "b" * 64,
+        "1.0.17",
+    )

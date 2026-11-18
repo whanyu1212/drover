@@ -18,7 +18,7 @@ from drover.agent.decision import (
     decision_role,
     submit_plan_tool,
 )
-from drover.agent.runtime import AgentRole, AgentRun, run_agent
+from drover.agent.runtime import AgentRole, AgentRun, agent_identity, run_agent
 from drover.agent.tools import ContextToolbox
 from drover.broker.base import BrokerAdapter, BrokerAuthError, BrokerError
 from drover.core import market_calendar
@@ -861,6 +861,7 @@ class ThreeLaneScheduler:
         accepted: list[PlanUpdate] = []
         rejected: list[str] = []
         tools = [*self._toolbox.read_tools(), submit_plan_tool(accepted, rejected)]
+        identity = agent_identity(role, tools)
         started_at = self._clock()
         try:
             run = await self._decision_runner(role, prompt, tools)
@@ -877,12 +878,13 @@ class ThreeLaneScheduler:
             return (
                 [],
                 [f"decision runner error: {type(exc).__name__}: {exc}"],
-                AgentRun(duration_s=duration),
+                AgentRun(duration_s=duration, identity=identity),
                 started_at,
                 True,
             )
         self._consecutive_failures = 0
         self._retry_not_before = None
+        run.identity = identity
         return accepted, rejected, run, started_at, False
 
     async def _apply_updates(
@@ -1013,6 +1015,10 @@ class ThreeLaneScheduler:
             timed_out=run.timed_out,
             started_at=started_at,
             completed=completed,
+            model=run.model,
+            system_prompt_sha256=run.identity.system_prompt_sha256 if run.identity else None,
+            tools_sha256=run.identity.tools_sha256 if run.identity else None,
+            sdk_version=run.identity.sdk_version if run.identity else None,
         )
         return await asyncio.to_thread(
             self._store.record_agent_run, record, consumed_trigger_ids=consumed_ids
@@ -1166,6 +1172,10 @@ class DroverCore:
         )
         if persisted_watchlist:
             self._ingestor.set_watchlist([entry.symbol for entry in persisted_watchlist])
+        if not self._enable_discovery:
+            await asyncio.to_thread(
+                self._store.record_fixed_watchlist, self._ingestor.watchlist_symbols(), at=now
+            )
         fills = await self._ingestor.rebuild()
         if fills:
             await record_fill_triggers(self._store, fills)
