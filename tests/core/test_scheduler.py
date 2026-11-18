@@ -32,6 +32,7 @@ from drover.core.models import (
     PlanUpdate,
     PortfolioRiskMode,
     Quote,
+    RiskStateSnapshot,
     ScreenedStock,
     SectorMover,
     TriggerType,
@@ -517,6 +518,55 @@ async def test_startup_refuses_uncovered_calendar(tmp_path: Path) -> None:
     with pytest.raises(UnsupportedCalendarDateError, match="2029-01-14"):
         await core.startup()
     runtime = store.dashboard_state().runtime
+    assert runtime is not None and runtime.status == "failed"
+
+
+@pytest.mark.parametrize(
+    ("mode", "day_start", "reset_day_start"),
+    [
+        (PortfolioRiskMode.HALTED, 1_040_000.0, 1_000_000.0),
+        (PortfolioRiskMode.DEFENSIVE, 1_025_000.0, 1_000_000.0),
+        (PortfolioRiskMode.NORMAL, 1_005_000.0, 1_005_000.0),  # left alone, not re-anchored
+    ],
+)
+async def test_reset_risk_at_startup(
+    tmp_path: Path, mode: PortfolioRiskMode, day_start: float, reset_day_start: float
+) -> None:
+    """An owner reset clears today's mode and measures the day from current equity."""
+    clock = Clock(T_OPEN_1012)
+    _, store, core = _make_core(tmp_path, clock, _noop_runner)
+    earlier = clock.now - timedelta(minutes=10)
+    store.save_risk_state(
+        RiskStateSnapshot(
+            mode=mode,
+            day_start_equity=day_start,
+            session_peak_equity=day_start,
+            updated_at=earlier,
+            halted_at=earlier if mode is PortfolioRiskMode.HALTED else None,
+        )
+    )
+
+    await core.startup(reset_risk=True)
+    await core.step()
+
+    risk = store.risk_state()
+    assert risk is not None
+    assert (risk.mode, risk.day_start_equity) == (PortfolioRiskMode.NORMAL, reset_day_start)
+
+
+async def test_reset_risk_refuses_kill_switch(tmp_path: Path) -> None:
+    kill = tmp_path / "KILL"
+    kill.touch()
+    clock = Clock(T_OPEN_1012)
+    _, store, core = _make_core(
+        tmp_path, clock, _noop_runner, risk_config=RiskConfig(kill_switch_path=kill)
+    )
+
+    with pytest.raises(RuntimeError, match="remove the kill switch file"):
+        await core.startup(reset_risk=True)
+
+    risk, runtime = store.risk_state(), store.dashboard_state().runtime
+    assert risk is not None and risk.mode is PortfolioRiskMode.HALTED
     assert runtime is not None and runtime.status == "failed"
 
 

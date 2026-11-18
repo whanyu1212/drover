@@ -1153,17 +1153,25 @@ class DroverCore:
     def scheduler(self) -> ThreeLaneScheduler:
         return self._scheduler
 
-    async def startup(self) -> list[Any]:
+    async def startup(self, *, reset_risk: bool = False) -> list[Any]:
+        """Rebuild state from the broker and mark the runtime running.
+
+        Args:
+            reset_risk: clear today's DEFENSIVE or HALTED mode after the rebuild (owner reset).
+
+        Raises:
+            RuntimeError: `reset_risk` is set while the kill switch file exists.
+        """
         await asyncio.to_thread(self._store.start_runtime, uuid4().hex, self._clock())
         try:
-            fills = await self._startup()
+            fills = await self._startup(reset_risk=reset_risk)
         except BaseException:
             await asyncio.to_thread(self._store.runtime_status, "failed", self._clock())
             raise
         await asyncio.to_thread(self._store.runtime_status, "running", self._clock())
         return fills
 
-    async def _startup(self) -> list[Any]:
+    async def _startup(self, *, reset_risk: bool) -> list[Any]:
         """Rebuild broker state into SQLite, initialize risk mode and prime news baselines."""
         now = self._clock()
         market_calendar.ensure_coverage(now.astimezone(NEW_YORK).date())
@@ -1183,6 +1191,8 @@ class DroverCore:
         if fills:
             await record_fill_triggers(self._store, fills)
         await asyncio.to_thread(self._risk.update_risk_mode, at=now)
+        if reset_risk:
+            await asyncio.to_thread(self._reset_risk_mode, now)
         tradable = self._ingestor.tradable_symbols()
         await self._detector.prime_quotes(await asyncio.to_thread(self._store.quotes), tradable)
         await self._detector.prime_news(tradable, at=now)
@@ -1212,6 +1222,28 @@ class DroverCore:
                     )
         await self._maybe_heartbeat(now)
         return fills
+
+    def _reset_risk_mode(self, at: datetime) -> None:
+        """Return to NORMAL and measure the rest of the day from current equity.
+
+        Runs after the rebuild, so equity is marked from fresh broker state. Plans the halt set
+        to EXIT stay in force; the agents must re-enter.
+        """
+        if self._risk.kill_switch_tripped():
+            raise RuntimeError(
+                f"remove the kill switch file {self._risk.config.kill_switch_path} "
+                "before resetting the risk mode"
+            )
+        prior = self._store.risk_state()
+        if prior is None or prior.mode is PortfolioRiskMode.NORMAL:
+            logger.info("risk mode is already NORMAL; nothing to reset")
+            return
+        reset = self._risk.reset_risk_mode(at=at)
+        logger.warning(
+            "owner reset from %s to NORMAL; the day is now measured from equity %.2f",
+            prior.mode.value,
+            reset.day_start_equity,
+        )
 
     async def step(self) -> None:
         """Execute one deterministic poll -> Lane 0 -> triggers -> session -> scheduler cycle."""
