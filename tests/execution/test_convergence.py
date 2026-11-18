@@ -167,6 +167,26 @@ async def test_waits_for_cancel_confirmation(
     )
 
 
+async def test_placement_event_stamped_at_broker_ack(tmp_path: Path, clock: Clock) -> None:
+    """The submitted order event carries the acknowledgement time, not the pass's start."""
+
+    class SlowBroker(FakeBroker):
+        async def place_limit_order(self, request: OrderRequest) -> str:
+            clock.now += timedelta(seconds=2)
+            return await super().place_limit_order(request)
+
+    broker = SlowBroker(cash=1_000_000.0, clock=clock)
+    _, store, risk, executor, _ = await _environment(broker, tmp_path, clock)
+    started = clock.now
+    risk.evaluate_plan(_target(), tradable_symbols={"US.NVDA"}, at=started)
+
+    [placed], _ = await executor.converge(at=started)
+
+    assert placed.order_id is not None
+    [event] = store.order_events(placed.order_id)
+    assert (event.source, event.seen_at) == ("submitted", started + timedelta(seconds=2))
+
+
 async def test_rejection_keeps_ingestion_running(tmp_path: Path, clock: Clock) -> None:
     class RejectingBroker(FakeBroker):
         async def place_limit_order(self, request: OrderRequest) -> str:

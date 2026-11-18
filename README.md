@@ -102,10 +102,11 @@ are easy to enumerate. Databases from before schema v8 are bound on their next r
 a warning if they already hold history.
 
 The core records point-in-time history for later replay: every polled quote with its
-receipt time, each order status or fill change as first seen, when each bar was first
-received closed, each screen's ranked candidates, every watchlist revision, the agent
-identity per run (model, prompt and tool hashes, SDK version), and data-quality ages on
-equity snapshots. Nothing is pruned yet.
+receipt time, each order status or fill change as first seen, every version of each bar
+(forming and closed) as received, each screen's ranked candidates, every watchlist
+revision including the one in force at startup, the agent identity per run (model,
+prompt and tool hashes, SDK version), and data-quality ages on equity snapshots. Nothing
+is pruned yet.
 
 ### Read-only polling measurements
 

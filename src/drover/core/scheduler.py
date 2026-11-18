@@ -813,7 +813,7 @@ class ThreeLaneScheduler:
         self._last_daily_refresh[symbol] = at
         if not fetched:
             return cached
-        await asyncio.to_thread(self._store.upsert_bars, fetched, at)
+        await asyncio.to_thread(self._store.upsert_bars, fetched, self._clock())
         return await asyncio.to_thread(
             self._store.bars, symbol, BarInterval.DAY, _CONTEXT_DAILY_BARS
         )
@@ -1177,6 +1177,7 @@ class DroverCore:
             self._ingestor.watchlist_symbols(),
             at=now,
             fixed=not self._enable_discovery,
+            entries=persisted_watchlist,
         )
         fills = await self._ingestor.rebuild()
         if fills:

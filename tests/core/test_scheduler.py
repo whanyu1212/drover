@@ -3405,6 +3405,9 @@ async def test_fixed_watchlist_ignores_db_and_stale_watchlist_bootstraps_day2(
     assert len(pending) == 1
     assert pending[0].type is TriggerType.SCREEN
     assert pending[0].details == {"phase": "post_open", "bootstrap": True}
+    *_, startup = disc_store.watchlist_history()
+    assert (startup.source, startup.symbols) == ("startup", ("US.AMD",))
+    assert [e.thesis for e in startup.entries] == ["Day 1 pick."]  # stored entries kept
     disc_store.close()
 
 

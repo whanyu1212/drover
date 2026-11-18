@@ -618,7 +618,9 @@ class OrderExecutor:
             updated_at=at,
             arrival_price=quote.last_price,
         )
-        await asyncio.to_thread(self._store.record_submitted_order, submitted)
+        await asyncio.to_thread(
+            self._store.record_submitted_order, submitted, seen_at=self._clock()
+        )
         self._exit_backoff.pop(plan.plan_id, None)
         if escalated:
             await self._flag_exit_blocked(
@@ -729,13 +731,14 @@ class OrderExecutor:
         orders = await self._broker.list_orders(since)
         positions = await self._broker.get_positions()
         cash = await self._broker.get_cash()
-        # Only orders since `since` are listed, so this is not a full account sync.
+        # Only orders since `since` are listed, so this is not a full account sync. Stamped
+        # when the broker answered, like ingestion's polls, not with the pass's start `at`.
         fills = await asyncio.to_thread(
             self._store.publish_account,
             orders,
             positions,
             cash,
-            at=at,
+            at=self._clock(),
             complete=False,
         )
         self._unknown_since.clear()

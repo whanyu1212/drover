@@ -231,7 +231,7 @@ _DROP_V7 = "DROP TABLE session_reports; "
 _DROP_V8 = (
     "DROP TABLE quote_history; DROP TABLE order_events; DROP TABLE screen_history; "
     "DROP TABLE watchlist_history; DROP TABLE account_binding; "
-    "ALTER TABLE bars DROP COLUMN closed_received_us; "
+    "DROP TABLE bar_history; "
     "ALTER TABLE agent_runs DROP COLUMN model; "
     "ALTER TABLE agent_runs DROP COLUMN system_prompt_sha256; "
     "ALTER TABLE agent_runs DROP COLUMN tools_sha256; "
@@ -268,7 +268,7 @@ def test_upgrades_older_schema(db_path: Path) -> None:
         DROP TABLE screen_history;
         DROP TABLE watchlist_history;
         DROP TABLE account_binding;
-        ALTER TABLE bars DROP COLUMN closed_received_us;
+        DROP TABLE bar_history;
         ALTER TABLE equity_snapshots DROP COLUMN account_sync_age_s;
         ALTER TABLE equity_snapshots DROP COLUMN spy_quote_age_s;
         ALTER TABLE equity_snapshots DROP COLUMN max_position_quote_age_s;
@@ -686,7 +686,7 @@ def test_dashboard_limits_rejected(store: StateStore, limit: int, equity_limit: 
 def test_current_state_survives_history(store: StateStore) -> None:
     from drover.core.models import ExecutionEvent
 
-    store.record_submitted_order(_order(order_id="working"))
+    store.record_submitted_order(_order(order_id="working"), seen_at=T0)
     store.record_execution_event(
         ExecutionEvent(
             kind="OUTCOME_UNKNOWN",
@@ -712,7 +712,8 @@ def test_current_state_survives_history(store: StateStore) -> None:
                 order_id=f"closed-{index}",
                 status=OrderStatus.CANCELLED,
                 created_at=later,
-            )
+            ),
+            seen_at=T0,
         )
         store.record_execution_event(
             ExecutionEvent(
@@ -737,7 +738,7 @@ def test_current_state_reports_overflow(store: StateStore) -> None:
     from drover.core.models import ExecutionEvent
 
     for index in range(3):
-        store.record_submitted_order(_order(order_id=f"working-{index}"))
+        store.record_submitted_order(_order(order_id=f"working-{index}"), seen_at=T0)
         store.record_execution_event(
             ExecutionEvent(
                 kind="OUTCOME_UNKNOWN",
@@ -797,7 +798,7 @@ def test_upgrades_v5_keeping_data(db_path: Path) -> None:
         approved_weight=0.05,
         updated_at=T0,
     )
-    store.record_submitted_order(_order())
+    store.record_submitted_order(_order(), seen_at=T0)
     store.save_cash(
         CashBalance(cash=1e6, buying_power=1e6, total_assets=1e6, market_value=0), T0, snapshot=True
     )
@@ -824,7 +825,7 @@ def test_upgrades_v5_keeping_data(db_path: Path) -> None:
 
 
 def test_arrival_price_survives_broker_sync(store: StateStore) -> None:
-    store.record_submitted_order(_order(arrival_price=100.0))
+    store.record_submitted_order(_order(arrival_price=100.0), seen_at=T0)
 
     store.apply_orders(
         [_order(status=OrderStatus.FILLED, filled_qty=10, avg_fill_price=101.0)], synced_at=T0
@@ -901,8 +902,12 @@ def test_refuses_newer_schema(db_path: Path) -> None:
 
 def test_session_activity_window(store: StateStore) -> None:
     """Only rows inside [since, until) are returned, with the window's agent spend."""
-    store.record_submitted_order(_order(order_id="old", created_at=T0 - timedelta(days=1)))
-    store.record_submitted_order(_order(order_id="new", ref="plan-1:2", arrival_price=101.0))
+    store.record_submitted_order(
+        _order(order_id="old", created_at=T0 - timedelta(days=1)), seen_at=T0
+    )
+    store.record_submitted_order(
+        _order(order_id="new", ref="plan-1:2", arrival_price=101.0), seen_at=T0
+    )
     store.apply_orders(
         [
             _order(
@@ -996,7 +1001,7 @@ def test_upgrades_v7_keeping_data(db_path: Path) -> None:
     """A v7 file keeps its rows through v8; new columns start NULL and it starts unbound."""
     store = StateStore(db_path)
     store.upsert_bars([_bar(T0)], T0)
-    store.record_submitted_order(_order())
+    store.record_submitted_order(_order(), seen_at=T0)
     store.save_cash(_cash(), T0, snapshot=True)
     store.record_agent_run(
         AgentRunRecord(
@@ -1011,7 +1016,7 @@ def test_upgrades_v7_keeping_data(db_path: Path) -> None:
 
     assert upgraded.schema_version == STATE_SCHEMA_VERSION
     assert [b.end for b in upgraded.bars("US.AAPL", BarInterval.M15, 5)] == [T0]
-    assert upgraded.bar_receipts("US.AAPL", BarInterval.M15) == {}
+    assert upgraded.bar_history("US.AAPL", BarInterval.M15) == []
     assert [o.order_id for o in upgraded.orders()] == ["1"]
     assert upgraded.order_events() == []
     [equity] = upgraded.dashboard_state().equity
@@ -1059,17 +1064,22 @@ def test_quote_history_keeps_every_receipt(store: StateStore) -> None:
     assert len(store.quote_history()) == 4
 
 
-def test_bar_receipt_is_first_closed_time(store: StateStore) -> None:
-    """A re-polled closed bar keeps the time it first arrived closed, even if revised."""
+def test_bar_history_keeps_each_version(store: StateStore) -> None:
+    """Each new or revised version of a bar is kept with its receipt; repeats add nothing."""
     end = T0 + timedelta(minutes=15)
-    store.upsert_bars([_bar(end, close=100.0)], T0)  # still forming
-    assert store.bar_receipts("US.AAPL", BarInterval.M15) == {}
+    forming_at, closed_at, revised_at = T0, end + timedelta(seconds=5), end + timedelta(minutes=15)
+    store.upsert_bars([_bar(end, close=100.0)], forming_at)
+    store.upsert_bars([_bar(end, close=100.2)], closed_at)
+    store.upsert_bars([_bar(end, close=100.2)], closed_at + timedelta(minutes=1))  # unchanged
+    store.upsert_bars([_bar(end, close=100.4)], revised_at)
 
-    first_closed = end + timedelta(seconds=5)
-    store.upsert_bars([_bar(end, close=100.2)], first_closed)
-    store.upsert_bars([_bar(end, close=100.4)], end + timedelta(minutes=15))
+    history = store.bar_history("US.AAPL", BarInterval.M15)
 
-    assert store.bar_receipts("US.AAPL", BarInterval.M15) == {end: first_closed}
+    assert [(h.bar.close, h.closed, h.received_at) for h in history] == [
+        (100.0, False, forming_at),
+        (100.2, True, closed_at),
+        (100.4, True, revised_at),
+    ]
     assert store.bars("US.AAPL", BarInterval.M15, 1)[0].close == 100.4
 
 
@@ -1085,7 +1095,7 @@ def test_order_events_record_each_change(store: StateStore) -> None:
             updated_at=later,
         )
 
-    store.record_submitted_order(_order())
+    store.record_submitted_order(_order(), seen_at=T0)
     store.apply_orders([_order()], synced_at=T0 + timedelta(seconds=1))  # unchanged
     store.apply_orders([partial(4)], synced_at=later)
     store.apply_orders([partial(4)], synced_at=later + timedelta(seconds=15))  # unchanged
@@ -1105,10 +1115,18 @@ def test_order_events_record_each_change(store: StateStore) -> None:
     ]
 
 
+def test_order_event_on_unmapped_code_change(store: StateStore) -> None:
+    """Two broker codes Drover has not mapped both read UNKNOWN; the change still counts."""
+    store.apply_orders([_order(status=OrderStatus.UNKNOWN, status_code=90)], synced_at=T0)
+    store.apply_orders([_order(status=OrderStatus.UNKNOWN, status_code=91)], synced_at=T0)
+
+    assert [e.status_code for e in store.order_events()] == [90, 91]
+
+
 def test_order_seen_by_sync_first_has_no_submitted_event(store: StateStore) -> None:
     """A sync that beat the placement record already logged the order's first state."""
     store.apply_orders([_order()], synced_at=T0)
-    store.record_submitted_order(_order())
+    store.record_submitted_order(_order(), seen_at=T0)
 
     assert [e.source for e in store.order_events()] == ["sync"]
 
@@ -1134,6 +1152,16 @@ def test_equity_snapshot_data_quality(store: StateStore, complete: bool, sync_ag
         equity.max_position_quote_age_s,
         equity.missing_position_quotes,
     ) == (sync_age, 30.0, 30.0, 1)
+
+
+def test_snapshot_age_floors_at_zero(store: StateStore) -> None:
+    """Data received after a snapshot's logical time counts as fresh, not negative."""
+    store.publish_account([], [], _cash(), at=T0 + timedelta(seconds=3))
+
+    store.save_cash(_cash(), T0, snapshot=True)
+
+    [equity] = [e for e in store.dashboard_state().equity if e.at == T0]
+    assert equity.account_sync_age_s == 0.0
 
 
 def test_screen_and_watchlist_history(store: StateStore) -> None:

@@ -577,6 +577,14 @@ class EquitySnapshot(_Model):
     missing_position_quotes: int | None = None
 
 
+class ReceivedBar(_Model):
+    """One version of a bar as received; a forming bar has several before it closes."""
+
+    bar: Bar
+    closed: bool
+    received_at: datetime
+
+
 class ReceivedQuote(_Model):
     """A polled quote as it was received, for point-in-time replay."""
 
@@ -602,7 +610,7 @@ class ScreenRecord(_Model):
 
     screen_id: int
     phase: Literal["pre_open", "post_open"]
-    bootstrap: bool
+    bootstrap: bool  # whether the shortlist prompt allowed a full replacement
     at: datetime
     universe_count: int
     candidates: tuple[RankedCandidate, ...]

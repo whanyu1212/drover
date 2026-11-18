@@ -40,6 +40,7 @@ from drover.core.models import (
     Position,
     Quote,
     RankedCandidate,
+    ReceivedBar,
     ReceivedQuote,
     RiskStateSnapshot,
     ScreenRecord,
@@ -281,7 +282,20 @@ _MIGRATIONS: list[str] = [
         source TEXT NOT NULL
     );
     CREATE INDEX order_events_by_order ON order_events (order_id, event_id);
-    ALTER TABLE bars ADD COLUMN closed_received_us INTEGER;
+    CREATE TABLE bar_history (
+        revision_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        symbol TEXT NOT NULL,
+        interval TEXT NOT NULL,
+        end_us INTEGER NOT NULL,
+        open REAL NOT NULL,
+        high REAL NOT NULL,
+        low REAL NOT NULL,
+        close REAL NOT NULL,
+        volume INTEGER NOT NULL,
+        closed INTEGER NOT NULL,
+        received_us INTEGER NOT NULL
+    );
+    CREATE INDEX bar_history_by_bar ON bar_history (symbol, interval, end_us, revision_id);
     ALTER TABLE agent_runs ADD COLUMN model TEXT;
     ALTER TABLE agent_runs ADD COLUMN system_prompt_sha256 TEXT;
     ALTER TABLE agent_runs ADD COLUMN tools_sha256 TEXT;
@@ -454,7 +468,9 @@ class StateStore:
         """Store bars and return the ones that closed since they were last seen.
 
         A bar counts as closed once its end is at or before `now`. The newest bar may
-        still be forming; it is stored and later overwritten until it closes.
+        still be forming; it is stored and later overwritten until it closes. `now` is also
+        the receipt time: every new or changed version is appended to `bar_history` with it,
+        so pass the time the bars arrived.
         """
         newly_closed: list[Bar] = []
         with self._transaction() as db:
@@ -462,30 +478,26 @@ class StateStore:
                 closed = bar.end <= now
                 key = (bar.symbol, bar.interval.value, _us(bar.end))
                 row = db.execute(
-                    "SELECT closed FROM bars WHERE symbol=? AND interval=? AND end_us=?", key
+                    "SELECT open, high, low, close, volume, closed FROM bars "
+                    "WHERE symbol=? AND interval=? AND end_us=?",
+                    key,
                 ).fetchone()
                 if closed and (row is None or not row["closed"]):
                     newly_closed.append(bar)
-                # closed_received_us is when the bar was first stored closed: when a replay
-                # may first show its final values. Later re-polls never move it.
+                values = (bar.open, bar.high, bar.low, bar.close, bar.volume, int(closed))
+                if row is not None and tuple(row) == values:
+                    continue
                 db.execute(
-                    """INSERT INTO bars VALUES (?,?,?,?,?,?,?,?,?,?)
+                    """INSERT INTO bars VALUES (?,?,?,?,?,?,?,?,?)
                     ON CONFLICT (symbol, interval, end_us) DO UPDATE SET
                         open=excluded.open, high=excluded.high, low=excluded.low,
-                        close=excluded.close, volume=excluded.volume, closed=excluded.closed,
-                        closed_received_us=COALESCE(
-                            bars.closed_received_us, excluded.closed_received_us
-                        )""",
-                    (
-                        *key,
-                        bar.open,
-                        bar.high,
-                        bar.low,
-                        bar.close,
-                        bar.volume,
-                        int(closed),
-                        _us(now) if closed else None,
-                    ),
+                        close=excluded.close, volume=excluded.volume, closed=excluded.closed""",
+                    (*key, *values),
+                )
+                db.execute(
+                    "INSERT INTO bar_history (symbol, interval, end_us, open, high, low, close, "
+                    "volume, closed, received_us) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (*key, *values, _us(now)),
                 )
         return newly_closed
 
@@ -511,15 +523,30 @@ class StateStore:
             for row in reversed(rows)
         ]
 
-    def bar_receipts(self, symbol: str, interval: BarInterval) -> dict[datetime, datetime]:
-        """When each closed bar, keyed by its end, was first stored closed."""
+    def bar_history(self, symbol: str, interval: BarInterval) -> list[ReceivedBar]:
+        """Every version of each bar as received, including forming ones, oldest first."""
         with self._lock:
             rows = self._db.execute(
-                "SELECT end_us, closed_received_us FROM bars WHERE symbol=? AND interval=? "
-                "AND closed_received_us IS NOT NULL",
+                "SELECT * FROM bar_history WHERE symbol=? AND interval=? ORDER BY revision_id",
                 (symbol, interval.value),
             ).fetchall()
-        return {_dt(row["end_us"]): _dt(row["closed_received_us"]) for row in rows}
+        return [
+            ReceivedBar(
+                bar=Bar(
+                    symbol=row["symbol"],
+                    interval=BarInterval(row["interval"]),
+                    end=_dt(row["end_us"]),
+                    open=row["open"],
+                    high=row["high"],
+                    low=row["low"],
+                    close=row["close"],
+                    volume=row["volume"],
+                ),
+                closed=bool(row["closed"]),
+                received_at=_dt(row["received_us"]),
+            )
+            for row in rows
+        ]
 
     def upsert_quotes(
         self, quotes: Sequence[Quote], *, received_at: datetime | None = None
@@ -738,12 +765,14 @@ class StateStore:
             )
             for order in orders:
                 row = db.execute(
-                    "SELECT status, filled_qty, avg_fill_price FROM orders WHERE order_id=?",
+                    "SELECT status, status_code, filled_qty, avg_fill_price FROM orders "
+                    "WHERE order_id=?",
                     (order.order_id,),
                 ).fetchone()
                 if (
                     row is None
                     or row["status"] != order.status.value
+                    or row["status_code"] != order.status_code
                     or row["filled_qty"] != order.filled_qty
                 ):
                     _insert_order_event(db, order, seen_at=synced_at, source="sync")
@@ -776,8 +805,11 @@ class StateStore:
                 )
         return fills
 
-    def record_submitted_order(self, order: Order) -> None:
-        """Record a newly placed order immediately so convergence sees it before the next sync."""
+    def record_submitted_order(self, order: Order, *, seen_at: datetime) -> None:
+        """Record a newly placed order immediately so convergence sees it before the next sync.
+
+        `seen_at` is when the broker acknowledged the placement, for `order_events`.
+        """
         with self._transaction() as db:
             inserted = db.execute(
                 f"INSERT OR IGNORE INTO orders ({_ORDER_COLUMNS}) VALUES ({_ORDER_PLACEHOLDERS})",
@@ -785,7 +817,7 @@ class StateStore:
             ).rowcount
             # A sync that already stored the order also recorded its first state.
             if inserted:
-                _insert_order_event(db, order, seen_at=order.updated_at, source="submitted")
+                _insert_order_event(db, order, seen_at=seen_at, source="submitted")
 
     def set_arrival_price(self, ref: str, price: float) -> bool:
         """Fill in the arrival price of an order first seen through a broker sync.
@@ -948,16 +980,22 @@ class StateStore:
         ]
 
     def record_startup_watchlist(
-        self, symbols: Collection[str], *, at: datetime, fixed: bool
+        self,
+        symbols: Collection[str],
+        *,
+        at: datetime,
+        fixed: bool,
+        entries: Sequence[WatchlistEntry] = (),
     ) -> None:
         """Record the watchlist a starting core trades, which may never enter `watchlist`.
 
         `fixed` marks the operator's `--fixed-watchlist`; otherwise it is discovery mode's
-        stored or seed watchlist, in force until the next screen commits.
+        stored or seed watchlist, in force until the next screen commits. Pass the stored
+        `entries` when there are any, so their theses and levels are kept too.
         """
         source: Literal["fixed", "startup"] = "fixed" if fixed else "startup"
         with self._transaction() as db:
-            _insert_watchlist_revision(db, _us(at), source, None, sorted(symbols), ())
+            _insert_watchlist_revision(db, _us(at), source, None, sorted(symbols), entries)
 
     def watchlist_history(self) -> list[WatchlistRevision]:
         """Every watchlist revision, oldest first."""
@@ -1795,7 +1833,11 @@ def _snapshot_quality(
     stamp = _us(at)
 
     def age(received_us: int | None) -> float | None:
-        return (stamp - received_us) / 1_000_000 if received_us is not None else None
+        # Data received after a snapshot's logical time (the session-close snapshot is
+        # labelled with the tick that started the close) counts as fresh, not negative.
+        if received_us is None:
+            return None
+        return max(stamp - received_us, 0) / 1_000_000
 
     sync = db.execute("SELECT ts_us FROM sync_state WHERE key=?", (_ACCOUNT_SYNC_KEY,)).fetchone()
     spy = db.execute(
