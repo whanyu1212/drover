@@ -299,6 +299,31 @@ async def test_bars_polled_after_each_boundary(
     assert broker.bar_calls == 2
 
 
+async def test_bar_retry_preserves_publication_poll(store: StateStore, clock: Clock) -> None:
+    class OneFailedBarPoll(FakeBroker):
+        fail = True
+
+        async def get_bars(self, symbol: str, interval: BarInterval, count: int) -> list[Bar]:
+            if self.fail:
+                self.fail = False
+                raise BrokerTransportError("bar poll failed")
+            return await super().get_bars(symbol, interval, count)
+
+    boundary = datetime(2026, 11, 16, 15, 15, tzinfo=UTC)
+    clock.now = boundary - timedelta(seconds=13)
+    broker = OneFailedBarPoll(clock=clock)
+    ingestor = _ingestor(broker, store, clock)
+    assert (await ingestor.tick()).poll_failed
+
+    clock.now = boundary + timedelta(seconds=2)  # Retry before the normal publication delay.
+    retry = await ingestor.tick()
+    assert not retry.poll_failed and not retry.closed_bars
+
+    clock.now = boundary + timedelta(seconds=5)
+    broker.set_bars("US.AAPL", BarInterval.M15, _bars("US.AAPL", [boundary]))
+    assert [bar.end for bar in (await ingestor.tick()).closed_bars] == [boundary]
+
+
 async def test_tick_hook_receives_updates(
     broker: CountingBroker, store: StateStore, clock: Clock
 ) -> None:
@@ -363,18 +388,19 @@ async def test_preserves_updates_across_mid_tick_failure(store: StateStore, cloc
 
     async def on_tick(update: TickUpdate) -> None:
         seen.append(update)
-        all_bars = [b.symbol for u in seen for b in u.closed_bars]
-        all_fills = [f.qty for u in seen for f in u.fills]
-        if sorted(all_bars) == ["US.AAPL", "US.MSFT"] and all_fills == [5]:
+        if len(seen) == 1:
+            clock.now += timedelta(seconds=15)  # retry the partial bar batch
+        else:
             stop.set()
 
     await asyncio.wait_for(ingestor.run(stop, on_tick=on_tick), timeout=5)
 
+    assert [tick.poll_failed for tick in seen] == [True, False]
     assert [f.qty for u in seen for f in u.fills] == [5]
-    assert sorted(b.symbol for u in seen for b in u.closed_bars) == ["US.AAPL", "US.MSFT"]
+    assert [[b.symbol for b in u.closed_bars] for u in seen] == [["US.AAPL"], ["US.MSFT"]]
 
 
-async def test_direct_tick_retains_updates_after_error(store: StateStore, clock: Clock) -> None:
+async def test_tick_returns_partial_updates_after_error(store: StateStore, clock: Clock) -> None:
     boundary = datetime(2026, 11, 16, 15, 15, tzinfo=UTC)
     clock.now = boundary + timedelta(seconds=5)
     broker = MidTickFailingBroker(clock)
@@ -385,15 +411,23 @@ async def test_direct_tick_retains_updates_after_error(store: StateStore, clock:
     broker.fill(order_id, 3, 100.0)
 
     ingestor = Ingestor(broker, store, ["US.AAPL", "US.MSFT"], clock=clock, regime_symbols=())
-    with pytest.raises(BrokerTransportError):
-        await ingestor.tick()  # fills persisted, then quotes fail
-    with pytest.raises(BrokerTransportError):
-        await ingestor.tick()  # quotes + AAPL closed bar persisted, then MSFT bars fail
-    recovered = await ingestor.tick()
+    partial = await ingestor.tick()  # Fills and AAPL's bar survive both failures.
+    assert partial.poll_failed
+    assert [f.qty for f in partial.fills] == [3]
+    assert [b.symbol for b in partial.closed_bars] == ["US.AAPL"]
+    assert not partial.quotes
 
-    assert [f.qty for f in recovered.fills] == [3]
-    assert [q.symbol for q in recovered.quotes] == ["US.AAPL", "US.MSFT"]
-    assert [b.symbol for b in recovered.closed_bars] == ["US.AAPL", "US.MSFT"]
+    clock.now += timedelta(seconds=5)
+    quote_retry = await ingestor.tick()
+    assert not quote_retry.poll_failed
+    assert [q.symbol for q in quote_retry.quotes] == ["US.AAPL", "US.MSFT"]
+    assert not quote_retry.closed_bars and not quote_retry.fills
+
+    clock.now += timedelta(seconds=10)
+    bar_retry = await ingestor.tick()
+    assert not bar_retry.poll_failed
+    assert [b.symbol for b in bar_retry.closed_bars] == ["US.MSFT"]
+    assert not bar_retry.fills
 
 
 @pytest.mark.parametrize(
@@ -416,6 +450,39 @@ async def test_quote_and_account_cadence(
     await ingestor.tick()
 
     assert (broker.quote_calls, broker.order_calls) == (quotes, accounts)
+
+
+async def test_account_retry_does_not_starve_quotes(store: StateStore, clock: Clock) -> None:
+    class OrderHistoryOutage(CountingBroker):
+        unavailable = False
+
+        async def list_orders(self, since: datetime) -> list[Order]:
+            if self.unavailable:
+                self.order_calls += 1
+                raise BrokerTransportError("order history unavailable")
+            return await super().list_orders(since)
+
+    broker = OrderHistoryOutage(clock)
+    broker.set_quote(_quote("US.AAPL"))
+    ingestor = _ingestor(broker, store, clock)
+    await ingestor.tick()
+    assert store.last_account_update() == T0
+    broker.unavailable = True
+
+    for seconds, order_calls in ((15, 2), (20, 2), (25, 2), (30, 3)):
+        clock.now = T0 + timedelta(seconds=seconds)
+        update = await ingestor.tick()
+        assert [q.symbol for q in update.quotes] == ["US.AAPL"]
+        assert broker.order_calls == order_calls
+        assert store.quote_receipts()["US.AAPL"] == clock.now
+        assert store.last_account_update() == T0
+
+    broker.unavailable = False
+    clock.now = T0 + timedelta(seconds=45)
+    update = await ingestor.tick()
+    assert [q.symbol for q in update.quotes] == ["US.AAPL"]
+    assert broker.order_calls == 4
+    assert store.last_account_update() == clock.now
 
 
 class FailingBroker(FakeBroker):
@@ -489,7 +556,7 @@ async def test_failed_polls_still_tick(store: StateStore, clock: Clock) -> None:
         QuotesDown(clock=clock),
         store,
         ["US.AAPL"],
-        IngestionConfig(quote_every_s=0.0, account_every_s=60),
+        IngestionConfig(quote_every_s=5, account_every_s=60),
         clock,
         regime_symbols=(),
     )
@@ -498,9 +565,12 @@ async def test_failed_polls_still_tick(store: StateStore, clock: Clock) -> None:
 
     async def on_tick(update: TickUpdate) -> None:
         ticks.append(update)
-        if len(ticks) == 2:
+        if len(ticks) == 1:
+            clock.now += timedelta(seconds=5)
+        else:
             stop.set()
 
     await asyncio.wait_for(ingestor.run(stop, on_tick=on_tick), timeout=5)
 
-    assert len(ticks) == 2
+    assert [tick.poll_failed for tick in ticks] == [True, True]
+    assert not any(tick.any_data for tick in ticks)

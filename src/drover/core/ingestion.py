@@ -44,6 +44,8 @@ _INTERVAL_LENGTH = {
 }
 
 _EQUITY_EVERY = timedelta(minutes=1)
+_BAR_RETRY_DELAY = timedelta(seconds=15)
+_MIN_POLL_RETRY_S = 1.0
 # Allowance for the broker's clock running ahead of ours when reaching back to a sync.
 _CLOCK_SKEW = timedelta(minutes=5)
 
@@ -71,6 +73,7 @@ class TickUpdate:
     quotes: tuple[Quote, ...] = ()
     closed_bars: tuple[Bar, ...] = ()
     fills: tuple[Fill, ...] = ()
+    poll_failed: bool = False
 
     @property
     def any_data(self) -> bool:
@@ -221,27 +224,52 @@ class Ingestor:
             return fills
 
     async def tick(self) -> TickUpdate:
-        """Run every poll that is due now and return what arrived.
-
-        Updates persisted before a later poll fails stay buffered until a `tick()` finishes
-        or `run()` flushes them to `on_tick`, so once-only events (fills, closed bars) are
-        never dropped by transient broker errors.
-        """
+        """Try each due poll; return partial updates even when a recoverable broker call fails."""
         now = self._clock()
+        failed = False
         if now >= self._next_account:
-            self._pending_fills.extend(await self.poll_account())
-            self._next_account = now + timedelta(seconds=self._config.account_every_s)
+            fills = await self._try_poll("account", self.poll_account)
+            if fills is None:
+                failed = True
+                self._next_account = self._retry_at(self._config.account_every_s)
+            else:
+                self._pending_fills.extend(fills)
+                self._next_account = now + timedelta(seconds=self._config.account_every_s)
         if now >= self._next_quotes:
-            for quote in await self.poll_quotes():
-                self._pending_quotes[quote.symbol] = quote
-            self._next_quotes = now + timedelta(seconds=self._config.quote_every_s)
+            quotes = await self._try_poll("quotes", self.poll_quotes)
+            if quotes is None:
+                failed = True
+                self._next_quotes = self._retry_at(self._config.quote_every_s)
+            else:
+                self._pending_quotes.update((quote.symbol, quote) for quote in quotes)
+                self._next_quotes = now + timedelta(seconds=self._config.quote_every_s)
         if now >= self._next_bars:
-            self._pending_bars.extend(await self.poll_bars())
-            self._next_bars = self._next_bar_poll(now)
-        return self._drain_pending(now)
+            bars = await self._try_poll("bars", self.poll_bars)
+            if bars is None:
+                failed = True
+                self._next_bars = self._clock() + _BAR_RETRY_DELAY
+            else:
+                self._pending_bars.extend(bars)
+                self._next_bars = self._next_bar_poll(now)
+        return self._drain_pending(self._clock() if failed else now, poll_failed=failed)
+
+    async def _try_poll[T](
+        self, name: str, poll: Callable[[], Awaitable[list[T]]]
+    ) -> list[T] | None:
+        try:
+            return await poll()
+        except BrokerAuthError:
+            raise
+        except BrokerError:
+            logger.warning("%s poll failed; delaying retry", name, exc_info=True)
+            return None
+
+    def _retry_at(self, interval_s: float) -> datetime:
+        # Count from completion, not the tick start: a slow failure must not retry immediately.
+        return self._clock() + timedelta(seconds=max(interval_s, _MIN_POLL_RETRY_S))
 
     async def run(self, stop: asyncio.Event, *, on_tick: OnTickHook | None = None) -> None:
-        """Poll until `stop` is set. Broker hiccups are logged and retried next tick.
+        """Poll until `stop` is set. Recoverable failures retry on per-poll deadlines.
 
         Raises:
             BrokerAuthError: The login is gone; retrying cannot fix that.
@@ -253,28 +281,24 @@ class Ingestor:
                 await self._flush_pending(on_tick)
                 logger.exception("broker login lost; stopping ingestion")
                 raise
-            except BrokerError:
-                logger.exception("poll failed; retrying on the next tick")
-                # Tick even with nothing new: Lane 0 is what notices that quotes have gone
-                # stale and alerts on exits and stops it can no longer price or check.
-                if on_tick is not None:
-                    await on_tick(self._drain_pending(self._clock()))
-            else:
-                if on_tick is not None and update.any_data:
-                    await on_tick(update)
+            # Notify Lane 0 on failed polls even without data so it can detect staleness.
+            if on_tick is not None and (update.any_data or update.poll_failed):
+                await on_tick(update)
             due = min(self._next_quotes, self._next_account, self._next_bars)
             wait_s = max((due - self._clock()).total_seconds(), 0.5)
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(stop.wait(), timeout=wait_s)
 
-    def _drain_pending(self, at: datetime) -> TickUpdate:
+    def _drain_pending(self, at: datetime, *, poll_failed: bool = False) -> TickUpdate:
         quotes = tuple(self._pending_quotes[s] for s in sorted(self._pending_quotes))
         closed_bars = tuple(self._pending_bars)
         fills = tuple(self._pending_fills)
         self._pending_quotes.clear()
         self._pending_bars.clear()
         self._pending_fills.clear()
-        return TickUpdate(at=at, quotes=quotes, closed_bars=closed_bars, fills=fills)
+        return TickUpdate(
+            at=at, quotes=quotes, closed_bars=closed_bars, fills=fills, poll_failed=poll_failed
+        )
 
     async def _flush_pending(self, on_tick: OnTickHook | None) -> None:
         update = self._drain_pending(self._clock())
@@ -284,5 +308,5 @@ class Ingestor:
     def _next_bar_poll(self, now: datetime) -> datetime:
         length = _INTERVAL_LENGTH[self._config.bar_interval]
         epoch = datetime(1970, 1, 1, tzinfo=UTC)
-        boundary = epoch + ((now - epoch) // length + 1) * length
-        return boundary + timedelta(seconds=self._config.bar_delay_s)
+        publication_origin = epoch + timedelta(seconds=self._config.bar_delay_s)
+        return publication_origin + ((now - publication_origin) // length + 1) * length

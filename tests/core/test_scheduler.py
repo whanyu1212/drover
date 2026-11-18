@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import sqlite3
+import threading
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, date, datetime, timedelta
@@ -25,6 +26,7 @@ from drover.core.models import (
     BarInterval,
     CashBalance,
     MarketSnapshot,
+    NewsDigestItem,
     OrderRequest,
     OrderSide,
     PendingTrigger,
@@ -1087,6 +1089,164 @@ async def test_concurrent_lane0_stop_wins_over_slow_inflight_llm(tmp_path: Path)
     finally:
         stop.set()
         await asyncio.wait_for(run_task, timeout=2.0)
+
+
+async def test_lane0_stop_does_not_wait_for_news_poll(tmp_path: Path) -> None:
+    clock = Clock(T_OPEN_1012)
+    news_started = asyncio.Event()
+    release_news = asyncio.Event()
+
+    async def runner(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]) -> AgentRun:
+        return AgentRun()
+
+    broker, store, core = _make_core(tmp_path, clock, runner)
+    buy_id = await broker.place_limit_order(
+        OrderRequest(symbol="US.NVDA", side=OrderSide.BUY, qty=100, limit_price=141.0, ref="seed")
+    )
+    broker.fill(buy_id, 100, 141.0)
+    await core.startup()
+    store.save_plan(
+        PlanUpdate(
+            symbol="US.NVDA",
+            stance=PlanStance.KEEP,
+            stop_price=138.0,
+            confidence=1.0,
+            thesis="Initial holding.",
+            invalidation="Below 138.",
+            reason="Protect the seeded position.",
+        ),
+        approved_weight=None,
+        updated_at=clock.now,
+    )
+
+    original_get_news = broker.get_news
+
+    async def slow_get_news(symbol: str, limit: int = 5) -> list[NewsDigestItem]:
+        news_started.set()
+        await release_news.wait()
+        return await original_get_news(symbol, limit)
+
+    broker.get_news = slow_get_news  # type: ignore[method-assign]
+    clock.now += timedelta(seconds=DEFAULT_TRIGGER_CONFIG.news_poll_every_s)
+    broker.set_quote(_quote("US.NVDA", 141.0, clock.now))
+    stop = asyncio.Event()
+    run_task = asyncio.create_task(core.run(stop))
+    try:
+        await asyncio.wait_for(news_started.wait(), timeout=2.0)
+        clock.now += timedelta(seconds=5)
+        broker.set_quote(_quote("US.NVDA", 137.0, clock.now))
+        for _ in range(75):
+            if any(o.side is OrderSide.SELL for o in store.orders(open_only=True)):
+                break
+            await asyncio.sleep(0.02)
+        assert [(o.symbol, o.side, o.qty) for o in store.orders(open_only=True)] == [
+            ("US.NVDA", OrderSide.SELL, 100)
+        ]
+    finally:
+        stop.set()
+        # Shutdown should cancel the still-blocked news request, not wait for a reply.
+        try:
+            await asyncio.wait_for(run_task, timeout=2.0)
+        finally:
+            release_news.set()
+
+
+async def test_live_news_poll_wakes_decision_worker(tmp_path: Path) -> None:
+    clock = Clock(T_OPEN_1012)
+    news_started = asyncio.Event()
+    release_news = asyncio.Event()
+    quotes_waiting = asyncio.Event()
+    release_quotes = asyncio.Event()
+    news_reviewed = asyncio.Event()
+
+    async def runner(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]) -> AgentRun:
+        if "NEWS" in prompt and "Fresh headline" in prompt:
+            news_reviewed.set()
+        return AgentRun()
+
+    broker, store, core = _make_core(tmp_path, clock, runner)
+    await core.startup()
+    store.record_session_event("portfolio_review_open", clock.now)
+    clock.now += timedelta(seconds=DEFAULT_TRIGGER_CONFIG.news_poll_every_s)
+    original_get_quotes = broker.get_quotes
+
+    async def held_quotes(symbols: Sequence[str]) -> list[Quote]:
+        if news_started.is_set():
+            quotes_waiting.set()
+            await release_quotes.wait()
+        return await original_get_quotes(symbols)
+
+    async def delayed_headline(symbol: str, limit: int = 5) -> list[NewsDigestItem]:
+        news_started.set()
+        await release_news.wait()
+        return [NewsDigestItem(title="Fresh headline", published_at=clock.now)]
+
+    broker.get_quotes = held_quotes  # type: ignore[method-assign]
+    broker.get_news = delayed_headline  # type: ignore[method-assign]
+    stop = asyncio.Event()
+    run_task = asyncio.create_task(core.run(stop))
+    try:
+        # No subsequent quote tick can wake the agent worker on behalf of the news task.
+        await asyncio.wait_for(quotes_waiting.wait(), timeout=2.0)
+        release_news.set()
+        await asyncio.wait_for(news_reviewed.wait(), timeout=2.0)
+    finally:
+        stop.set()
+        release_quotes.set()
+        await asyncio.wait_for(run_task, timeout=2.0)
+
+
+@pytest.mark.parametrize("stop_during_halt", [False, True])
+async def test_news_auth_failure_waits_for_lane0_risk_write(
+    tmp_path: Path, stop_during_halt: bool
+) -> None:
+    clock = Clock(T_OPEN_1012)
+    news_started = asyncio.Event()
+    news_failed = asyncio.Event()
+    risk_write_started = asyncio.Event()
+    release_risk_write = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    async def runner(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]) -> AgentRun:
+        return AgentRun()
+
+    broker, store, core = _make_core(tmp_path, clock, runner)
+    await core.startup()
+    save_risk_state = store.save_risk_state
+
+    def hold_risk_write(state: RiskStateSnapshot) -> None:
+        if state.mode is PortfolioRiskMode.NORMAL and not release_risk_write.is_set():
+            # The worker has already read the old mode and calculated its next snapshot.
+            loop.call_soon_threadsafe(risk_write_started.set)
+            assert release_risk_write.wait(timeout=5.0)
+        save_risk_state(state)
+
+    async def fail_news(symbol: str, limit: int = 5) -> list[NewsDigestItem]:
+        news_started.set()
+        await risk_write_started.wait()
+        news_failed.set()
+        raise BrokerAuthError("news login revoked")
+
+    broker.get_news = fail_news  # type: ignore[method-assign]
+    clock.now += timedelta(seconds=DEFAULT_TRIGGER_CONFIG.news_poll_every_s)
+    stop = asyncio.Event()
+    run_task = asyncio.create_task(core.run(stop))
+    try:
+        await asyncio.wait_for(news_started.wait(), timeout=2.0)
+        store.save_risk_state = hold_risk_write  # type: ignore[method-assign]
+        await asyncio.wait_for(news_failed.wait(), timeout=2.0)
+        if stop_during_halt:
+            stop.set()
+        done, _ = await asyncio.wait({run_task}, timeout=0.25)
+        assert not done, "news auth failure cancelled the in-flight risk update"
+    finally:
+        release_risk_write.set()
+        with pytest.raises(BrokerAuthError, match="news login revoked"):
+            await asyncio.wait_for(run_task, timeout=2.0)
+        stop.set()
+
+    state = store.risk_state()
+    assert state is not None and state.mode is PortfolioRiskMode.HALTED
 
 
 async def test_core_run_persists_halt_on_auth_error(tmp_path: Path) -> None:

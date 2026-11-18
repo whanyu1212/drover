@@ -1079,6 +1079,7 @@ class DroverCore:
         self._enable_discovery = enable_discovery
         self._session_lock = asyncio.Lock()
         self._wake_event = asyncio.Event()
+        self._news_wake = asyncio.Event()
 
     @classmethod
     def build(
@@ -1249,8 +1250,10 @@ class DroverCore:
         """Execute one deterministic poll -> Lane 0 -> triggers -> session -> scheduler cycle."""
         now = self._clock()
         update = await self._ingestor.tick()
-        if update.any_data:
+        if update.any_data or update.poll_failed:
             await self._process_tick(update)
+            if self._news_wake.is_set():
+                await self._process_news()
         await self._advance_session(now)
         while await self._scheduler.step_once():
             pass
@@ -1268,12 +1271,17 @@ class DroverCore:
             await asyncio.to_thread(self._store.runtime_status, status, self._clock())
 
     async def _run(self, stop: asyncio.Event) -> None:
-        """Run fast ingestion/Lane 0 concurrently with the slow Lane 1/2 agent worker."""
+        """Run ingestion/risk, news, session handling, and agent scheduling concurrently."""
+        news_auth_failed = asyncio.Event()
         try:
             async with asyncio.TaskGroup() as tg:
                 tg.create_task(self._fast_loop(stop))
                 tg.create_task(self._session_loop(stop))
                 tg.create_task(self._scheduler.run(stop, wake=self._wake_event))
+                news_task = tg.create_task(self._news_loop(news_auth_failed))
+                await stop.wait()
+                if not news_auth_failed.is_set():
+                    news_task.cancel()
         except* BrokerAuthError as err_group:
             await asyncio.to_thread(self._risk.update_risk_mode, at=self._clock(), force_halt=True)
             raise err_group.exceptions[0] from None
@@ -1290,6 +1298,35 @@ class DroverCore:
             await self._advance_session(self._clock())
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(stop.wait(), timeout=15.0)
+
+    async def _news_loop(self, auth_failed: asyncio.Event) -> None:
+        try:
+            while True:
+                await self._news_wake.wait()
+                await self._process_news()
+        except BrokerAuthError:
+            # Once detected, normal shutdown must let the halt finish rather than cancel it.
+            auth_failed.set()
+            # Let in-flight execution and its risk write finish before TaskGroup cancellation.
+            # Persist the halt while holding the lock so another tick cannot start in NORMAL.
+            async with self._execution_lock:
+                await asyncio.to_thread(
+                    self._risk.update_risk_mode, at=self._clock(), force_halt=True
+                )
+            raise
+
+    async def _process_news(self) -> None:
+        # Clear before polling so ticks arriving during the batch can coalesce into a new wake.
+        self._news_wake.clear()
+        now = self._clock()
+        if not is_regular_session(now):
+            return
+        risk_state = await asyncio.to_thread(self._store.risk_state)
+        if risk_state is not None and risk_state.mode is PortfolioRiskMode.HALTED:
+            return
+        triggers = await self._detector.poll_news(self._ingestor.tradable_symbols(), at=now)
+        if triggers:
+            self._wake_event.set()
 
     async def _on_ingestor_tick(self, update: TickUpdate) -> None:
         await self._process_tick(update)
@@ -1308,7 +1345,7 @@ class DroverCore:
                 tradable = self._ingestor.tradable_symbols()
                 await self._detector.on_quotes(update.quotes, tradable, at=now)
                 await self._detector.on_closed_bars(update.closed_bars, tradable, at=now)
-                await self._detector.poll_news(tradable, at=now)
+                self._news_wake.set()
         except BrokerAuthError:
             raise
         except BrokerError:

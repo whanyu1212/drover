@@ -40,7 +40,7 @@ Instead of wiring an LLM directly to an order pipe (`Event → LLM → Order`), 
 ```
 
 - **Plans, not one-shot orders:** Agents submit `PlanUpdate`s (`TARGET` weight, `KEEP` to trail stops/levels without trading, or `EXIT`), never raw share counts. Deterministic code clamps weights, enforces `NORMAL → DEFENSIVE → HALTED` drawdown modes, fires tick-level stops, and converges limit orders.
-- **Three-lane scheduler:** **Lane 0** runs `<10 ms` Python reflexes on every poll; **Lane 1** runs scheduled portfolio reviews and `08:45` / `10:05 ET` screens; **Lane 2** coalesces per-symbol triggers into fresh snapshots built at pull time.
+- **Three-lane scheduler:** **Lane 0** runs Python risk checks, stops, and order convergence on the ingestion loop; **Lane 1** runs scheduled portfolio reviews and `08:45` / `10:05 ET` screens; **Lane 2** coalesces per-symbol triggers into fresh snapshots built at pull time. Headline polling runs in a separate task, so the quote and stop loop does not await headline requests. Both paths still share broker authentication, and the 5-second quote cadence is nominal, not an end-to-end latency guarantee.
 - **Zero-credential agent boundary:** Agents connect only to Drover's in-process MCP server (`drover`), never directly to `mcp.moomoo.com`. Broker tokens stay in the core, news HTML is stripped in Python, and swapping `MoomooBroker` for `ReplayBroker` or `HistoricalSim` gives zero-lookahead parity.
 
 ## Repository Layout
@@ -132,12 +132,14 @@ Compare per-tool latency, complete account-refresh latency, successful receipt g
 per-symbol quote timestamp age, missing quotes, and failures. The broker's `data_time`
 age is not proven exchange-to-client latency; repeated timestamps can reflect inactive
 trading or feed behavior. Receipt gaps also expose contention in the sequential scheduler.
+A recoverable poll failure delays only that poll's next attempt: quotes and account retry at
+least one normal polling interval after failure, and bars retry after 15 seconds. The other due
+polls still run, but a slow in-flight request can delay the rest of that tick.
 
-Do not choose a cutoff from request latency alone: account for polling gaps, source age,
-failures, and sample size. Keep the proposed 15-second quote / 45-second account execution
-thresholds unimplemented until market-hours measurements support them. This probe does
-not include strategy execution or order-submission load, so validate again during the
-supervised paper session before treating the thresholds as operational guarantees.
+Do not tune the current 15-second quote and 45-second account receipt-age gates based on
+request latency alone: account for polling gaps, source age, failures, and sample size. This
+probe does not include strategy execution or order-submission load, so validate again during
+a supervised paper session.
 
 ### Drover Live dashboard (`web/`, Vercel)
 

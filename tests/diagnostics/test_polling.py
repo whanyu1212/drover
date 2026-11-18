@@ -216,14 +216,12 @@ async def test_inherits_tick_scheduling(
     try:
         await ingestor.tick()
         assert broker.calls == ["orders", "positions", "cash", "quotes", "bars"]
-        await ingestor.tick()  # First round lasted five seconds: quotes are already due.
-        assert broker.calls[-1] == "quotes"
+        await ingestor.tick()  # At boundary + 5s, both quotes and published bars are due.
+        assert broker.calls[5:] == ["quotes", "bars"]
         assert broker.calls.count("cash") == 1
-        assert broker.calls.count("bars") == 1
-        clock.advance(9)
+        clock.advance(8)  # Reach the 15s account deadline after the second round's two calls.
         await ingestor.tick()
-        assert broker.calls[-4:] == ["orders", "positions", "cash", "quotes"]
-        assert broker.calls.count("bars") == 1
+        assert broker.calls[7:] == ["orders", "positions", "cash", "quotes"]
     finally:
         store.close()
 
