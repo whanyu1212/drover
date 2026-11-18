@@ -964,31 +964,35 @@ class StateStore:
         return run_id
 
     def session_activity(self, since: datetime, until: datetime) -> SessionActivity:
-        """Fills, orders created, plan revisions, events, equity and agent spend in a window."""
+        """Fills, orders created, plan revisions, events, equity and agent spend.
+
+        The window is half-open: [since, until).
+        """
         window = (_us(since), _us(until))
         with self._lock:
             fills = self._db.execute(
-                "SELECT * FROM fills WHERE ts_us BETWEEN ? AND ? ORDER BY ts_us, cum_qty", window
+                "SELECT * FROM fills WHERE ts_us >= ? AND ts_us < ? ORDER BY ts_us, cum_qty", window
             ).fetchall()
             orders = self._db.execute(
-                "SELECT * FROM orders WHERE created_us BETWEEN ? AND ? ORDER BY created_us",
+                "SELECT * FROM orders WHERE created_us >= ? AND created_us < ? ORDER BY created_us",
                 window,
             ).fetchall()
             plans = self._db.execute(
-                "SELECT * FROM plan_history WHERE updated_us BETWEEN ? AND ? ORDER BY plan_id",
+                "SELECT * FROM plan_history WHERE updated_us >= ? AND updated_us < ? "
+                "ORDER BY plan_id",
                 window,
             ).fetchall()
             events = self._db.execute(
-                "SELECT * FROM execution_events WHERE at_us BETWEEN ? AND ? ORDER BY event_id",
+                "SELECT * FROM execution_events WHERE at_us >= ? AND at_us < ? ORDER BY event_id",
                 window,
             ).fetchall()
             equity = self._db.execute(
-                "SELECT * FROM equity_snapshots WHERE ts_us BETWEEN ? AND ? ORDER BY ts_us",
+                "SELECT * FROM equity_snapshots WHERE ts_us >= ? AND ts_us < ? ORDER BY ts_us",
                 window,
             ).fetchall()
             runs = self._db.execute(
                 "SELECT COUNT(*), COALESCE(SUM(credits), 0) FROM agent_runs "
-                "WHERE started_us BETWEEN ? AND ?",
+                "WHERE started_us >= ? AND started_us < ?",
                 window,
             ).fetchone()
         return SessionActivity(

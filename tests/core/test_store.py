@@ -871,7 +871,7 @@ def test_refuses_newer_schema(db_path: Path) -> None:
 
 
 def test_session_activity_window(store: StateStore) -> None:
-    """Only rows inside [since, until] are returned, with the window's agent spend."""
+    """Only rows inside [since, until) are returned, with the window's agent spend."""
     store.record_submitted_order(_order(order_id="old", created_at=T0 - timedelta(days=1)))
     store.record_submitted_order(_order(order_id="new", ref="plan-1:2", arrival_price=101.0))
     store.apply_orders(
@@ -886,7 +886,8 @@ def test_session_activity_window(store: StateStore) -> None:
         ],
         synced_at=T0,
     )
-    for at, credits in ((T0 - timedelta(days=1), 9.0), (T0, 0.4), (T0, 0.35)):
+    until = T0 + timedelta(hours=1)
+    for at, credits in ((T0 - timedelta(days=1), 9.0), (T0, 0.4), (T0, 0.35), (until, 5.0)):
         store.record_agent_run(
             AgentRunRecord(
                 lane=2,
@@ -899,7 +900,7 @@ def test_session_activity_window(store: StateStore) -> None:
             )
         )
 
-    activity = store.session_activity(T0 - timedelta(hours=1), T0 + timedelta(hours=1))
+    activity = store.session_activity(T0 - timedelta(hours=1), until)
 
     assert [o.order_id for o in activity.orders] == ["new"]
     assert activity.orders[0].arrival_price == 101.0

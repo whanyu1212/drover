@@ -1344,13 +1344,14 @@ class DroverCore:
         """Attribute the session once its orders are final and the closing equity is saved."""
         try:
             report = await asyncio.to_thread(session_report, self._store, at)
+            if report is None:
+                return
+            await asyncio.to_thread(self._store.save_session_report, report, generated_at=at)
         except Exception:
-            # Reporting must never block close housekeeping; the failure is logged in full.
+            # Building or saving the report must never block close housekeeping or stop the
+            # core; the failure is logged in full.
             logger.exception("session attribution report failed")
             return
-        if report is None:
-            return
-        await asyncio.to_thread(self._store.save_session_report, report, generated_at=at)
         logger.info("%s", summary_line(report))
 
     async def _maybe_heartbeat(self, at: datetime) -> None:

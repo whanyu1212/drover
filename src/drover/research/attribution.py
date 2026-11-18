@@ -10,7 +10,7 @@ marked to market against the prior close on an average-cost basis.
 
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 
 from drover.core import market_calendar
 from drover.core.market_calendar import NEW_YORK
@@ -40,9 +40,12 @@ def session_report(store: StateStore, at: datetime) -> SessionReport | None:
     session = market_calendar.session_at(at)
     if session is None:
         return None
+    # Activity covers the whole New York date, not just up to `at`: a fill found while the close
+    # cancels orders carries the broker's update time, which can be later than the close tick.
     day_start = datetime.combine(session.day, time(0), tzinfo=NEW_YORK)
+    day_end = datetime.combine(session.day + timedelta(days=1), time(0), tzinfo=NEW_YORK)
     return build_session_report(
-        store.session_activity(day_start, at),
+        store.session_activity(day_start, day_end),
         positions=store.positions(),
         quotes={q.symbol: q for q in store.quotes()},
         session_date=session.day,

@@ -2494,6 +2494,88 @@ async def test_session_close_retries_until_open_orders_confirm_terminal(tmp_path
     assert store.last_session_event("session_close") == completed_at
 
 
+def _closing_core(
+    tmp_path: Path, clock: Clock, broker: FakeBroker
+) -> tuple[DroverCore, StateStore]:
+    """A core at the session close holding one resting NVDA buy for 10 shares."""
+
+    async def noop_runner(
+        role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]
+    ) -> AgentRun:
+        return AgentRun()
+
+    broker.set_quote(_quote("US.SPY", 600.0, clock.now))
+    broker.set_quote(_quote("US.NVDA", 141.0, clock.now))
+    store = StateStore(tmp_path / "closing.db")
+    ingestor = Ingestor(
+        broker,
+        store,
+        ("US.NVDA",),
+        IngestionConfig(quote_every_s=0.0, account_every_s=0.0, daily_backfill_bars=0),
+        clock=clock,
+        regime_symbols=("US.SPY",),
+    )
+    core = DroverCore.build(
+        store=store, broker=broker, ingestor=ingestor, decision_runner=noop_runner, clock=clock
+    )
+    return core, store
+
+
+async def test_report_counts_fills_found_at_close(tmp_path: Path) -> None:
+    """A partial fill first seen when the close cancels its order is attributed as bought.
+
+    The broker stamps the cancellation, and so the fill, after the close tick's time.
+    """
+    clock = Clock(datetime(2026, 11, 16, 21, 1, tzinfo=UTC))  # 16:01 ET
+
+    class LateCancelBroker(FakeBroker):
+        async def cancel_order(self, order_id: str) -> None:
+            tick = clock.now
+            clock.now = tick + timedelta(seconds=30)
+            try:
+                self.fill(order_id, 4, 140.0)
+                await super().cancel_order(order_id)
+            finally:
+                clock.now = tick
+
+    broker = LateCancelBroker(cash=1_000_000.0, clock=clock)
+    core, store = _closing_core(tmp_path, clock, broker)
+    await broker.place_limit_order(
+        OrderRequest(symbol="US.NVDA", side=OrderSide.BUY, qty=10, limit_price=140.0, ref="p:1")
+    )
+    await core.startup()
+
+    await core.step()
+
+    assert store.last_session_event("session_close") == clock.now
+    assert store.fills()[0].ts > clock.now
+    report = store.session_report(date(2026, 11, 16))
+    assert report is not None
+    assert report.filled_qty == 4
+    assert [(s.symbol, s.start_qty, s.bought_qty, s.end_qty) for s in report.symbols] == [
+        ("US.NVDA", 0, 4, 4)
+    ]
+
+
+async def test_report_save_failure_spares_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A database error saving the report is logged; the close still completes."""
+    clock = Clock(datetime(2026, 11, 16, 21, 1, tzinfo=UTC))  # 16:01 ET
+    broker = FakeBroker(cash=1_000_000.0, clock=clock)
+    core, store = _closing_core(tmp_path, clock, broker)
+    await core.startup()
+
+    def locked(*_: object, **__: object) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(store, "save_session_report", locked)
+    await core.step()
+
+    assert store.last_session_event("session_close") == clock.now
+    assert "session attribution report failed" in caplog.text
+
+
 async def test_startup_failure_recorded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     async def runner(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]) -> AgentRun:
         return AgentRun()
