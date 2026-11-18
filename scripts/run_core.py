@@ -35,6 +35,7 @@ async def main(
     config_path: Path | None,
     seconds: float | None,
     fixed_watchlist: bool,
+    reset_risk: bool,
 ) -> None:
     qoder_token = os.environ.pop("QODER_PERSONAL_ACCESS_TOKEN", "")
     if not qoder_token:
@@ -56,7 +57,7 @@ async def main(
             risk_config=risk_config,
             enable_discovery=not fixed_watchlist,
         )
-        fills = await core.startup()
+        fills = await core.startup(reset_risk=reset_risk)
         logger.info(
             "core started: account=%s, config=%s, discovery=%s, watchlist=%s, rebuild_fills=%d",
             account_id,
@@ -91,6 +92,12 @@ if __name__ == "__main__":
         action="store_true",
         help="disable scheduled SCREEN discovery and trade only --watchlist",
     )
+    parser.add_argument(
+        "--reset-risk",
+        action="store_true",
+        help="clear today's DEFENSIVE or HALTED mode at startup; loss limits restart from "
+        "current equity",
+    )
     args = parser.parse_args()
     logging.basicConfig(
         level=logging.INFO,
@@ -100,5 +107,13 @@ if __name__ == "__main__":
         logging.getLogger(noisy).setLevel(logging.WARNING)
     symbols = [s.strip() for s in args.watchlist.split(",") if s.strip()]
     asyncio.run(
-        main(args.account, args.db, symbols, args.config, args.seconds, args.fixed_watchlist)
+        main(
+            args.account,
+            args.db,
+            symbols,
+            args.config,
+            args.seconds,
+            args.fixed_watchlist,
+            args.reset_risk,
+        )
     )
