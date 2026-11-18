@@ -2,7 +2,7 @@ import asyncio
 import sqlite3
 import time
 from collections.abc import Awaitable, Callable, Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -219,6 +219,9 @@ async def test_early_close_gate_and_close(tmp_path: Path) -> None:
     clock.now = datetime(2026, 11, 27, 21, 1, tzinfo=UTC)  # 16:01 ET
     await restarted.step()
     assert store.last_session_event("session_close") == closed_at
+    report = store.session_report(date(2026, 11, 27))
+    assert report is not None and report.window_end == closed_at
+    assert report.window_start == datetime(2026, 11, 27, 14, 30, tzinfo=UTC)  # the 09:30 open
 
 
 @pytest.mark.parametrize(
@@ -885,6 +888,11 @@ async def test_pre_close_overnight_gate_session_close_and_preopen_gating(tmp_pat
     assert [(e.symbol, e.detail, e.resolved_at) for e in alerts] == [
         ("US.AAPL", "EXIT unfilled at session close; position carried overnight", None)
     ]
+    # The close also writes the day's attribution report.
+    report = store.session_report(date(2026, 11, 16))
+    assert report is not None and report.window_end == clock.now
+    assert report.gate_exits == 1 and report.alerts == {"EXIT_BLOCKED": 1}
+    assert [s.symbol for s in report.symbols] == ["US.AAPL", "US.NVDA"]
 
 
 async def test_concurrent_lane0_stop_wins_over_slow_inflight_llm(tmp_path: Path) -> None:

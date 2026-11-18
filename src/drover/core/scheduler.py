@@ -44,6 +44,7 @@ from drover.core.store import StateStore
 from drover.core.triggers import DEFAULT_TRIGGER_CONFIG, TriggerConfig, TriggerDetector
 from drover.execution.executor import OrderExecutor
 from drover.execution.reflex import Lane0Runner, record_fill_triggers
+from drover.research.attribution import session_report, summary_line
 from drover.risk.config import DEFAULT_RISK_CONFIG, RiskConfig
 from drover.risk.engine import PlanVerdict, RiskEngine
 from drover.screener import DEFAULT_SCREENER_CONFIG, DiscoveryService, ScreenerConfig
@@ -1328,6 +1329,7 @@ class DroverCore:
                 last_pt = await asyncio.to_thread(self._store.last_equity_time)
                 if cash is not None and last_pt != at:
                     await asyncio.to_thread(self._store.save_cash, cash, at, snapshot=True)
+                await self._write_session_report(at)
             await self._ingestor.poll_daily_bars()
             await asyncio.to_thread(self._store.record_session_event, "session_close", at)
             logger.info("completed session_close housekeeping")
@@ -1337,6 +1339,19 @@ class DroverCore:
         except BrokerError:
             logger.exception("session_close failed; will retry on next tick")
             return False
+
+    async def _write_session_report(self, at: datetime) -> None:
+        """Attribute the session once its orders are final and the closing equity is saved."""
+        try:
+            report = await asyncio.to_thread(session_report, self._store, at)
+        except Exception:
+            # Reporting must never block close housekeeping; the failure is logged in full.
+            logger.exception("session attribution report failed")
+            return
+        if report is None:
+            return
+        await asyncio.to_thread(self._store.save_session_report, report, generated_at=at)
+        logger.info("%s", summary_line(report))
 
     async def _maybe_heartbeat(self, at: datetime) -> None:
         last = await asyncio.to_thread(self._store.last_heartbeat)

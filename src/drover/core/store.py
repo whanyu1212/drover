@@ -12,7 +12,7 @@ import sqlite3
 import threading
 from collections.abc import Collection, Generator, Sequence
 from contextlib import contextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -37,6 +37,8 @@ from drover.core.models import (
     Position,
     Quote,
     RiskStateSnapshot,
+    SessionActivity,
+    SessionReport,
     SymbolPlan,
     TriggerType,
     Urgency,
@@ -233,6 +235,15 @@ _MIGRATIONS: list[str] = [
     ALTER TABLE equity_snapshots ADD COLUMN risk_mode TEXT;
     ALTER TABLE agent_runs ADD COLUMN completed INTEGER NOT NULL DEFAULT 1;
     """,
+    # v7: one end-of-session attribution report per New York session date.
+    """
+    CREATE TABLE session_reports (
+        session_date TEXT PRIMARY KEY,
+        report_version INTEGER NOT NULL,
+        generated_us INTEGER NOT NULL,
+        report_json TEXT NOT NULL
+    );
+    """,
 ]
 
 STATE_SCHEMA_VERSION = len(_MIGRATIONS)
@@ -245,14 +256,14 @@ _SESSION_KEY_PREFIX = "session:"
 BENCHMARK_SYMBOL = "US.SPY"
 _OPEN_STATUSES = (OrderStatus.SUBMITTED.value, OrderStatus.PARTIALLY_FILLED.value)
 # Execution events that stay open until resolved and surface as dashboard issues meanwhile.
-_ALERT_KINDS = (
+ALERT_KINDS = (
     "OUTCOME_UNKNOWN",
     "CANCEL_FAILED",
     "EXIT_BLOCKED",
     "STOP_UNPROTECTED",
     "AGENT_BUDGET_EXHAUSTED",
 )
-_ALERT_KIND_SQL = ", ".join("?" * len(_ALERT_KINDS))
+_ALERT_KIND_SQL = ", ".join("?" * len(ALERT_KINDS))
 
 
 def _us(moment: datetime) -> int:
@@ -623,24 +634,7 @@ class StateStore:
             params = (*params, limit)
         with self._lock:
             rows = self._db.execute(query, params).fetchall()
-        return [
-            Order(
-                order_id=row["order_id"],
-                symbol=row["symbol"],
-                side=OrderSide(row["side"]),
-                qty=row["qty"],
-                limit_price=row["limit_price"],
-                status=OrderStatus(row["status"]),
-                status_code=row["status_code"],
-                filled_qty=row["filled_qty"],
-                avg_fill_price=row["avg_fill_price"],
-                ref=row["ref"],
-                created_at=_dt(row["created_us"]),
-                updated_at=_dt(row["updated_us"]),
-                arrival_price=row["arrival_price"],
-            )
-            for row in rows
-        ]
+        return [_row_to_order(row) for row in rows]
 
     def _save_sync_time(self, key: str, at: datetime) -> None:
         with self._transaction() as db:
@@ -694,18 +688,7 @@ class StateStore:
                 "ORDER BY ts_us, cum_qty",
                 () if limit is None else (limit,),
             ).fetchall()
-        return [
-            Fill(
-                order_id=row["order_id"],
-                symbol=row["symbol"],
-                side=OrderSide(row["side"]),
-                qty=row["qty"],
-                price=row["price"],
-                ts=_dt(row["ts_us"]),
-                ref=row["ref"],
-            )
-            for row in rows
-        ]
+        return [_row_to_fill(row) for row in rows]
 
     # Watchlist
 
@@ -980,6 +963,65 @@ class StateStore:
                 _mark_triggers_consumed(db, run_id, consumed_trigger_ids)
         return run_id
 
+    def session_activity(self, since: datetime, until: datetime) -> SessionActivity:
+        """Fills, orders created, plan revisions, events, equity and agent spend in a window."""
+        window = (_us(since), _us(until))
+        with self._lock:
+            fills = self._db.execute(
+                "SELECT * FROM fills WHERE ts_us BETWEEN ? AND ? ORDER BY ts_us, cum_qty", window
+            ).fetchall()
+            orders = self._db.execute(
+                "SELECT * FROM orders WHERE created_us BETWEEN ? AND ? ORDER BY created_us",
+                window,
+            ).fetchall()
+            plans = self._db.execute(
+                "SELECT * FROM plan_history WHERE updated_us BETWEEN ? AND ? ORDER BY plan_id",
+                window,
+            ).fetchall()
+            events = self._db.execute(
+                "SELECT * FROM execution_events WHERE at_us BETWEEN ? AND ? ORDER BY event_id",
+                window,
+            ).fetchall()
+            equity = self._db.execute(
+                "SELECT * FROM equity_snapshots WHERE ts_us BETWEEN ? AND ? ORDER BY ts_us",
+                window,
+            ).fetchall()
+            runs = self._db.execute(
+                "SELECT COUNT(*), COALESCE(SUM(credits), 0) FROM agent_runs "
+                "WHERE started_us BETWEEN ? AND ?",
+                window,
+            ).fetchone()
+        return SessionActivity(
+            fills=tuple(_row_to_fill(row) for row in fills),
+            orders=tuple(_row_to_order(row) for row in orders),
+            plan_revisions=tuple(_row_to_plan(row) for row in plans),
+            events=tuple(_row_to_event(row) for row in events),
+            equity=tuple(_row_to_equity(row) for row in equity),
+            agent_runs=int(runs[0]),
+            agent_credits=float(runs[1]),
+        )
+
+    def save_session_report(self, report: SessionReport, *, generated_at: datetime) -> None:
+        """Store a session's report, replacing any earlier one for the same date."""
+        with self._transaction() as db:
+            db.execute(
+                "INSERT OR REPLACE INTO session_reports VALUES (?,?,?,?)",
+                (
+                    report.session_date.isoformat(),
+                    report.report_version,
+                    _us(generated_at),
+                    report.model_dump_json(),
+                ),
+            )
+
+    def session_report(self, session_date: date) -> SessionReport | None:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT report_json FROM session_reports WHERE session_date=?",
+                (session_date.isoformat(),),
+            ).fetchone()
+        return SessionReport.model_validate_json(row["report_json"]) if row else None
+
     def credits_since(self, since: datetime) -> float:
         """Agent credits spent by runs started at or after `since` (unreported counts as 0)."""
         with self._lock:
@@ -1143,7 +1185,7 @@ class StateStore:
                     "SELECT * FROM execution_events ORDER BY CASE WHEN resolved_us IS NULL "
                     f"AND kind IN ({_ALERT_KIND_SQL}) THEN 0 ELSE 1 END, "
                     "event_id DESC LIMIT ?",
-                    (*_ALERT_KINDS, limit),
+                    (*ALERT_KINDS, limit),
                 ).fetchall()
                 equity = self._db.execute(
                     "SELECT * FROM equity_snapshots ORDER BY ts_us DESC LIMIT ?", (equity_limit,)
@@ -1170,24 +1212,12 @@ class StateStore:
                     unresolved_execution_count=self._db.execute(
                         "SELECT COUNT(*) FROM execution_events WHERE resolved_us IS NULL "
                         f"AND kind IN ({_ALERT_KIND_SQL})",
-                        _ALERT_KINDS,
+                        ALERT_KINDS,
                     ).fetchone()[0],
                     fills=tuple(self.fills(limit=limit)),
                     triggers=tuple(_row_to_trigger(row) for row in triggers),
                     agent_runs=tuple(self.agent_runs(limit=limit)),
-                    equity=tuple(
-                        EquitySnapshot(
-                            at=_dt(row["ts_us"]),
-                            total_assets=row["total_assets"],
-                            cash=row["cash"],
-                            market_value=row["market_value"],
-                            spy_price=row["spy_price"],
-                            risk_mode=(
-                                PortfolioRiskMode(row["risk_mode"]) if row["risk_mode"] else None
-                            ),
-                        )
-                        for row in reversed(equity)
-                    ),
+                    equity=tuple(_row_to_equity(row) for row in reversed(equity)),
                     runtime=runtime,
                     lane_activity=tuple(
                         LaneActivity(
@@ -1199,19 +1229,7 @@ class StateStore:
                         )
                         for row in lanes
                     ),
-                    execution_events=tuple(
-                        ExecutionEvent(
-                            event_id=row["event_id"],
-                            kind=row["kind"],
-                            symbol=row["symbol"],
-                            detail=row["detail"],
-                            order_id=row["order_id"],
-                            ref=row["ref"],
-                            at=_dt(row["at_us"]),
-                            resolved_at=_dt(row["resolved_us"]) if row["resolved_us"] else None,
-                        )
-                        for row in events
-                    ),
+                    execution_events=tuple(_row_to_event(row) for row in events),
                     account_updated_at=self._read_sync_time(_ACCOUNT_SYNC_KEY),
                     quotes_received_at=self._read_sync_time("quotes_received"),
                     quote_receipts={row["symbol"]: _dt(row["received_us"]) for row in receipts},
@@ -1263,6 +1281,60 @@ def _row_to_quote(row: sqlite3.Row) -> Quote:
         low=row["low"],
         volume=row["volume"],
         ts=_dt(row["ts_us"]),
+    )
+
+
+def _row_to_fill(row: sqlite3.Row) -> Fill:
+    return Fill(
+        order_id=row["order_id"],
+        symbol=row["symbol"],
+        side=OrderSide(row["side"]),
+        qty=row["qty"],
+        price=row["price"],
+        ts=_dt(row["ts_us"]),
+        ref=row["ref"],
+    )
+
+
+def _row_to_order(row: sqlite3.Row) -> Order:
+    return Order(
+        order_id=row["order_id"],
+        symbol=row["symbol"],
+        side=OrderSide(row["side"]),
+        qty=row["qty"],
+        limit_price=row["limit_price"],
+        status=OrderStatus(row["status"]),
+        status_code=row["status_code"],
+        filled_qty=row["filled_qty"],
+        avg_fill_price=row["avg_fill_price"],
+        ref=row["ref"],
+        created_at=_dt(row["created_us"]),
+        updated_at=_dt(row["updated_us"]),
+        arrival_price=row["arrival_price"],
+    )
+
+
+def _row_to_event(row: sqlite3.Row) -> ExecutionEvent:
+    return ExecutionEvent(
+        event_id=row["event_id"],
+        kind=row["kind"],
+        symbol=row["symbol"],
+        detail=row["detail"],
+        order_id=row["order_id"],
+        ref=row["ref"],
+        at=_dt(row["at_us"]),
+        resolved_at=_dt(row["resolved_us"]) if row["resolved_us"] else None,
+    )
+
+
+def _row_to_equity(row: sqlite3.Row) -> EquitySnapshot:
+    return EquitySnapshot(
+        at=_dt(row["ts_us"]),
+        total_assets=row["total_assets"],
+        cash=row["cash"],
+        market_value=row["market_value"],
+        spy_price=row["spy_price"],
+        risk_mode=PortfolioRiskMode(row["risk_mode"]) if row["risk_mode"] else None,
     )
 
 
