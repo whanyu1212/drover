@@ -3,10 +3,11 @@
 import logging
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from enum import StrEnum
 from zoneinfo import ZoneInfo
 
+from drover.core import market_calendar
 from drover.core.models import (
     CashBalance,
     OrderSide,
@@ -85,12 +86,13 @@ class RiskEngine:
         if cash is None:
             raise RuntimeError("cannot evaluate risk mode before cash is loaded into StateStore")
         quotes = {q.symbol: q for q in self._store.quotes()}
-        equity = mark_equity(cash, self._store.positions(), quotes)
+        positions = self._store.positions()
+        equity = mark_equity(cash, positions, quotes)
         prior = self._store.risk_state()
 
         if prior is None or _new_ny_session(prior.updated_at, at):
-            day_start = equity
-            peak = equity
+            day_start = _day_start_equity(cash, positions, quotes, equity, at)
+            peak = max(day_start, equity)
             base_mode = PortfolioRiskMode.NORMAL
         else:
             day_start = prior.day_start_equity
@@ -423,6 +425,36 @@ class RiskEngine:
         ):
             return PortfolioRiskMode.DEFENSIVE
         return PortfolioRiskMode.NORMAL
+
+
+def _day_start_equity(
+    cash: CashBalance,
+    positions: Sequence[Position],
+    quotes: Mapping[str, Quote],
+    equity: float,
+    at: datetime,
+) -> float:
+    """The equity a new day's P&L is measured from, on its first evaluation at `at`.
+
+    During the session (the core was down at the open) the day runs from the prior close, not
+    from now. Outside it the live mark is used: before the open a quote's prev_close can still
+    be the close before last, and after the close the session is already over.
+    """
+    session = market_calendar.session_at(at)
+    if session is None or not session.open <= at < session.close:
+        return equity
+    prior_mv = sum(_prior_close_value(p, quotes.get(p.symbol), session.day) for p in positions)
+    return cash.total_assets - cash.market_value + prior_mv
+
+
+def _prior_close_value(position: Position, quote: Quote | None, day: date) -> float:
+    if quote is None:
+        return position.market_value
+    if quote.ts.astimezone(NEW_YORK).date() == day and quote.prev_close > 0:
+        return position.qty * quote.prev_close
+    # A quote not refreshed since an earlier session has a close no later than the prior one as
+    # its last price (its prev_close is older still); a zero prev_close is unusable.
+    return position.qty * quote.last_price
 
 
 def _new_ny_session(previous: datetime, current: datetime) -> bool:

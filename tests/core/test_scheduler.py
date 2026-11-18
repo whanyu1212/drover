@@ -113,11 +113,14 @@ def _make_core(
     risk_config: RiskConfig = DEFAULT_RISK_CONFIG,
     screen_handler: Any = None,
     on_heartbeat: Any = None,
+    broker: FakeBroker | None = None,
 ) -> tuple[FakeBroker, StateStore, DroverCore]:
-    broker = FakeBroker(cash=1_000_000.0, clock=clock)
-    broker.set_quote(_quote("US.SPY", 600.0, clock.now))
-    for sym in watchlist:
-        broker.set_quote(_quote(sym, 141.0, clock.now))
+    """A core on `tmp_path/drover.db`; pass the previous `broker` to restart over the same state."""
+    if broker is None:
+        broker = FakeBroker(cash=1_000_000.0, clock=clock)
+        broker.set_quote(_quote("US.SPY", 600.0, clock.now))
+        for sym in watchlist:
+            broker.set_quote(_quote(sym, 141.0, clock.now))
     store = StateStore(tmp_path / "drover.db")
     ingestor = Ingestor(
         broker,
@@ -1610,6 +1613,143 @@ async def test_overnight_gate_edge_cases_preserve_valid_targets_and_flat_keeps(
     msft_p = store.plan("US.MSFT")
     assert nvda_p is not None and nvda_p.stance is PlanStance.TARGET and nvda_p.hold_overnight
     assert msft_p is not None and msft_p.stance is PlanStance.KEEP
+
+
+def _keep(symbol: str, *, hold: bool = True) -> PlanUpdate:
+    return PlanUpdate(
+        symbol=symbol,
+        stance=PlanStance.KEEP,
+        stop_price=135.0,
+        hold_overnight=hold,
+        confidence=0.8,
+        thesis="Holding.",
+        invalidation="Below 135.",
+        reason="Keep.",
+    )
+
+
+async def _noop_runner(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]) -> AgentRun:
+    return AgentRun()
+
+
+async def test_gate_exits_lapsed_approvals(tmp_path: Path) -> None:
+    """Friday's approvals do not cover Monday's close; Monday's do."""
+    friday = datetime(2026, 11, 13, 20, 50, tzinfo=UTC)
+    clock = Clock(datetime(2026, 11, 16, 20, 46, tzinfo=UTC))  # Mon 15:46 ET
+    broker, store, core = _make_core(
+        tmp_path, clock, _noop_runner, watchlist=("US.NVDA", "US.META", "US.AAPL")
+    )
+    for sym in ("US.NVDA", "US.META"):
+        oid = await broker.place_limit_order(
+            OrderRequest(symbol=sym, side=OrderSide.BUY, qty=100, limit_price=141.0, ref=sym)
+        )
+        broker.fill(oid, 100, 141.0)
+    await core.startup()
+    store.save_plan(_keep("US.NVDA"), approved_weight=None, updated_at=friday)
+    store.save_plan(_keep("US.META"), approved_weight=None, updated_at=clock.now)
+    store.save_plan(
+        PlanUpdate(
+            symbol="US.AAPL",
+            stance=PlanStance.TARGET,
+            target_weight=0.05,
+            stop_price=135.0,
+            hold_overnight=True,
+            confidence=0.8,
+            thesis="Unfilled entry.",
+            invalidation="Below 135.",
+            reason="Enter.",
+        ),
+        approved_weight=0.05,
+        updated_at=friday,
+    )
+
+    flattened = await core.scheduler.enforce_overnight_gate(at=clock.now)
+
+    assert sorted(flattened) == ["US.AAPL", "US.NVDA"]
+    nvda = store.plan("US.NVDA")
+    assert nvda is not None and nvda.stance is PlanStance.EXIT
+    assert "approval for the 2026-11-13 close has lapsed" in nvda.reason
+    meta = store.plan("US.META")
+    assert meta is not None and meta.stance is PlanStance.KEEP and meta.hold_overnight
+
+
+async def test_restart_next_session_late_fill(tmp_path: Path) -> None:
+    """A restart drill: a buy fills while the core is down overnight.
+
+    The restarted core records the fill once, measures the day from the prior close, and
+    still requires the holding's overnight approval to be renewed before the next close.
+    """
+    clock = Clock(datetime(2026, 11, 16, 20, 30, tzinfo=UTC))  # Mon 15:30 ET
+    broker, store, core = _make_core(tmp_path, clock, _noop_runner)
+    await core.startup()
+    oid = await broker.place_limit_order(
+        OrderRequest(symbol="US.NVDA", side=OrderSide.BUY, qty=100, limit_price=141.0, ref="p:1")
+    )
+    store.save_plan(_keep("US.NVDA"), approved_weight=None, updated_at=clock.now)
+    store.close()  # the core goes down before the close with the buy still working
+
+    broker.fill(oid, 100, 140.0)
+    clock.now = datetime(2026, 11, 17, 16, 0, tzinfo=UTC)  # Tue 11:00 ET
+    broker.set_quote(_quote("US.NVDA", 139.0, clock.now).model_copy(update={"prev_close": 141.0}))
+    broker, store, core = _make_core(tmp_path, clock, _noop_runner, broker=broker)
+
+    fills = await core.startup()
+    await core.step()
+
+    assert [(f.order_id, f.qty) for f in fills] == [(oid, 100)]
+    assert [(f.order_id, f.qty) for f in store.fills()] == [(oid, 100)]
+    risk = store.risk_state()
+    # Cash after the 140 fill plus the shares at Monday's close (141): not cost, not live (139).
+    assert risk is not None and risk.day_start_equity == pytest.approx(986_000.0 + 14_100.0)
+    clock.now = datetime(2026, 11, 17, 20, 46, tzinfo=UTC)  # Tue 15:46 ET
+    assert await core.scheduler.enforce_overnight_gate(at=clock.now) == ["US.NVDA"]
+
+
+async def test_stale_pre_close_review_dropped(tmp_path: Path) -> None:
+    """A 15:45 review still failing after midnight is dropped, not run against today's close."""
+
+    async def failing_runner(
+        role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]
+    ) -> AgentRun:
+        raise RuntimeError("agent unavailable")
+
+    clock = Clock(datetime(2026, 11, 16, 20, 46, tzinfo=UTC))  # Mon 15:46 ET
+    broker, store, core = _make_core(tmp_path, clock, failing_runner)
+    oid = await broker.place_limit_order(
+        OrderRequest(symbol="US.NVDA", side=OrderSide.BUY, qty=100, limit_price=141.0, ref="p:1")
+    )
+    broker.fill(oid, 100, 141.0)
+    await core.startup()
+    store.save_plan(_keep("US.NVDA"), approved_weight=None, updated_at=clock.now)
+    await core.step()
+    assert any(t.type is TriggerType.PORTFOLIO_REVIEW for t in store.pending_triggers())
+
+    clock.now = datetime(2026, 11, 17, 5, 5, tzinfo=UTC)  # Tue 00:05 ET
+    await core.step()
+
+    plan = store.plan("US.NVDA")
+    assert plan is not None and plan.stance is PlanStance.KEEP
+    assert not any(t.type is TriggerType.PORTFOLIO_REVIEW for t in store.pending_triggers())
+
+
+async def test_restart_after_close_completes_close(tmp_path: Path) -> None:
+    """A core that was down at 16:00 cancels, reports and records the close on restart."""
+    clock = Clock(datetime(2026, 11, 16, 20, 50, tzinfo=UTC))  # Mon 15:50 ET
+    broker, store, core = _make_core(tmp_path, clock, _noop_runner)
+    await core.startup()
+    await broker.place_limit_order(
+        OrderRequest(symbol="US.NVDA", side=OrderSide.BUY, qty=100, limit_price=140.0, ref="p:1")
+    )
+    store.close()
+
+    clock.now = datetime(2026, 11, 16, 21, 20, tzinfo=UTC)  # Mon 16:20 ET
+    broker, store, core = _make_core(tmp_path, clock, _noop_runner, broker=broker)
+    await core.startup()
+    await core.step()
+
+    assert store.orders(open_only=True) == []
+    assert store.last_session_event("session_close") == clock.now
+    assert store.session_report(date(2026, 11, 16)) is not None
 
 
 async def test_scheduler_renders_full_session_indicators_and_daily_returns_from_startup(

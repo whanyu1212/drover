@@ -319,15 +319,17 @@ class ThreeLaneScheduler:
             flattened: list[str] = []
             cfg_hash = self._risk.config.config_hash()
             gate = _overnight_gate_label(at)
+            closing = market_calendar.session_on_or_after(at).day
 
             for sym in sorted(held_syms):
                 plan = plan_by_sym.get(sym)
-                if _valid_overnight_plan(plan, quotes.get(sym)) or _already_immediate_exit(plan):
+                approved = _valid_overnight_plan(plan, quotes.get(sym), closing)
+                if approved or _already_immediate_exit(plan):
                     continue
                 await self._save_gate_exit(
                     sym,
                     thesis=plan.thesis if plan is not None else "Pre-close overnight gate exit.",
-                    reason=f"{gate} overnight gate: hold_overnight/stop_price not satisfied.",
+                    reason=f"{gate} overnight gate: {_overnight_failure(plan, closing)}.",
                     at=at,
                     cfg_hash=cfg_hash,
                 )
@@ -338,7 +340,7 @@ class ThreeLaneScheduler:
                 if (
                     plan.symbol in held_syms
                     or plan.stance is not PlanStance.TARGET
-                    or plan.hold_overnight
+                    or plan.overnight_session == closing
                 ):
                     continue
                 await self._save_gate_exit(
@@ -460,6 +462,16 @@ class ThreeLaneScheduler:
         phase = str(lead.details.get("phase") or "")
         is_pre_close = lead.type is TriggerType.PORTFOLIO_REVIEW and phase == "pre_close"
 
+        if is_pre_close and (
+            market_calendar.session_on_or_after(lead.ts).day
+            != market_calendar.session_on_or_after(at).day
+        ):
+            # A pre-close review still pending once its session's date has passed (retries
+            # kept failing, or the core was down) is dropped: its gate would judge yesterday's
+            # approvals against today's close. That session's gate ran each tick to the close.
+            logger.warning("dropping the pre-close review from %s: its session has ended", lead.ts)
+            await asyncio.to_thread(self._store.consume_triggers, consumed_ids)
+            return True
         if not reviewed:
             await asyncio.to_thread(self._store.consume_triggers, consumed_ids)
             return True
@@ -1388,12 +1400,20 @@ def _lane1_reviewed_symbols(
     return sorted(held_syms | open_syms | active_syms)
 
 
-def _valid_overnight_plan(plan: SymbolPlan | None, quote: Quote | None) -> bool:
-    if plan is None or plan.stance is PlanStance.EXIT or not plan.hold_overnight:
+def _valid_overnight_plan(plan: SymbolPlan | None, quote: Quote | None, closing: date) -> bool:
+    """Whether `plan` may hold through the `closing` session's close."""
+    if plan is None or plan.stance is PlanStance.EXIT or plan.overnight_session != closing:
         return False
     if plan.stop_price is None:
         return False
     return quote is None or plan.stop_price < quote.last_price
+
+
+def _overnight_failure(plan: SymbolPlan | None, closing: date) -> str:
+    approved_for = plan.overnight_session if plan is not None else None
+    if approved_for is not None and approved_for != closing:
+        return f"hold_overnight approval for the {approved_for} close has lapsed"
+    return "hold_overnight/stop_price not satisfied"
 
 
 def _already_immediate_exit(plan: SymbolPlan | None) -> bool:

@@ -417,3 +417,43 @@ def test_plan_records_run_and_adjustments(store: StateStore) -> None:
     assert ev.plan is not None and ev.plan.originating_run_id == 3
     assert ev.plan.adjustments == ("clamped weight 0.250 -> 0.150 (symbol cap)",)
     assert ev.plan.adjustments == ev.adjustments
+
+
+MON_1100 = datetime(2026, 11, 16, 16, 0, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("at", "quote_at", "prev_close", "day_start"),
+    [
+        # First evaluation during the session: the day runs from the prior close (100).
+        (MON_1100, MON_1100, 100.0, 1_000_000.0),
+        # Before the open prev_close may lag a session, so the live mark (95) is used.
+        (datetime(2026, 11, 16, 13, 0, tzinfo=UTC), None, 100.0, 995_000.0),
+        # After the close the session is over: the live mark, so it cannot halt a past day.
+        (datetime(2026, 11, 16, 23, 0, tzinfo=UTC), None, 100.0, 995_000.0),
+        # A quote not refreshed since Friday: its last price is the prior close.
+        (MON_1100, datetime(2026, 11, 13, 21, 0, tzinfo=UTC), 100.0, 995_000.0),
+        # An unusable prev_close falls back to the live mark.
+        (MON_1100, MON_1100, 0.0, 995_000.0),
+    ],
+)
+def test_first_daily_evaluation_baseline(
+    tmp_path: Path, at: datetime, quote_at: datetime | None, prev_close: float, day_start: float
+) -> None:
+    store = StateStore(tmp_path / "drover.db")
+    store.publish_account(
+        [],
+        [Position(symbol="US.NVDA", qty=1_000, avg_cost=90.0, market_value=100_000)],
+        CashBalance(
+            cash=900_000, buying_power=1_800_000, total_assets=1_000_000, market_value=100_000
+        ),
+        at=at,
+        snapshot=True,
+    )
+    quote = _quote("US.NVDA", 95.0, quote_at or at).model_copy(update={"prev_close": prev_close})
+    store.upsert_quotes([quote], received_at=at)
+
+    state, _ = RiskEngine(store).update_risk_mode(at=at)
+
+    assert state.day_start_equity == day_start
+    assert state.session_peak_equity == day_start
