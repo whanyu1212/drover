@@ -113,6 +113,10 @@ class Ingestor:
     def set_watchlist(self, symbols: Collection[str]) -> None:
         self._watchlist = frozenset(symbols)
 
+    def watchlist_symbols(self) -> list[str]:
+        """The active session watchlist, without holdings."""
+        return sorted(self._watchlist)
+
     def set_account_lock(self, lock: asyncio.Lock | None) -> None:
         """Serialize account polls with order placement and cancellation reconciliation."""
         self._account_lock = lock

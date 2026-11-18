@@ -213,6 +213,12 @@ class AgentRunRecord(_Model):
     # between. `accepted_count` counts proposals accepted, which can exceed the plans that
     # name the run: a repeated EXIT keeps the existing (possibly core-written) plan.
     completed: bool = True
+    # Which agent ran: the model the SDK reported (None if it never answered), hashes of the
+    # system prompt and tool definitions it was given, and the SDK version.
+    model: str | None = None
+    system_prompt_sha256: str | None = None
+    tools_sha256: str | None = None
+    sdk_version: str | None = None
 
 
 class BookLevel(_Model):
@@ -564,6 +570,65 @@ class EquitySnapshot(_Model):
     # Context for attribution: the benchmark price and risk mode when the snapshot was taken.
     spy_price: float | None = None
     risk_mode: PortfolioRiskMode | None = None
+    # Data quality at snapshot time, in seconds since receipt; None where nothing was received.
+    account_sync_age_s: float | None = None
+    spy_quote_age_s: float | None = None
+    max_position_quote_age_s: float | None = None
+    missing_position_quotes: int | None = None
+
+
+class ReceivedBar(_Model):
+    """One version of a bar as received; a forming bar has several before it closes."""
+
+    bar: Bar
+    closed: bool
+    received_at: datetime
+
+
+class ReceivedQuote(_Model):
+    """A polled quote as it was received, for point-in-time replay."""
+
+    quote: Quote
+    received_at: datetime
+
+
+class OrderEvent(_Model):
+    """An order's status or filled quantity as Drover first saw it."""
+
+    order_id: str
+    status: OrderStatus
+    status_code: int
+    filled_qty: int
+    avg_fill_price: float | None
+    broker_updated_at: datetime
+    seen_at: datetime
+    source: Literal["submitted", "sync"]
+
+
+class ScreenRecord(_Model):
+    """One deterministic screen pass and the ranked candidates it handed the shortlist."""
+
+    screen_id: int
+    phase: Literal["pre_open", "post_open"]
+    bootstrap: bool  # whether the shortlist prompt allowed a full replacement
+    at: datetime
+    universe_count: int
+    candidates: tuple[RankedCandidate, ...]
+
+
+class WatchlistRevision(_Model):
+    """The tradable watchlist from `updated_at` until the next revision.
+
+    `source` is "screen" for a committed screen, "fixed" for `--fixed-watchlist`, and
+    "startup" for what a discovery-mode core trades from startup until its next screen.
+    """
+
+    revision_id: int
+    updated_at: datetime
+    source: Literal["screen", "fixed", "startup"]
+    screen_id: int | None
+    symbols: tuple[str, ...]
+    entries: tuple[WatchlistEntry, ...]  # empty for a fixed watchlist
 
 
 class CoreRuntime(_Model):

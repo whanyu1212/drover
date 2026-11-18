@@ -6,6 +6,7 @@ off; nothing is loaded from the host; a `PreToolUse` hook enforces the role's ex
 allowlist and argument checks; and the run is cut off cleanly at the role's timeout.
 """
 
+import hashlib
 import json
 import logging
 import tempfile
@@ -33,6 +34,7 @@ from qoder_agent_sdk import (
     access_token,
     create_sdk_mcp_server,
 )
+from qoder_agent_sdk import __version__ as SDK_VERSION
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +73,33 @@ class ToolCall:
     duration_ms: float | None = None
 
 
+@dataclass(frozen=True)
+class AgentIdentity:
+    """What an agent run was given: hashes of its instructions and tools, and the SDK."""
+
+    system_prompt_sha256: str
+    tools_sha256: str
+    sdk_version: str
+
+
+def agent_identity(role: AgentRole, tools: Sequence[SdkMcpTool[Any]]) -> AgentIdentity:
+    """Hash the system prompt and the tool definitions (name, description, input schema).
+
+    Tools are hashed in the order given, as the agent sees them; JSON keys are sorted so the
+    hash depends only on content.
+    """
+    definitions = [
+        {"name": t.name, "description": t.description, "input_schema": t.input_schema}
+        for t in tools
+    ]
+    canonical = json.dumps(definitions, sort_keys=True, separators=(",", ":"), default=str)
+    return AgentIdentity(
+        system_prompt_sha256=hashlib.sha256(role.system_prompt.encode()).hexdigest(),
+        tools_sha256=hashlib.sha256(canonical.encode()).hexdigest(),
+        sdk_version=SDK_VERSION,
+    )
+
+
 @dataclass
 class AgentRun:
     tool_calls: list[ToolCall] = field(default_factory=lambda: list[ToolCall]())
@@ -79,16 +108,24 @@ class AgentRun:
     credits: float | None = None
     duration_s: float = 0.0
     timed_out: bool = False
+    # The models the run's usage was attributed to (comma-joined), else the model named on
+    # the assistant messages; None until either arrives.
+    model: str | None = None
+    # Set by the caller that built the role and tools, so failed runs carry it too.
+    identity: AgentIdentity | None = None
 
     def record(self, message: object) -> None:
-        """Take the final text, turn count and credits from the SDK's message stream."""
+        """Take the final text, model, turn count and credits from the SDK's message stream."""
         if isinstance(message, AssistantMessage):
+            self.model = message.model or self.model
             for block in message.content:
                 if isinstance(block, TextBlock):
                     self.final_text = block.text
         elif isinstance(message, ResultMessage):
             self.num_turns = message.num_turns
             self.credits = message.total_credits
+            if message.model_usage:
+                self.model = ",".join(sorted(message.model_usage))
 
     def record_tool_result(
         self, name: str, args: Mapping[str, Any], output: str, duration_ms: float

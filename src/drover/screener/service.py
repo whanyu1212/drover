@@ -9,7 +9,7 @@ from typing import Any, Literal
 
 from qoder_agent_sdk import SdkMcpTool
 
-from drover.agent.runtime import AgentRole, AgentRun
+from drover.agent.runtime import AgentRole, AgentRun, agent_identity
 from drover.agent.shortlist import (
     NEW_YORK,
     build_shortlist_prompt,
@@ -116,6 +116,14 @@ class DiscoveryService:
             phase == "post_open"
             and not _watchlist_fresh_today(prior_watchlist, watchlist_at, prompt_at)
         )
+        screen_id = await asyncio.to_thread(
+            self._store.record_screen,
+            phase=phase,
+            bootstrap=unrestricted,
+            at=snapshots_at,
+            universe_count=quant.universe_count,
+            candidates=quant.candidates,
+        )
         prompt = build_shortlist_prompt(
             phase=phase,
             at=prompt_at,
@@ -205,6 +213,7 @@ class DiscoveryService:
             bootstrap=unrestricted,
             reference_prices=reference_prices,
             snapshots_at=snapshots_at,
+            screen_id=screen_id,
         )
         await self._record_run(
             role=role,
@@ -251,6 +260,7 @@ class DiscoveryService:
                 excluded_symbols=self._config.excluded_symbols,
             ),
         ]
+        identity = agent_identity(role, tools)
         started_at = self._clock()
         budget_block = (
             await asyncio.to_thread(self._credit_budget.blocked, started_at)
@@ -260,7 +270,8 @@ class DiscoveryService:
         if budget_block is not None:
             # Handled like a failed run: keep the prior watchlist, or seed quant picks.
             logger.warning("shortlist skipped: %s", budget_block)
-            return [], [f"shortlist skipped: {budget_block}"], AgentRun(), started_at, True
+            skipped = AgentRun(identity=identity)
+            return [], [f"shortlist skipped: {budget_block}"], skipped, started_at, True
         try:
             run = await self._agent_runner(role, prompt, tools)
         except (BrokerAuthError, asyncio.CancelledError):
@@ -275,10 +286,11 @@ class DiscoveryService:
             return (
                 [],
                 [f"shortlist runner error: {type(exc).__name__}: {exc}"],
-                AgentRun(duration_s=duration),
+                AgentRun(duration_s=duration, identity=identity),
                 started_at,
                 True,
             )
+        run.identity = identity
         return accepted, rejected, run, started_at, False
 
     async def _resolve_reference_prices(
@@ -324,6 +336,7 @@ class DiscoveryService:
         bootstrap: bool = False,
         reference_prices: Mapping[str, float],
         snapshots_at: datetime,
+        screen_id: int,
     ) -> tuple[list[WatchlistEntry], set[str]]:
         async with self._lock_ctx():
             positions = await asyncio.to_thread(self._store.positions)
@@ -363,7 +376,10 @@ class DiscoveryService:
                 fallback_candidates=quant_candidates,
             )
             await asyncio.to_thread(
-                self._store.replace_watchlist, final_entries, updated_at=commit_at
+                self._store.replace_watchlist,
+                final_entries,
+                updated_at=commit_at,
+                screen_id=screen_id,
             )
             self._ingestor.set_watchlist([entry.symbol for entry in final_entries])
 
@@ -403,6 +419,10 @@ class DiscoveryService:
             duration_s=run.duration_s,
             timed_out=run.timed_out,
             started_at=started_at,
+            model=run.model,
+            system_prompt_sha256=run.identity.system_prompt_sha256 if run.identity else None,
+            tools_sha256=run.identity.tools_sha256 if run.identity else None,
+            sdk_version=run.identity.sdk_version if run.identity else None,
         )
         await asyncio.to_thread(
             self._store.record_agent_run, record, consumed_trigger_ids=consumed_ids
