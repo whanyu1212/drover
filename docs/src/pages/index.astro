@@ -179,7 +179,7 @@ const total = String(slides.length).padStart(2, '0');
             </svg>
             <ul class="deck-map-list">
               <li><span class="deck-role deck-role-plain">Outside</span><b>Moomoo paper account</b><small>Quotes, account and orders. Only the core holds the token.</small></li>
-              <li class="deck-map-core"><span class="deck-role">Python core</span><b>Data intake → SQLite whiteboard</b><small>Lane 0 handles risk, stops and orders every poll, with no LLM. The scheduler wakes agents when something happens.</small></li>
+              <li class="deck-map-core"><span class="deck-role">Python core</span><b>Data intake → SQLite whiteboard</b><small>Lane 0 checks risk, stops and orders without the LLM. News polls separately and can wake agents.</small></li>
               <li class="deck-map-ai"><span class="deck-role deck-role-ai">AI sandbox</span><b>Qoder agents</b><small>Shortlist and Decision, using only Drover’s tools. No broker token.</small></li>
               <li><span class="deck-role deck-role-plain">Viewer</span><b>Quant Terminal</b><small>A read-only live feed.</small></li>
             </ul>
