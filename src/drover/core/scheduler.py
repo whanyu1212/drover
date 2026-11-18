@@ -1250,7 +1250,7 @@ class DroverCore:
         """Execute one deterministic poll -> Lane 0 -> triggers -> session -> scheduler cycle."""
         now = self._clock()
         update = await self._ingestor.tick()
-        if update.any_data:
+        if update.any_data or update.poll_failed:
             await self._process_tick(update)
             if self._news_wake.is_set():
                 await self._process_news()
