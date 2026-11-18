@@ -1,4 +1,4 @@
-/** Typed v1.0 mock telemetry and fixtures for the Quant Terminal cockpit. */
+/** Typed v1.0 mock telemetry and fixtures for the Drover Live dashboard. */
 
 export type RiskMode = 'NORMAL' | 'DEFENSIVE' | 'HALTED';
 export type SurfaceMode = 'obsidian' | 'polar';

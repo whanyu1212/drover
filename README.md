@@ -4,7 +4,7 @@
 
 Plan-driven AI paper-trading system for the **Moomoo SG x Qoder AI Trading Agent Challenge**.
 
-**Quant Terminal (dashboard):** [drover-web.vercel.app](https://drover-web.vercel.app). It shows demo data unless connected to a local dashboard API.
+**Drover Live (dashboard):** [drover-web.vercel.app](https://drover-web.vercel.app). It shows demo data unless connected to a local dashboard API.
 
 ## How It Works
 
@@ -56,7 +56,7 @@ Instead of wiring an LLM directly to an order pipe (`Event → LLM → Order`), 
 | `src/drover/diagnostics` | Sanitized read-only Moomoo polling latency, receipt-gap, and quote-age measurement harness |
 | `src/drover/research` | Zero-credit 15m/1d preset backtest harness (`run_backtest`); `ReplayBroker` & attribution planned |
 | `src/drover/dashboard` | Read-only FastAPI backend streaming live `StateStore` updates over Server-Sent Events |
-| `web/` | Quant Terminal Astro app (`/` Cockpit + `/decisions` Execution & MCP log; Vercel-ready with mock/replay fallback) |
+| `web/` | Drover Live Astro app (`/` Cockpit + `/decisions` Execution & MCP log; Vercel-ready with mock/replay fallback) |
 | `docs/` | Eleven-slide design deck in Paper & Night editions (GitHub Pages-ready) |
 | `scripts/` & `spikes/` | Live broker smoke checks, ingestion runner, moomoo PKCE OAuth login, Qoder SDK probes |
 
@@ -139,7 +139,7 @@ thresholds unimplemented until market-hours measurements support them. This prob
 not include strategy execution or order-submission load, so validate again during the
 supervised paper session before treating the thresholds as operational guarantees.
 
-### Quant Terminal dashboard (`web/`, Vercel)
+### Drover Live dashboard (`web/`, Vercel)
 
 For a supervised local session, run the read-only API alongside the core:
 
@@ -165,7 +165,7 @@ refreshes, and 150 seconds for the core heartbeat (written every 60 seconds). Th
 dashboard indicators, not trading safety gates. A fresh receipt does not prove a recent
 exchange trade; market-session classification currently remains unknown.
 
-The terminal keeps last-known values on disconnection, marks them stale, and reconnects
+Drover Live keeps last-known values on disconnection, marks them stale, and reconnects
 with bounded backoff. Live views show recorded equity/exposure, plans, working orders,
 run summaries, and unresolved execution issues. Missing values stay unavailable. SPY
 comparison, full causal traces, per-tool timing, and recorded-session replay remain planned.
