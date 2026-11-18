@@ -502,3 +502,42 @@ def test_news_trigger_payload_fenced_and_sanitized_in_prompt() -> None:
     )
     assert "<untrusted_market_text>" in source_only
     assert "· Reuters] (new item)" in source_only
+
+
+@pytest.mark.parametrize(
+    ("hold", "at", "shown"),
+    [
+        (True, CLOSE - timedelta(minutes=10), "hold_overnight=True (covers the 2026-11-13 close)"),
+        (
+            True,
+            datetime(2026, 11, 16, 20, 46, tzinfo=UTC),  # the next session's pre-close review
+            "hold_overnight=lapsed (approval was for the 2026-11-13 close; "
+            "set it again to hold tonight)",
+        ),
+        (False, CLOSE - timedelta(minutes=10), "hold_overnight=False"),
+    ],
+)
+def test_prompt_shows_overnight_approval(hold: bool, at: datetime, shown: str) -> None:
+    prior = SymbolPlan(
+        plan_id=3,
+        symbol="US.NVDA",
+        stance=PlanStance.KEEP,
+        stop_price=135.0,
+        hold_overnight=hold,
+        confidence=0.8,
+        thesis="Holding the breakout.",
+        invalidation="Below 135.",
+        reason="Keep.",
+        updated_at=CLOSE - timedelta(minutes=15),
+    )
+
+    prompt = build_prompt(
+        [SymbolContext(symbol="US.NVDA", quote=None, prior_plan=prior)],
+        at=at,
+        cash=CashBalance(
+            cash=1_000_000, buying_power=2_000_000, total_assets=1_000_000, market_value=0
+        ),
+        positions=[],
+    )
+
+    assert shown in prompt

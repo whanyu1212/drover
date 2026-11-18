@@ -4,7 +4,7 @@ import itertools
 import logging
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, time
+from datetime import date, datetime, time
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
@@ -263,6 +263,15 @@ def _describe_plan(plan: PlanUpdate) -> str:
     return f"{plan.stance} {plan.symbol}"
 
 
+def _overnight_text(plan: SymbolPlan, closing: date) -> str:
+    approved_for = plan.overnight_session
+    if approved_for is None:
+        return "False"
+    if approved_for == closing:
+        return f"True (covers the {closing} close)"
+    return f"lapsed (approval was for the {approved_for} close; set it again to hold tonight)"
+
+
 def _overnight_gate_line(at: datetime) -> str:
     session = market_calendar.session_at(at)
     gate, close = (
@@ -274,7 +283,8 @@ def _overnight_gate_line(at: datetime) -> str:
     return (
         f"OVERNIGHT GATE ({gate}){early}: Every held position MUST set hold_overnight=True with "
         'a valid stop_price below market, or stance="EXIT" — unapproved positions flatten '
-        f"automatically before {close}."
+        f"automatically before {close}. An approval covers one session only; approvals from "
+        "an earlier session have lapsed and must be set again."
     )
 
 
@@ -323,8 +333,9 @@ def build_prompt(
     if overnight_gate_warning:
         lines.append(_overnight_gate_line(at))
 
+    closing = market_calendar.session_on_or_after(at).day
     for ctx in contexts:
-        lines.extend(["", _format_symbol_block(ctx, held_by_sym.get(ctx.symbol), equity)])
+        lines.extend(["", _format_symbol_block(ctx, held_by_sym.get(ctx.symbol), equity, closing)])
     return "\n".join(lines)
 
 
@@ -370,7 +381,9 @@ def _format_regime_chip(quote: Quote, bars: Sequence[Bar] = ()) -> str:
     return chip
 
 
-def _format_symbol_block(ctx: SymbolContext, held: Position | None, equity: float) -> str:
+def _format_symbol_block(
+    ctx: SymbolContext, held: Position | None, equity: float, closing: date
+) -> str:
     lines = [f"=== {ctx.symbol} ==="]
     if ctx.triggers:
         lines.extend(_format_trigger_lines(ctx.triggers))
@@ -384,7 +397,7 @@ def _format_symbol_block(ctx: SymbolContext, held: Position | None, equity: floa
     if ind_line is not None:
         lines.append(ind_line)
 
-    lines.extend(_format_plan_section(ctx))
+    lines.extend(_format_plan_section(ctx, closing))
     if ctx.bars:
         shown_bars = sorted(ctx.bars, key=lambda b: b.end)[-MAX_DISPLAY_BARS:]
         lines.append(
@@ -482,13 +495,13 @@ def _format_indicators(ind: SymbolIndicators) -> str | None:
     return f"Indicators: {', '.join(parts)}" if parts else None
 
 
-def _format_plan_section(ctx: SymbolContext) -> list[str]:
+def _format_plan_section(ctx: SymbolContext, closing: date) -> list[str]:
     if ctx.prior_plan is not None:
         p = ctx.prior_plan
         return [
             f"Active plan (#{p.plan_id}): stance={p.stance}, approved_weight={p.approved_weight}, "
             f"stop={p.stop_price}, watch_levels={list(p.watch_levels)}, "
-            f"hold_overnight={p.hold_overnight}",
+            f"hold_overnight={_overnight_text(p, closing)}",
             f"  Thesis: {p.thesis}",
             f"  Invalidation: {p.invalidation}",
         ]

@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any
 
 import pytest
@@ -12,6 +12,7 @@ from drover.core.models import (
     PlanStance,
     PlanUpdate,
     ScreenFilter,
+    SymbolPlan,
     Urgency,
     WatchlistCandidate,
     WatchlistEntry,
@@ -185,3 +186,32 @@ def test_watchlist_candidate_validates_prefix_and_stop_below_ceiling() -> None:
             stop_price=142.0,
             screen_score=0.8,
         )
+
+
+@pytest.mark.parametrize(
+    ("updated_at", "hold", "session"),
+    [
+        (datetime(2026, 11, 16, 13, 0, tzinfo=UTC), True, date(2026, 11, 16)),  # Mon pre-open
+        # A pre-close review that finishes just after the close still covers that close.
+        (datetime(2026, 11, 16, 21, 0, 20, tzinfo=UTC), True, date(2026, 11, 16)),
+        (datetime(2026, 11, 14, 15, 0, tzinfo=UTC), True, date(2026, 11, 16)),  # Saturday
+        (datetime(2026, 11, 26, 15, 0, tzinfo=UTC), True, date(2026, 11, 27)),  # Thanksgiving
+        (datetime(2026, 11, 16, 13, 0, tzinfo=UTC), False, None),
+    ],
+)
+def test_overnight_approval_session(updated_at: datetime, hold: bool, session: date | None) -> None:
+    """An approval covers the close of its New York trading date, or the next session's."""
+    plan = SymbolPlan(
+        plan_id=1,
+        symbol="US.NVDA",
+        stance=PlanStance.KEEP,
+        stop_price=135.0,
+        hold_overnight=hold,
+        confidence=0.8,
+        thesis="t",
+        invalidation="i",
+        reason="r",
+        updated_at=updated_at,
+    )
+
+    assert plan.overnight_session == session

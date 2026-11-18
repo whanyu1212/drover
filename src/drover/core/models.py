@@ -6,6 +6,8 @@ from typing import Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from drover.core import market_calendar
+
 # moomoo stores up to 100 bytes of order note; Drover uses it to tie orders to plans.
 MAX_ORDER_REF_BYTES = 100
 
@@ -167,6 +169,18 @@ class SymbolPlan(_Model):
         if self.stance is PlanStance.EXIT and self.approved_weight not in (None, 0.0):
             raise ValueError("EXIT stance cannot carry a positive approved_weight")
         return self
+
+    @property
+    def overnight_session(self) -> date | None:
+        """The session whose close `hold_overnight` covers, or None without an approval.
+
+        An approval covers the close of the session on the New York date of the revision that
+        set it (the next session on a non-trading day), so it must be renewed every session it
+        is meant to hold through. A review that finishes just after the close still covers it.
+        """
+        if not self.hold_overnight:
+            return None
+        return market_calendar.session_on_or_after(self.updated_at).day
 
 
 class RiskStateSnapshot(_Model):

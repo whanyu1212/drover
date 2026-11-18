@@ -151,6 +151,18 @@ def previous_trading_day(day: date) -> date:
     return cursor
 
 
+def session_on_or_after(at: datetime) -> Session:
+    """The session on `at`'s New York date, or the next one when that date is not trading.
+
+    Raises:
+        UnsupportedCalendarDateError: the search runs past the calendar's coverage.
+    """
+    day = at.astimezone(NEW_YORK).date()
+    while (session := session_for(day)) is None:
+        day += timedelta(days=1)
+    return session
+
+
 def latest_completed_session(at: datetime) -> date:
     """The most recent session whose close is at or before `at`."""
     session = session_at(at)
