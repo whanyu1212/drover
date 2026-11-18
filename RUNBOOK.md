@@ -96,14 +96,20 @@ There are two ways to stop, and they leave the account in different states.
 - **Kill switch: flatten and stay flat.** Run `touch data/KILL`. The core enters `HALTED` on its
   next tick, cancels its working orders and sells the long positions with marketable limit
   orders during regular hours. Fills are not guaranteed; check the broker until the positions
-  are gone. `HALTED` lasts for the rest of the New York day. Remove `data/KILL` before the next
-  session, or the core halts again at startup.
+  are gone. `HALTED` lasts for the rest of the New York day unless you reset it (below).
+  Remove `data/KILL` before the next session, or the core halts again at startup.
 - **Ctrl-C: stop the process, keep the positions.** Positions and any working orders stay at
   the broker. Stops exist only in Drover, so **nothing protects a position while the core is
   down.** Use this for a restart, not to get out of the market.
 
 To restart, run the same start command. The core rebuilds orders, fills and positions from the
 broker before it trades again, and its order references prevent duplicate submissions.
+
+**Resuming the same day after a halt or `DEFENSIVE`:** remove `data/KILL` if it exists, stop
+the core with Ctrl-C, and start it once with `--reset-risk` added to the start command. The core
+returns to `NORMAL` and measures the rest of the day's loss limits from current equity. Sell
+orders the halt placed keep working, and the agents must re-enter. Leave the flag off later
+restarts, or it would also clear a new halt.
 
 ## After the close
 
