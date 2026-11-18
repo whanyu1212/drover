@@ -40,7 +40,7 @@ Instead of wiring an LLM directly to an order pipe (`Event → LLM → Order`), 
 ```
 
 - **Plans, not one-shot orders:** Agents submit `PlanUpdate`s (`TARGET` weight, `KEEP` to trail stops/levels without trading, or `EXIT`), never raw share counts. Deterministic code clamps weights, enforces `NORMAL → DEFENSIVE → HALTED` drawdown modes, fires tick-level stops, and converges limit orders.
-- **Three-lane scheduler:** **Lane 0** runs `<10 ms` Python reflexes on every poll; **Lane 1** runs scheduled portfolio reviews and `08:45` / `10:05 ET` screens; **Lane 2** coalesces per-symbol triggers into fresh snapshots built at pull time.
+- **Three-lane scheduler:** **Lane 0** runs Python risk checks, stops, and order convergence on the ingestion loop; **Lane 1** runs scheduled portfolio reviews and `08:45` / `10:05 ET` screens; **Lane 2** coalesces per-symbol triggers into fresh snapshots built at pull time. Headline polling runs in a separate task, so the quote and stop loop does not await headline requests. Both paths still share broker authentication, and the 5-second quote cadence is nominal, not an end-to-end latency guarantee.
 - **Zero-credential agent boundary:** Agents connect only to Drover's in-process MCP server (`drover`), never directly to `mcp.moomoo.com`. Broker tokens stay in the core, news HTML is stripped in Python, and swapping `MoomooBroker` for `ReplayBroker` or `HistoricalSim` gives zero-lookahead parity.
 
 ## Repository Layout
