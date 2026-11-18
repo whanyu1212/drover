@@ -397,6 +397,13 @@ class ThreeLaneScheduler:
             and t.details.get("phase") == phase
             and bool(t.details.get("bootstrap")) == bootstrap
         ]
+        if lead.type is TriggerType.PORTFOLIO_REVIEW and phase == "pre_close":
+            # A stale pre-close review is dropped unrun, so never batch it with today's: that
+            # would consume today's once-per-session review along with it.
+            lead_session = market_calendar.session_on_or_after(lead.ts).day
+            batch = [
+                t for t in batch if market_calendar.session_on_or_after(t.ts).day == lead_session
+            ]
         consumed_ids = [t.trigger_id for t in batch if t.trigger_id is not None]
 
         if lead.type is TriggerType.SCREEN:

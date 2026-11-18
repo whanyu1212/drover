@@ -1732,6 +1732,44 @@ async def test_stale_pre_close_review_dropped(tmp_path: Path) -> None:
     assert not any(t.type is TriggerType.PORTFOLIO_REVIEW for t in store.pending_triggers())
 
 
+async def test_stale_pre_close_drop_keeps_today(tmp_path: Path) -> None:
+    """Restarting in today's pre-close window drops yesterday's review but still runs today's."""
+    tuesday = datetime(2026, 11, 17, 20, 46, tzinfo=UTC)  # Tue 15:46 ET
+    pre_close_calls: list[datetime] = []
+
+    async def runner(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]) -> AgentRun:
+        if clock.now < tuesday:
+            raise RuntimeError("agent unavailable")
+        if "PORTFOLIO_REVIEW:PRE_CLOSE" in prompt:
+            pre_close_calls.append(clock.now)
+        return AgentRun(num_turns=1, credits=0.0)
+
+    clock = Clock(datetime(2026, 11, 16, 20, 46, tzinfo=UTC))  # Mon 15:46 ET
+    broker, store, core = _make_core(tmp_path, clock, runner)
+    oid = await broker.place_limit_order(
+        OrderRequest(symbol="US.NVDA", side=OrderSide.BUY, qty=100, limit_price=141.0, ref="p:1")
+    )
+    broker.fill(oid, 100, 141.0)
+    await core.startup()
+    store.save_plan(_keep("US.NVDA"), approved_weight=None, updated_at=clock.now)
+    await core.step()
+    clock.now = datetime(2026, 11, 16, 21, 5, tzinfo=UTC)  # Mon 16:05 ET, close runs
+    await core.step()
+    assert store.last_session_event("session_close") == clock.now
+    assert any(t.type is TriggerType.PORTFOLIO_REVIEW for t in store.pending_triggers())
+    store.close()
+
+    clock.now = tuesday
+    broker.set_quote(_quote("US.SPY", 600.0, clock.now))
+    broker.set_quote(_quote("US.NVDA", 141.0, clock.now))
+    broker, store, core = _make_core(tmp_path, clock, runner, broker=broker)
+    await core.startup()
+    await core.step()
+
+    assert pre_close_calls == [tuesday]
+    assert not any(t.type is TriggerType.PORTFOLIO_REVIEW for t in store.pending_triggers())
+
+
 async def test_restart_after_close_completes_close(tmp_path: Path) -> None:
     """A core that was down at 16:00 cancels, reports and records the close on restart."""
     clock = Clock(datetime(2026, 11, 16, 20, 50, tzinfo=UTC))  # Mon 15:50 ET
