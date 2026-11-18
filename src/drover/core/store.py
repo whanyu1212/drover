@@ -485,7 +485,7 @@ class StateStore:
                 if closed and (row is None or not row["closed"]):
                     newly_closed.append(bar)
                 values = (bar.open, bar.high, bar.low, bar.close, bar.volume, int(closed))
-                if row is not None and tuple(row) == values:
+                if row is not None and tuple(row) == values and _has_bar_history(db, key):
                     continue
                 db.execute(
                     """INSERT INTO bars VALUES (?,?,?,?,?,?,?,?,?)
@@ -1776,6 +1776,16 @@ def _order_tuple(order: Order) -> tuple[Any, ...]:
         _us(order.created_at),
         _us(order.updated_at),
         order.arrival_price,
+    )
+
+
+def _has_bar_history(db: sqlite3.Connection, key: tuple[str, str, int]) -> bool:
+    """Whether a bar has any history; a bar cached before v8 has none until re-received."""
+    return (
+        db.execute(
+            "SELECT 1 FROM bar_history WHERE symbol=? AND interval=? AND end_us=? LIMIT 1", key
+        ).fetchone()
+        is not None
     )
 
 

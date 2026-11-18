@@ -1030,6 +1030,24 @@ def test_upgrades_v7_keeping_data(db_path: Path) -> None:
     upgraded.bind_account("5817449", at=T0)  # an unbound file binds to its first account
 
 
+def test_upgrade_records_refetched_bars(db_path: Path) -> None:
+    """A bar cached before v8 enters history on its first receipt after the upgrade."""
+    end = T0 + timedelta(minutes=15)
+    store = StateStore(db_path)
+    store.upsert_bars([_bar(end)], end)
+    store.close()
+    with sqlite3.connect(db_path) as raw:
+        raw.executescript(_DROP_V8 + "PRAGMA user_version = 7;")
+    upgraded = StateStore(db_path)
+    refetched_at = end + timedelta(hours=1)
+
+    upgraded.upsert_bars([_bar(end)], refetched_at)
+    upgraded.upsert_bars([_bar(end)], refetched_at + timedelta(minutes=1))  # unchanged
+
+    history = upgraded.bar_history("US.AAPL", BarInterval.M15)
+    assert [(h.bar.end, h.closed, h.received_at) for h in history] == [(end, True, refetched_at)]
+
+
 def test_account_binding_refuses_other_account(db_path: Path) -> None:
     store = StateStore(db_path)
     store.bind_account("5817449", at=T0)
