@@ -1,6 +1,6 @@
 """Domain types shared by the core, the agents, the risk engine and the broker adapters."""
 
-from datetime import datetime
+from datetime import date, datetime
 from enum import StrEnum
 from typing import Any, Literal, Self
 
@@ -576,6 +576,79 @@ class ExecutionEvent(_Model):
     ref: str | None = None
     at: datetime
     resolved_at: datetime | None = None
+
+
+class SessionActivity(_Model):
+    """Everything recorded during one session window, read in one snapshot for reporting."""
+
+    fills: tuple[Fill, ...]
+    orders: tuple[Order, ...]  # orders created in the window
+    plan_revisions: tuple[SymbolPlan, ...]
+    events: tuple[ExecutionEvent, ...]
+    equity: tuple[EquitySnapshot, ...]
+    agent_runs: int
+    agent_credits: float
+
+
+class SymbolAttribution(_Model):
+    """One symbol's session P&L, marked to market against the prior close.
+
+    Shares carried in start at the prior close and fills update an average cost, so
+    `realized_pnl` is what today's sells locked in and `unrealized_pnl` what the shares held at
+    the close are up or down on that basis; together they are the day's mark-to-market P&L.
+    Both are None when the symbol has no quote to price it.
+    """
+
+    symbol: str
+    start_qty: int
+    end_qty: int
+    bought_qty: int
+    sold_qty: int
+    realized_pnl: float | None
+    unrealized_pnl: float | None
+
+    @property
+    def day_pnl(self) -> float | None:
+        if self.realized_pnl is None or self.unrealized_pnl is None:
+            return None
+        return self.realized_pnl + self.unrealized_pnl
+
+
+class SessionReport(_Model):
+    """End-of-session attribution (spec: daily attribution report)."""
+
+    report_version: int = 1
+    session_date: date
+    window_start: datetime
+    window_end: datetime
+    start_equity: float | None
+    end_equity: float | None
+    net_return_pct: float | None
+    spy_return_pct: float | None
+    max_drawdown_pct: float | None
+    turnover: float | None  # filled value / average equity
+    orders_placed: int
+    ordered_qty: int
+    filled_qty: int  # of the orders placed this session
+    fill_ratio: float | None
+    unfilled_orders: int
+    slippage_bps: float | None  # value-weighted fill vs arrival price; positive is a cost
+    fills_without_arrival: int
+    risk_modes: tuple[PortfolioRiskMode, ...]  # modes seen, in order, repeats collapsed
+    stop_exits: int
+    target_exits: int
+    gate_exits: int
+    halt_flattens: int
+    alerts: dict[str, int]
+    agent_runs: int
+    agent_credits: float
+    symbols: tuple[SymbolAttribution, ...]
+
+    @property
+    def excess_return_pct(self) -> float | None:
+        if self.net_return_pct is None or self.spy_return_pct is None:
+            return None
+        return self.net_return_pct - self.spy_return_pct
 
 
 class DashboardState(_Model):

@@ -31,7 +31,7 @@ from drover.execution.executor import (
 from drover.risk.engine import RiskEngine
 
 logger = logging.getLogger(__name__)
-_HALT_EXIT_REASON = "Flatten open position on transition to HALTED mode."
+HALT_EXIT_REASON = "Flatten open position on transition to HALTED mode."
 
 
 @dataclass(frozen=True)
@@ -159,7 +159,7 @@ class Lane0Runner:
                 confidence=1.0,
                 thesis=prior.thesis if prior else "HALTED emergency flatten.",
                 invalidation="Portfolio entered HALTED mode.",
-                reason=_HALT_EXIT_REASON,
+                reason=HALT_EXIT_REASON,
             )
             await asyncio.to_thread(
                 self._store.save_plan,
@@ -267,7 +267,7 @@ def _is_halt_exit_plan(plan: SymbolPlan | None, halted_at: datetime | None) -> b
         plan is not None
         and plan.stance is PlanStance.EXIT
         and plan.urgency is Urgency.IMMEDIATE
-        and plan.reason == _HALT_EXIT_REASON
+        and plan.reason == HALT_EXIT_REASON
         and halted_at is not None
         and plan.updated_at >= halted_at
     )

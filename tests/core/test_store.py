@@ -22,6 +22,7 @@ from drover.core.models import (
     Position,
     Quote,
     RiskStateSnapshot,
+    SessionReport,
     TriggerType,
     Urgency,
     WatchlistEntry,
@@ -225,6 +226,7 @@ _DROP_V6_COLUMNS = (
     "ALTER TABLE equity_snapshots DROP COLUMN risk_mode; "
 )
 _DROP_V6_RUN_COLUMN = "ALTER TABLE agent_runs DROP COLUMN completed; "
+_DROP_V7 = "DROP TABLE session_reports; "
 
 
 def test_upgrades_older_schema(db_path: Path) -> None:
@@ -246,6 +248,7 @@ def test_upgrades_older_schema(db_path: Path) -> None:
         DROP TABLE risk_state;
         DROP TABLE triggers;
         DROP TABLE agent_runs;
+        DROP TABLE session_reports;
         ALTER TABLE orders DROP COLUMN arrival_price;
         ALTER TABLE equity_snapshots DROP COLUMN spy_price;
         ALTER TABLE equity_snapshots DROP COLUMN risk_mode;
@@ -285,6 +288,7 @@ def test_upgrades_halt_timestamp(db_path: Path, mode: PortfolioRiskMode) -> None
             "DROP TABLE quote_receipts; ALTER TABLE risk_state DROP COLUMN halted_us; "
             + _DROP_V6_COLUMNS
             + _DROP_V6_RUN_COLUMN
+            + _DROP_V7
             + "PRAGMA user_version = 3;"
         )
 
@@ -774,11 +778,13 @@ def test_upgrades_v5_keeping_data(db_path: Path) -> None:
     )
     store.close()
     with sqlite3.connect(db_path) as raw:
-        raw.executescript(_DROP_V6_COLUMNS + _DROP_V6_RUN_COLUMN + "PRAGMA user_version = 5;")
+        raw.executescript(
+            _DROP_V6_COLUMNS + _DROP_V6_RUN_COLUMN + _DROP_V7 + "PRAGMA user_version = 5;"
+        )
 
     upgraded = StateStore(db_path)
 
-    assert upgraded.schema_version == STATE_SCHEMA_VERSION == 6
+    assert upgraded.schema_version == STATE_SCHEMA_VERSION
     kept = upgraded.plan("US.NVDA")
     assert kept is not None and kept.plan_id == plan.plan_id
     assert (kept.originating_run_id, kept.adjustments) == (None, ())
@@ -862,3 +868,79 @@ def test_refuses_newer_schema(db_path: Path) -> None:
 
     with pytest.raises(RuntimeError, match="newer than this code"):
         StateStore(db_path)
+
+
+def test_session_activity_window(store: StateStore) -> None:
+    """Only rows inside [since, until) are returned, with the window's agent spend."""
+    store.record_submitted_order(_order(order_id="old", created_at=T0 - timedelta(days=1)))
+    store.record_submitted_order(_order(order_id="new", ref="plan-1:2", arrival_price=101.0))
+    store.apply_orders(
+        [
+            _order(
+                order_id="new",
+                ref="plan-1:2",
+                status=OrderStatus.FILLED,
+                filled_qty=10,
+                avg_fill_price=101.5,
+            )
+        ],
+        synced_at=T0,
+    )
+    until = T0 + timedelta(hours=1)
+    for at, credits in ((T0 - timedelta(days=1), 9.0), (T0, 0.4), (T0, 0.35), (until, 5.0)):
+        store.record_agent_run(
+            AgentRunRecord(
+                lane=2,
+                role="decision",
+                prompt="p",
+                accepted_count=0,
+                duration_s=1.0,
+                credits=credits,
+                started_at=at,
+            )
+        )
+
+    activity = store.session_activity(T0 - timedelta(hours=1), until)
+
+    assert [o.order_id for o in activity.orders] == ["new"]
+    assert activity.orders[0].arrival_price == 101.0
+    assert [(f.order_id, f.qty, f.price) for f in activity.fills] == [("new", 10, 101.5)]
+    assert (activity.agent_runs, activity.agent_credits) == (2, pytest.approx(0.75))
+
+
+def test_session_report_round_trip_replaces(store: StateStore) -> None:
+    def report(credits: float) -> SessionReport:
+        return SessionReport(
+            session_date=T0.date(),
+            window_start=T0,
+            window_end=T0,
+            start_equity=None,
+            end_equity=None,
+            net_return_pct=None,
+            spy_return_pct=None,
+            max_drawdown_pct=None,
+            turnover=None,
+            orders_placed=0,
+            ordered_qty=0,
+            filled_qty=0,
+            fill_ratio=None,
+            unfilled_orders=0,
+            slippage_bps=None,
+            fills_without_arrival=0,
+            risk_modes=(),
+            stop_exits=0,
+            target_exits=0,
+            gate_exits=0,
+            halt_flattens=0,
+            alerts={},
+            agent_runs=0,
+            agent_credits=credits,
+            symbols=(),
+        )
+
+    store.save_session_report(report(1.0), generated_at=T0)
+    store.save_session_report(report(2.0), generated_at=T0 + timedelta(minutes=5))
+
+    saved = store.session_report(T0.date())
+    assert saved is not None and saved.agent_credits == 2.0
+    assert store.session_report(T0.date() - timedelta(days=1)) is None
