@@ -41,7 +41,7 @@ Instead of wiring an LLM directly to an order pipe (`Event → LLM → Order`), 
 
 - **Plans, not one-shot orders:** Agents submit `PlanUpdate`s (`TARGET` weight, `KEEP` to trail stops/levels without trading, or `EXIT`), never raw share counts. Deterministic code clamps weights, enforces `NORMAL → DEFENSIVE → HALTED` drawdown modes, fires tick-level stops, and converges limit orders.
 - **Three-lane scheduler:** **Lane 0** runs Python risk checks, stops, and order convergence on the ingestion loop; **Lane 1** runs scheduled portfolio reviews and `08:45` / `10:05 ET` screens; **Lane 2** coalesces per-symbol triggers into fresh snapshots built at pull time. Headline polling runs in a separate task, so the quote and stop loop does not await headline requests. Both paths still share broker authentication, and the 5-second quote cadence is nominal, not an end-to-end latency guarantee.
-- **Zero-credential agent boundary:** Agents connect only to Drover's in-process MCP server (`drover`), never directly to `mcp.moomoo.com`. Broker tokens stay in the core, news HTML is stripped in Python, and swapping `MoomooBroker` for `ReplayBroker` or `HistoricalSim` gives zero-lookahead parity.
+- **Zero-credential agent boundary:** Agents connect only to Drover's in-process MCP server (`drover`), never directly to `mcp.moomoo.com`. Broker tokens stay in the core, and news HTML is stripped in Python. Fixture replay runs the same core offline with recorded decisions and receipt-time market inputs.
 
 ## Repository Layout
 
@@ -54,7 +54,7 @@ Instead of wiring an LLM directly to an order pipe (`Event → LLM → Order`), 
 | `src/drover/execution` | Urgency-aware limit order convergence, `ref`-idempotent retries, fill reconciliation |
 | `src/drover/screener` | Two-pass US universe filter, quantitative factor ranker, shortlist seeding |
 | `src/drover/diagnostics` | Sanitized read-only Moomoo polling latency, receipt-gap, and quote-age measurement harness |
-| `src/drover/research` | Zero-credit 15m/1d preset backtest harness (`run_backtest`); `ReplayBroker` & attribution planned |
+| `src/drover/research` | Zero-credit preset backtests, session attribution, and fixed-watchlist fixture replay |
 | `src/drover/dashboard` | Read-only FastAPI backend streaming live `StateStore` updates over Server-Sent Events |
 | `web/` | Drover Live Astro app (`/` Cockpit + `/decisions` Execution & MCP log; Vercel-ready with mock/replay fallback) |
 | `docs/` | Eleven-slide design deck in Paper & Night editions (GitHub Pages-ready) |
@@ -107,6 +107,31 @@ receipt time, each order status or fill change as first seen, every version of e
 revision including the one in force at startup, the agent identity per run (model,
 prompt and tool hashes, SDK version), and data-quality ages on equity snapshots. Nothing
 is pruned yet.
+
+### Offline fixed-watchlist replay
+
+```bash
+uv run python scripts/replay_session.py tests/research/fixtures/fixed_watchlist_replay.json
+```
+
+The replay runs the core against a fresh in-memory SQLite store and prints plan revisions,
+order intents, observed fills, and the session report as JSON. The example starts flat,
+partially fills an entry, and exits at a stop before the close. Replay reads the JSON fixture
+without broker or agent credentials.
+
+Each frame's `at` is the receipt time for its quotes and bar revisions. Use one New York
+trading date covered by the project calendar and strictly increasing frame times. The first
+frame seeds market data and needs a quote for each watchlist symbol. Later frames may include
+15-minute bar observations, fills by order reference, and decision turns in invocation order.
+Market observations cover the fixed watchlist and the core's regime benchmarks.
+Each turn identifies its run label and evaluated symbols, including turns without a plan
+submission. A frame without a quote leaves the previous quote's receipt unchanged. A forming
+bar cannot become a closed bar until a closing observation arrives. Daily bars provide context.
+
+The fixture supplies starting cash, decision turns, and explicit fill quantities and prices.
+The broker fake derives account state from those fills. Replaying a full recorded paper
+session directly from the database still needs complete account and decision capture. A
+window that ends before the close returns a null report.
 
 ### Read-only polling measurements
 
