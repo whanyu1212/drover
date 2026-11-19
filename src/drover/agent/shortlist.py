@@ -35,7 +35,9 @@ NEW_YORK = ZoneInfo("America/New_York")
 SUBMIT_WATCHLIST = "submit_watchlist"
 SHORTLIST_TOOLS: frozenset[str] = SHORTLIST_READ_TOOL_NAMES | {SUBMIT_WATCHLIST}
 SHORTLIST_MAX_TURNS = 12
-SHORTLIST_TIMEOUT_S = 75.0
+# Live dry runs on 18 Nov took 86.5s, and one timed out at 75s mid-research. Screens run in
+# the agent worker, off the polling and stop loop, so a longer limit delays only agent work.
+SHORTLIST_TIMEOUT_S = 180.0
 
 SHORTLIST_SYSTEM_PROMPT = """\
 You are the shortlist agent of Drover, an automated US equities paper-trading system.
