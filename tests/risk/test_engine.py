@@ -206,6 +206,36 @@ def test_stale_step_keeps_forced_halt(store: StateStore) -> None:
     assert state is not None and state.mode is PortfolioRiskMode.HALTED
 
 
+@pytest.mark.parametrize(
+    ("halt_at", "late_tick_at"),
+    [
+        # Halt late in Monday's session; the late tick is stamped on Sunday's New York date.
+        (
+            datetime(2026, 11, 16, 20, 55, tzinfo=UTC),
+            datetime(2026, 11, 16, 4, 59, tzinfo=UTC),
+        ),
+        # Halt seconds after New York midnight; the late tick was stamped seconds before it.
+        (
+            datetime(2026, 11, 17, 5, 0, 5, tzinfo=UTC),
+            datetime(2026, 11, 17, 4, 59, 58, tzinfo=UTC),
+        ),
+    ],
+)
+def test_late_tick_keeps_halt(store: StateStore, halt_at: datetime, late_tick_at: datetime) -> None:
+    """A tick older than the persisted state cannot pull its timestamp back to the previous
+    New York date, which would make the next tick look like a new day and clear the halt."""
+    engine = RiskEngine(store)
+    engine.update_risk_mode(at=halt_at, force_halt=True)
+
+    late, _ = engine.update_risk_mode(at=late_tick_at)
+    following, _ = engine.update_risk_mode(at=halt_at + timedelta(seconds=30))
+
+    assert following.mode is PortfolioRiskMode.HALTED
+    assert following.halted_at == halt_at
+    assert late.updated_at == halt_at
+    assert following.updated_at == halt_at + timedelta(seconds=30)
+
+
 def test_clamps_symbol_and_gross_weights_across_pending_plans(store: StateStore) -> None:
     cfg = RiskConfig(max_symbol_weight=0.15, max_gross_exposure=0.25)
     engine = RiskEngine(store, cfg)
