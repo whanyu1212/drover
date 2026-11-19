@@ -141,6 +141,25 @@ request latency alone: account for polling gaps, source age, failures, and sampl
 probe does not include strategy execution or order-submission load, so validate again during
 a supervised paper session.
 
+**Results, 18 Nov 2026.** About 68 error-free minutes were measured: the open (09:30–10:33
+ET) and five minutes at noon (11:54–11:59 ET). They support keeping the 15-second and
+45-second gates:
+
+| Receipt gap | Typical | 99th percentile | Worst | Gate |
+| --- | --- | --- | --- | --- |
+| Quotes | 5.0s | 7.8s | 12.3s | 15s |
+| Account | 15.0s | 18.5s | 21.3s | 45s |
+
+A quote call typically took 0.34s; two took over 5s, and the slowest took 7.6s. Each worst gap
+came from a single slow call, not from other polls queued ahead of it. Midday, the close and
+order-submission load are not yet measured; the supervised sessions cover them.
+
+The outages later that morning were not latency. moomoo revokes a login's earlier access
+tokens a few minutes after any process refreshes the same login. Before #34, Drover read the
+resulting 401 as a transport error and failed every call until its next scheduled refresh.
+It now refreshes and retries. Keep the login for one process during a session (see
+[RUNBOOK.md](RUNBOOK.md)).
+
 ### Drover Live dashboard (`web/`, Vercel)
 
 For a supervised local session, run the read-only API alongside the core:
