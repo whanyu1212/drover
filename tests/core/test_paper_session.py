@@ -134,6 +134,13 @@ async def test_fixed_watchlist_session_reconciles(
     store = StateStore(path)
     core = _fixed_core(store, broker, clock, _decision)
     await core.startup()
+    [startup] = store.account_history(as_of=clock.now)
+    assert (startup.received_at, startup.complete, startup.cash.cash, startup.positions) == (
+        clock.now,
+        True,
+        STARTING_CASH,
+        (),
+    )
     await core.step()
     assert await broker.list_orders(clock.now) == store.orders() == []
     [watchlist] = store.watchlist_history()
@@ -160,8 +167,10 @@ async def test_fixed_watchlist_session_reconciles(
     )
     [position] = store.positions()
     assert (position.symbol, position.qty) == (SYMBOL, 100)
+    partial_entry_at = clock.now
 
-    clock.now = PRE_CLOSE - timedelta(seconds=5)
+    stop_at = PRE_CLOSE - timedelta(seconds=5)
+    clock.now = stop_at
     _set_price(broker, clock.now, 139.50)
     await core.step()
     [exit_order] = store.orders(open_only=True)
@@ -184,6 +193,19 @@ async def test_fixed_watchlist_session_reconciles(
     broker_cash = await broker.get_cash()
     assert store.cash() == broker_cash
     assert broker_cash.cash == pytest.approx(STARTING_CASH - 270)
+    observed_entry = store.account_history(as_of=partial_entry_at)[-1]
+    assert (observed_entry.received_at, observed_entry.complete, observed_entry.positions) == (
+        partial_entry_at,
+        True,
+        (position,),
+    )
+    assert any(
+        observation.received_at == stop_at and not observation.complete
+        for observation in store.account_history(as_of=stop_at)
+    )
+    observed_close = store.account_history(as_of=SESSION_CLOSE)[-1]
+    assert (observed_close.received_at, observed_close.complete) == (SESSION_CLOSE, True)
+    assert (observed_close.cash, observed_close.positions) == (broker_cash, ())
     assert await broker.list_orders(SESSION_OPEN) == [
         order.model_copy(update={"arrival_price": None}) for order in store.orders()
     ]

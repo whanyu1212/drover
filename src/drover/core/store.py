@@ -15,10 +15,12 @@ import threading
 from collections.abc import Collection, Generator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta
+from itertools import groupby
 from pathlib import Path
 from typing import Any, Literal, cast
 
 from drover.core.models import (
+    AccountObservation,
     AgentRunRecord,
     Bar,
     BarInterval,
@@ -326,6 +328,27 @@ _MIGRATIONS: list[str] = [
         bound_us INTEGER NOT NULL
     );
     """,
+    # v9: account publications retain cash and the entire position snapshot for replay.
+    """
+    CREATE TABLE account_history (
+        observation_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        received_us INTEGER NOT NULL,
+        complete INTEGER NOT NULL CHECK (complete IN (0, 1)),
+        cash REAL NOT NULL,
+        buying_power REAL NOT NULL,
+        total_assets REAL NOT NULL,
+        market_value REAL NOT NULL
+    );
+    CREATE INDEX account_history_by_receipt ON account_history (received_us, observation_id);
+    CREATE TABLE account_position_history (
+        observation_id INTEGER NOT NULL REFERENCES account_history (observation_id),
+        symbol TEXT NOT NULL,
+        qty INTEGER NOT NULL,
+        avg_cost REAL NOT NULL,
+        market_value REAL NOT NULL,
+        PRIMARY KEY (observation_id, symbol)
+    );
+    """,
 ]
 
 STATE_SCHEMA_VERSION = len(_MIGRATIONS)
@@ -333,6 +356,7 @@ STATE_SCHEMA_VERSION = len(_MIGRATIONS)
 _ORDER_SYNC_KEY = "orders"
 _HEARTBEAT_KEY = "heartbeat"
 _ACCOUNT_SYNC_KEY = "account_updated"
+_UTC_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _SESSION_KEY_PREFIX = "session:"
 # Benchmark recorded on equity snapshots for attribution.
 BENCHMARK_SYMBOL = "US.SPY"
@@ -367,6 +391,11 @@ def _us(moment: datetime) -> int:
 
 def _dt(micros: int) -> datetime:
     return datetime.fromtimestamp(micros / 1_000_000, UTC)
+
+
+def _account_receipt_us(moment: datetime) -> int:
+    # As-of comparisons must distinguish adjacent microseconds without float rounding.
+    return (moment.astimezone(UTC) - _UTC_EPOCH) // timedelta(microseconds=1)
 
 
 class StateStore:
@@ -642,12 +671,12 @@ class StateStore:
         equity_every: timedelta | None = None,
         complete: bool = True,
     ) -> list[Fill]:
-        """Publish a broker refresh and its successful receipt time atomically.
+        """Publish a broker refresh and its receipt history atomically.
 
         Pass `complete=False` when `orders` covers only a recent window: the refresh is still
         applied, but it does not count as a full account sync for freshness checks.
         """
-        with self._transaction():
+        with self._transaction() as db:
             fills = self.apply_orders(orders, synced_at=at)
             self.replace_positions(positions)
             last = self.last_equity_time()
@@ -668,7 +697,44 @@ class StateStore:
                         "AND order_id=? AND resolved_us IS NULL",
                         (_us(at), order.order_id),
                     )
+            _append_account_observation(db, received_at=at, complete=complete)
         return fills
+
+    def account_history(self, *, as_of: datetime) -> list[AccountObservation]:
+        """Read observations through an inclusive receipt cutoff in time and publication order."""
+        if as_of.utcoffset() is None:
+            raise ValueError("account history cutoff must be timezone-aware")
+        with self._lock:
+            rows: list[sqlite3.Row] = self._db.execute(
+                "SELECT h.*, p.symbol, p.qty, p.avg_cost, p.market_value AS position_market_value "
+                "FROM account_history AS h LEFT JOIN account_position_history AS p "
+                "USING (observation_id) WHERE h.received_us <= ? "
+                "ORDER BY h.received_us, h.observation_id, p.symbol",
+                (_account_receipt_us(as_of),),
+            ).fetchall()
+        observations: list[AccountObservation] = []
+        for observation_id, grouped_rows in groupby(rows, key=lambda row: row["observation_id"]):
+            batch = list(grouped_rows)
+            receipt = batch[0]
+            observations.append(
+                AccountObservation(
+                    observation_id=observation_id,
+                    received_at=_UTC_EPOCH + timedelta(microseconds=receipt["received_us"]),
+                    complete=bool(receipt["complete"]),
+                    cash=_row_to_cash(receipt),
+                    positions=tuple(
+                        Position(
+                            symbol=row["symbol"],
+                            qty=row["qty"],
+                            avg_cost=row["avg_cost"],
+                            market_value=row["position_market_value"],
+                        )
+                        for row in batch
+                        if row["symbol"] is not None
+                    ),
+                )
+            )
+        return observations
 
     def replace_positions(self, positions: Sequence[Position]) -> None:
         """Replace the whole position snapshot: the broker is the truth."""
@@ -731,14 +797,7 @@ class StateStore:
     def cash(self) -> CashBalance | None:
         with self._lock:
             row = self._db.execute("SELECT * FROM cash WHERE id=1").fetchone()
-        if row is None:
-            return None
-        return CashBalance(
-            cash=row["cash"],
-            buying_power=row["buying_power"],
-            total_assets=row["total_assets"],
-            market_value=row["market_value"],
-        )
+        return _row_to_cash(row) if row is not None else None
 
     def equity_points(self) -> list[tuple[datetime, float]]:
         with self._lock:
@@ -1616,6 +1675,36 @@ def _mark_triggers_consumed(
     db.execute(
         f"UPDATE triggers SET consumed_by_run_id=? WHERE trigger_id IN ({placeholders}){guard}",
         (run_id, *trigger_ids),
+    )
+
+
+def _append_account_observation(
+    db: sqlite3.Connection, *, received_at: datetime, complete: bool
+) -> None:
+    # Copy the state just published within the same transaction.
+    cursor = db.execute(
+        "INSERT INTO account_history "
+        "(received_us, complete, cash, buying_power, total_assets, market_value) "
+        "SELECT ?, ?, cash, buying_power, total_assets, market_value FROM cash WHERE id=1",
+        (_account_receipt_us(received_at), complete),
+    )
+    observation_id = cursor.lastrowid
+    if cursor.rowcount != 1 or observation_id is None:
+        raise RuntimeError("account publication did not record an observation")
+    db.execute(
+        "INSERT INTO account_position_history "
+        "(observation_id, symbol, qty, avg_cost, market_value) "
+        "SELECT ?, symbol, qty, avg_cost, market_value FROM positions",
+        (observation_id,),
+    )
+
+
+def _row_to_cash(row: sqlite3.Row) -> CashBalance:
+    return CashBalance(
+        cash=row["cash"],
+        buying_power=row["buying_power"],
+        total_assets=row["total_assets"],
+        market_value=row["market_value"],
     )
 
 

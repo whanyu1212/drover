@@ -105,8 +105,13 @@ The core records point-in-time history for later replay: every polled quote with
 receipt time, each order status or fill change as first seen, every version of each bar
 (forming and closed) as received, each screen's ranked candidates, every watchlist
 revision including the one in force at startup, the agent identity per run (model,
-prompt and tool hashes, SDK version), and data-quality ages on equity snapshots. Nothing
-is pruned yet.
+prompt and tool hashes, SDK version), and data-quality ages on equity snapshots.
+
+Schema v9 also records cash and the full position snapshot on every successful account
+publication, including startup, regular polls, and partial order reconciliation. Each
+observation has a receipt time and a publication ID that orders receipts with the same
+timestamp. Only a full reconciliation updates account freshness. Upgraded databases start
+this history on their first publication after migration. Nothing is pruned yet.
 
 ### Offline fixed-watchlist replay
 
@@ -129,9 +134,10 @@ submission. A frame without a quote leaves the previous quote's receipt unchange
 bar cannot become a closed bar until a closing observation arrives. Daily bars provide context.
 
 The fixture supplies starting cash, decision turns, and explicit fill quantities and prices.
-The broker fake derives account state from those fills. Replaying a full recorded paper
-session directly from the database still needs complete account and decision capture. A
-window that ends before the close returns a null report.
+The broker fake derives account state from those fills. The store exposes recorded account
+observations by receipt cutoff for a future session exporter. Replaying a full recorded
+paper session directly from the database still needs structured decision capture and export
+of the recorded inputs. A window that ends before the close returns a null report.
 
 ### Read-only polling measurements
 
