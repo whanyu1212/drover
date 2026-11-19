@@ -12,6 +12,7 @@ from drover.core.models import (
     Bar,
     BarInterval,
     CashBalance,
+    DecisionTurn,
     Order,
     OrderSide,
     OrderStatus,
@@ -242,6 +243,7 @@ _DROP_V8 = (
     "ALTER TABLE equity_snapshots DROP COLUMN missing_position_quotes; "
 )
 _DROP_V9 = "DROP TABLE account_position_history; DROP TABLE account_history; "
+_DROP_V10 = "ALTER TABLE agent_runs DROP COLUMN decision_turn_json; "
 
 
 def test_upgrades_older_schema(db_path: Path) -> None:
@@ -310,7 +312,8 @@ def test_upgrades_halt_timestamp(db_path: Path, mode: PortfolioRiskMode) -> None
     store.close()
     with sqlite3.connect(db_path) as raw:
         raw.executescript(
-            _DROP_V9
+            _DROP_V10
+            + _DROP_V9
             + "DROP TABLE core_runtime; DROP TABLE lane_activity; DROP TABLE execution_events; "
             "DROP TABLE quote_receipts; ALTER TABLE risk_state DROP COLUMN halted_us; "
             + _DROP_V6_COLUMNS
@@ -827,7 +830,8 @@ def test_upgrades_v5_keeping_data(db_path: Path) -> None:
     store.close()
     with sqlite3.connect(db_path) as raw:
         raw.executescript(
-            _DROP_V9
+            _DROP_V10
+            + _DROP_V9
             + _DROP_V6_COLUMNS
             + _DROP_V6_RUN_COLUMN
             + _DROP_V7
@@ -1033,7 +1037,7 @@ def test_upgrades_v7_keeping_data(db_path: Path) -> None:
     )
     store.close()
     with sqlite3.connect(db_path) as raw:
-        raw.executescript(_DROP_V9 + _DROP_V8 + "PRAGMA user_version = 7;")
+        raw.executescript(_DROP_V10 + _DROP_V9 + _DROP_V8 + "PRAGMA user_version = 7;")
 
     upgraded = StateStore(db_path)
 
@@ -1061,7 +1065,7 @@ def test_upgrades_v8_without_backfill(db_path: Path) -> None:
     fills = store.publish_account([order], [held], cash, at=T0, snapshot=True)
     store.close()
     with sqlite3.connect(db_path) as raw:
-        raw.executescript(_DROP_V9 + "PRAGMA user_version = 8;")
+        raw.executescript(_DROP_V10 + _DROP_V9 + "PRAGMA user_version = 8;")
 
     upgraded = StateStore(db_path)
     assert upgraded.schema_version == STATE_SCHEMA_VERSION
@@ -1086,6 +1090,62 @@ def test_upgrades_v8_without_backfill(db_path: Path) -> None:
     )
 
 
+def test_upgrades_v9_preserving_agent_runs(db_path: Path) -> None:
+    store = StateStore(db_path)
+    legacy = AgentRunRecord(
+        lane=2,
+        role="decision",
+        symbols=("US.AAPL",),
+        prompt="Review AAPL.",
+        accepted_count=1,
+        duration_s=1.0,
+        started_at=T0,
+        model="qwen3-max",
+        system_prompt_sha256="a" * 64,
+        tools_sha256="b" * 64,
+        sdk_version="1.2.3",
+    )
+    legacy_id = store.record_agent_run(legacy)
+    store.close()
+    with sqlite3.connect(db_path) as raw:
+        raw.executescript(_DROP_V10 + "PRAGMA user_version = 9;")
+        reader = StateStore(db_path, read_only=True)
+        try:
+            assert reader.agent_runs() == [legacy.model_copy(update={"run_id": legacy_id})]
+            assert reader.schema_version == 9
+        finally:
+            reader.close()
+
+    upgraded = StateStore(db_path)
+    assert upgraded.schema_version == STATE_SCHEMA_VERSION
+    [preserved] = upgraded.agent_runs()
+    assert preserved.decision_turn is None
+    assert preserved == legacy.model_copy(update={"run_id": legacy_id})
+
+    update = PlanUpdate(
+        symbol="US.AAPL",
+        stance=PlanStance.KEEP,
+        confidence=0.8,
+        thesis="Support holds.",
+        invalidation="Below 95.",
+        reason="Keep.",
+        watch_levels=(95.0, 110.0),
+    )
+    turn = DecisionTurn(
+        label="SYMBOL_EVAL",
+        available_at=T0 + timedelta(seconds=1, microseconds=235),
+        outcome="returned",
+        submissions=(update,),
+    )
+    new_run = legacy.model_copy(update={"decision_turn": turn})
+    new_id = upgraded.record_agent_run(new_run)
+    upgraded.close()
+
+    reopened = StateStore(db_path)
+    assert reopened.agent_runs() == [new_run.model_copy(update={"run_id": new_id}), preserved]
+    reopened.close()
+
+
 def test_upgrade_records_refetched_bars(db_path: Path) -> None:
     """A bar cached before v8 enters history on its first receipt after the upgrade."""
     end = T0 + timedelta(minutes=15)
@@ -1093,7 +1153,7 @@ def test_upgrade_records_refetched_bars(db_path: Path) -> None:
     store.upsert_bars([_bar(end)], end)
     store.close()
     with sqlite3.connect(db_path) as raw:
-        raw.executescript(_DROP_V9 + _DROP_V8 + "PRAGMA user_version = 7;")
+        raw.executescript(_DROP_V10 + _DROP_V9 + _DROP_V8 + "PRAGMA user_version = 7;")
     upgraded = StateStore(db_path)
     refetched_at = end + timedelta(hours=1)
 

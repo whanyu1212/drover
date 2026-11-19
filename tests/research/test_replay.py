@@ -6,8 +6,15 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from drover.core.models import BarInterval, OrderSide, PlanStance
-from drover.research.replay import ReplayBroker, ReplayError, ReplayFrame, ReplaySession, run_replay
+from drover.core.models import AgentRunRecord, BarInterval, DecisionTurn, OrderSide, PlanStance
+from drover.research.replay import (
+    ReplayBroker,
+    ReplayDecision,
+    ReplayError,
+    ReplayFrame,
+    ReplaySession,
+    run_replay,
+)
 
 SYMBOL = "US.NVDA"
 SESSION_OPEN = datetime(2026, 11, 16, 14, 30, tzinfo=UTC)
@@ -161,6 +168,37 @@ async def test_missing_decision_fails(session: ReplaySession) -> None:
     missing = entry.model_copy(update={"decisions": ()})
     with pytest.raises(ReplayError, match="missing recorded decision for SYMBOL_EVAL"):
         await run_replay(session.model_copy(update={"frames": (start, opened, missing, *rest)}))
+
+
+async def test_captured_timeout_skips_plans(session: ReplaySession) -> None:
+    start, opened, entry, *_ = session.frames
+    [proposal] = entry.decisions
+    recorded = AgentRunRecord(
+        lane=2,
+        role="decision",
+        symbols=proposal.symbols,
+        prompt="",
+        accepted_count=0,
+        duration_s=30.0,
+        timed_out=True,
+        started_at=entry.at - timedelta(seconds=30),
+        decision_turn=DecisionTurn(
+            label=proposal.label,
+            available_at=entry.at,
+            outcome="timed_out",
+            submissions=proposal.plans,
+        ),
+    )
+    timed_out = ReplayDecision.from_run(recorded)
+    with pytest.raises(ValidationError, match="unavailable"):
+        ReplayFrame(at=entry.at - timedelta(microseconds=1), decisions=(timed_out,))
+    replayed_entry = entry.model_copy(update={"decisions": (timed_out,)})
+    tape = session.model_copy(update={"frames": (start, opened, replayed_entry)})
+
+    result = await run_replay(tape)
+
+    assert timed_out.plans == proposal.plans and timed_out.plans
+    assert result.plan_revisions == result.order_intents == ()
 
 
 async def test_unused_decision_fails(session: ReplaySession) -> None:

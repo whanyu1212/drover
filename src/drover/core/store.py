@@ -27,6 +27,7 @@ from drover.core.models import (
     CashBalance,
     CoreRuntime,
     DashboardState,
+    DecisionTurn,
     EquitySnapshot,
     ExecutionEvent,
     Fill,
@@ -349,6 +350,8 @@ _MIGRATIONS: list[str] = [
         PRIMARY KEY (observation_id, symbol)
     );
     """,
+    # v10: structured Decision turns for replay; legacy and Shortlist runs remain NULL.
+    "ALTER TABLE agent_runs ADD COLUMN decision_turn_json TEXT;",
 ]
 
 STATE_SCHEMA_VERSION = len(_MIGRATIONS)
@@ -1327,14 +1330,15 @@ class StateStore:
         self, record: AgentRunRecord, *, consumed_trigger_ids: Sequence[int] = ()
     ) -> int:
         """Persist an agent run and atomically mark its triggers consumed."""
+        decision = record.decision_turn
         with self._transaction() as db:
             cursor = db.execute(
                 """INSERT INTO agent_runs (
                     lane, role, symbols_json, prompt, tool_calls_json,
                     accepted_count, rejected_json, num_turns, credits,
                     duration_s, timed_out, started_us, completed,
-                    model, system_prompt_sha256, tools_sha256, sdk_version
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    model, system_prompt_sha256, tools_sha256, sdk_version, decision_turn_json
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     record.lane,
                     record.role,
@@ -1353,6 +1357,7 @@ class StateStore:
                     record.system_prompt_sha256,
                     record.tools_sha256,
                     record.sdk_version,
+                    json.dumps(decision.model_dump(mode="json")) if decision is not None else None,
                 ),
             )
             run_id = cursor.lastrowid
@@ -1458,9 +1463,13 @@ class StateStore:
 
     def agent_runs(self, *, limit: int = 50) -> list[AgentRunRecord]:
         with self._lock:
-            rows = self._db.execute(
+            cursor = self._db.execute(
                 "SELECT * FROM agent_runs ORDER BY run_id DESC LIMIT ?", (limit,)
-            ).fetchall()
+            )
+            has_decision_turn = any(
+                column[0] == "decision_turn_json" for column in cursor.description or ()
+            )
+            rows = cursor.fetchall()
         return [
             AgentRunRecord(
                 run_id=row["run_id"],
@@ -1481,6 +1490,11 @@ class StateStore:
                 system_prompt_sha256=row["system_prompt_sha256"],
                 tools_sha256=row["tools_sha256"],
                 sdk_version=row["sdk_version"],
+                decision_turn=(
+                    DecisionTurn.model_validate_json(row["decision_turn_json"])
+                    if has_decision_turn and row["decision_turn_json"] is not None
+                    else None
+                ),
             )
             for row in rows
         ]

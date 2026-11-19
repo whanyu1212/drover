@@ -20,6 +20,7 @@ from drover.core.scheduler import DecisionRunner, DroverCore
 from drover.core.store import StateStore
 from drover.dashboard import app as dashboard_app
 from drover.dashboard.models import TerminalSnapshot
+from drover.research.replay import ReplayDecision, ReplayFrame, ReplaySession, run_replay
 
 SYMBOL = "US.NVDA"
 STARTING_CASH = 1_000_000.0
@@ -255,6 +256,57 @@ async def test_fixed_watchlist_session_reconciles(
     assert snapshot.orders == ()
     [plan] = snapshot.plans
     assert (plan.name, plan.stance, plan.qty) == (SYMBOL, "EXIT", 0)
+
+
+async def test_recorded_decision_replays(tmp_path: Path) -> None:
+    started = SESSION_OPEN - timedelta(minutes=30)
+    entry_at = FIRST_BAR_CLOSE + timedelta(seconds=6)
+    clock = Clock(started)
+    broker = FakeBroker(cash=STARTING_CASH, clock=clock)
+    _set_price(broker, started, 141)
+    store = StateStore(tmp_path / "capture.db")
+    try:
+        core = _fixed_core(store, broker, clock, _decision)
+        await core.startup()
+        clock.now = SESSION_OPEN
+        await core.step()
+        clock.now = entry_at
+        _publish_first_bar(broker, entry_at)
+        await core.step()
+        [recorded] = store.agent_runs()
+        [expected_plan] = store.plan_history()
+        [expected_order] = store.orders()
+        quotes = store.quote_history(SYMBOL)
+        bars = store.bar_history(SYMBOL, BarInterval.M15)
+    finally:
+        store.close()
+
+    captured = ReplayDecision.from_run(recorded)
+    assert captured.available_at == entry_at
+    session = ReplaySession(
+        version=1,
+        session_date=SESSION_OPEN.date(),
+        watchlist=(SYMBOL,),
+        frames=tuple(
+            ReplayFrame(
+                at=at,
+                quotes=tuple(receipt.quote for receipt in quotes if receipt.received_at == at),
+                bars=tuple(receipt.bar for receipt in bars if receipt.received_at == at),
+                decisions=(captured,) if at == captured.available_at else (),
+            )
+            for at in (started, SESSION_OPEN, entry_at)
+        ),
+    )
+    result = await run_replay(session)
+
+    assert result.plan_revisions == (expected_plan,)
+    [request] = result.order_intents
+    assert (request.side, request.qty, request.limit_price, request.ref) == (
+        expected_order.side,
+        expected_order.qty,
+        expected_order.limit_price,
+        expected_order.ref,
+    )
 
 
 async def test_restart_reconciles_unacknowledged_order(tmp_path: Path) -> None:

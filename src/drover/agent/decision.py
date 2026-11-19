@@ -220,12 +220,18 @@ def decision_role(
     )
 
 
-def submit_plan_tool(accepted: list[PlanUpdate], rejected: list[str]) -> SdkMcpTool[Any]:
+def submit_plan_tool(
+    accepted: list[PlanUpdate],
+    rejected: list[str],
+    *,
+    submissions: list[PlanUpdate] | None = None,
+) -> SdkMcpTool[Any]:
     """The decision agent's sole output tool.
 
     Valid `PlanUpdate`s go to `accepted` (replacing any earlier submission for the same
     symbol within the same run); validation errors go to `rejected` and are returned to
-    the model so it can self-correct within its turn budget.
+    the model so it can self-correct within its turn budget. When provided, `submissions` keeps
+    every valid call in order for recording.
     """
 
     async def submit(args: dict[str, Any]) -> dict[str, Any]:
@@ -241,6 +247,8 @@ def submit_plan_tool(accepted: list[PlanUpdate], rejected: list[str]) -> SdkMcpT
                 "content": [{"type": "text", "text": f"Rejected: {problems}"}],
                 "is_error": True,
             }
+        if submissions is not None:
+            submissions.append(plan)
         accepted[:] = [existing for existing in accepted if existing.symbol != plan.symbol]
         accepted.append(plan)
         summary = _describe_plan(plan)

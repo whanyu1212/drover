@@ -113,6 +113,13 @@ observation has a receipt time and a publication ID that orders receipts with th
 timestamp. Only a full reconciliation updates account freshness. Upgraded databases start
 this history on their first publication after migration. Nothing is pruned yet.
 
+Schema v10 captures structured Decision turns at the scheduler boundary. Each turn
+keeps its run label, evaluated symbols, output availability time, and validated
+submissions in call order. Risk processing still sees the last submission per symbol.
+The audit record distinguishes empty returns, timeouts, runner failures, observed
+cancellations, and returned turns whose proposals could not finish processing.
+Older runs retain their existing audit entries.
+
 ### Offline fixed-watchlist replay
 
 ```bash
@@ -135,9 +142,11 @@ bar cannot become a closed bar until a closing observation arrives. Daily bars p
 
 The fixture supplies starting cash, decision turns, and explicit fill quantities and prices.
 The broker fake derives account state from those fills. The store exposes recorded account
-observations by receipt cutoff for a future session exporter. Replaying a full recorded
-paper session directly from the database still needs structured decision capture and export
-of the recorded inputs. A window that ends before the close returns a null report.
+observations by receipt cutoff. Structured Decision turns can supply replay decisions,
+including timeouts that apply zero plans. The fixture runner consumes each decision
+within a single frame. Replaying a full paper session directly from the database
+still needs an exporter and support for decisions that span frames. A window that
+ends before the close returns a null report.
 
 ### Read-only polling measurements
 

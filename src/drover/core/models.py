@@ -4,7 +4,15 @@ from datetime import date, datetime
 from enum import StrEnum
 from typing import Any, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    FiniteFloat,
+    field_validator,
+    model_validator,
+)
 
 from drover.core import market_calendar
 
@@ -80,10 +88,11 @@ class PlanUpdate(_Model):
         ),
     )
     urgency: Urgency = Urgency.NORMAL
-    limit_band: tuple[float, float] | None = None
-    stop_price: float | None = Field(default=None, gt=0)
-    take_profit_price: float | None = Field(default=None, gt=0)
-    watch_levels: tuple[float, ...] = ()
+    # Prices are finite so a recorded submission stays valid JSON and replayable.
+    limit_band: tuple[FiniteFloat, FiniteFloat] | None = None
+    stop_price: FiniteFloat | None = Field(default=None, gt=0)
+    take_profit_price: FiniteFloat | None = Field(default=None, gt=0)
+    watch_levels: tuple[FiniteFloat, ...] = ()
     hold_overnight: bool = False
     confidence: float = Field(ge=0.0, le=1.0)
     thesis: str = Field(min_length=1)
@@ -193,6 +202,22 @@ class RiskStateSnapshot(_Model):
     halted_at: datetime | None = None
 
 
+class DecisionTurn(_Model):
+    """Validated submissions in tool-call order, before risk or deduplication."""
+
+    label: str = Field(min_length=1)
+    # When the runner returned or failed. Cancellation can leave no result to apply.
+    available_at: AwareDatetime | None
+    outcome: Literal["returned", "timed_out", "failed", "interrupted"]
+    submissions: tuple[PlanUpdate, ...] = ()
+
+    @model_validator(mode="after")
+    def _availability_matches_outcome(self) -> Self:
+        if (self.available_at is None) != (self.outcome == "interrupted"):
+            raise ValueError("only interrupted decision turns lack an availability timestamp")
+        return self
+
+
 class AgentRunRecord(_Model):
     """Audit record for one Lane 1 or Lane 2 agent execution."""
 
@@ -219,6 +244,7 @@ class AgentRunRecord(_Model):
     system_prompt_sha256: str | None = None
     tools_sha256: str | None = None
     sdk_version: str | None = None
+    decision_turn: DecisionTurn | None = None
 
 
 class BookLevel(_Model):
