@@ -51,6 +51,13 @@ Early closes (13:00 ET, such as the day after Thanksgiving) move the gate to 12:
    with `uv run python spikes/moomoo_oauth.py login`. Confirm in the moomoo app that the paper
    account has no positions or open orders you do not expect.
 
+5. **Keep the moomoo login for the core alone.** While the core runs, do not start any other
+   process that uses the stored login: smoke checks, polling probes, screen dry runs or a
+   second core. Each one refreshes the login, and moomoo then revokes the core's access token
+   a few minutes later. The core refreshes and retries when that happens, but every
+   such refresh costs a failed poll, and an order placed at that moment goes through the
+   look-up-by-ref path. The dashboard does not use the login and is safe to run.
+
 ## Start
 
 In one terminal, start the core. A fixed watchlist trades only `--watchlist`; without

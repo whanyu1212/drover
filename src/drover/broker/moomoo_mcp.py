@@ -12,7 +12,8 @@ import logging
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Any, Protocol
+from http import HTTPStatus
+from typing import Any, Protocol, cast
 
 import httpx
 from mcp import ClientSession, McpError
@@ -26,7 +27,7 @@ from drover.broker.base import (
     BrokerTransportError,
     ToolNotAllowedError,
 )
-from drover.broker.moomoo_auth import MoomooTokenProvider
+from drover.broker.moomoo_auth import MoomooAuthError, MoomooTokenProvider
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +57,9 @@ _ACCOUNT_FIELDS: dict[str, tuple[str, ...]] = {
     "sim_trade_cancel_order": ("acc_id", "market"),
 }
 ALLOWED_TOOLS = frozenset(_ACCOUNT_FIELDS)
+# Not resent after a rejected token: the 401 is matched anywhere in the session's errors, so
+# it cannot prove the order was not placed. The broker looks the order up by ref instead.
+_NEVER_RESENT = frozenset({"sim_trade_input_order"})
 _QUOTE_MARKET_TOOLS = frozenset({"quote_plate_list"})
 _QUOTE_MARKET_BY_ACCOUNT_MARKET: dict[int, str] = {US_MARGIN_MARKET: "US"}
 
@@ -77,6 +81,11 @@ class HostedMcpCaller:
 
     A session per call costs a handshake but keeps no connection state across tasks or
     token refreshes, which keeps failure handling simple at Drover's call rate.
+
+    moomoo revokes an access token a few minutes after another process refreshes the same
+    login. A call rejected with 401 refreshes the token and is retried once; a 401 on the
+    retry means the login itself is gone. Order placement is not retried here: its caller
+    looks the order up by ref, using the refreshed token.
     """
 
     def __init__(
@@ -84,10 +93,12 @@ class HostedMcpCaller:
         tokens: MoomooTokenProvider,
         url: str = MCP_URL,
         timeout_s: float = 15.0,
+        transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self._tokens = tokens
         self._url = url
         self._timeout_s = timeout_s
+        self._transport = transport
 
     async def call(self, tool: str, args: Mapping[str, Any]) -> dict[str, Any]:
         async def call_tool(session: ClientSession) -> CallToolResult:
@@ -96,13 +107,36 @@ class HostedMcpCaller:
         return decode_tool_result(tool, await self._in_session(tool, call_tool))
 
     async def _in_session[T](
-        self, label: str, operation: Callable[[ClientSession], Awaitable[T]]
+        self, tool: str, operation: Callable[[ClientSession], Awaitable[T]]
     ) -> T:
-        headers = {"Authorization": f"Bearer {await self._tokens.access_token()}"}
+        token = await self._tokens.access_token()
+        try:
+            return await self._attempt(tool, operation, token)
+        except _TokenRejectedError as err:
+            logger.warning("moomoo rejected the access token during %s; refreshing it", tool)
+            token = await self._tokens.replace_rejected(token)
+            if tool in _NEVER_RESENT:
+                raise BrokerTransportError(
+                    f"{tool}: moomoo rejected the access token; refreshed it without resending"
+                ) from err
+        try:
+            return await self._attempt(tool, operation, token)
+        except _TokenRejectedError as err:
+            raise MoomooAuthError(
+                f"moomoo rejected a just-refreshed access token during {tool}; "
+                "run `spikes/moomoo_oauth.py login` if the login has been revoked"
+            ) from err
+
+    async def _attempt[T](
+        self, label: str, operation: Callable[[ClientSession], Awaitable[T]], token: str
+    ) -> T:
+        headers = {"Authorization": f"Bearer {token}"}
         try:
             async with asyncio.timeout(self._timeout_s):
                 async with (
-                    httpx.AsyncClient(headers=headers, timeout=self._timeout_s) as http,
+                    httpx.AsyncClient(
+                        headers=headers, timeout=self._timeout_s, transport=self._transport
+                    ) as http,
                     # moomoo answers the session DELETE with a 404, so skip it.
                     streamable_http_client(
                         self._url, http_client=http, terminate_on_close=False
@@ -116,7 +150,23 @@ class HostedMcpCaller:
         except TimeoutError as err:
             raise BrokerTransportError(f"{label} timed out after {self._timeout_s}s") from err
         except (httpx.HTTPError, McpError, ExceptionGroup) as err:
+            if _is_unauthorized(err):
+                raise _TokenRejectedError(label) from err
             raise BrokerTransportError(f"{label} failed in transit: {err!r}") from err
+
+
+class _TokenRejectedError(Exception):
+    """moomoo answered 401 to an access token it issued, before the token's expiry."""
+
+
+def _is_unauthorized(err: BaseException) -> bool:
+    """Whether moomoo's HTTP 401 is behind `err`, possibly inside an exception group."""
+    if isinstance(err, httpx.HTTPStatusError):
+        return err.response.status_code == HTTPStatus.UNAUTHORIZED
+    if isinstance(err, BaseExceptionGroup):
+        group = cast(BaseExceptionGroup[BaseException], err)
+        return any(_is_unauthorized(inner) for inner in group.exceptions)
+    return False
 
 
 def decode_tool_result(tool: str, result: CallToolResult) -> dict[str, Any]:
