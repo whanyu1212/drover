@@ -2770,21 +2770,32 @@ async def test_cancelled_auth_audit_still_halts(tmp_path: Path) -> None:
 
 
 class _CancellingClock(Clock):
-    """Cancels `target` the first time that task itself reads the clock."""
+    """Cancels `target` the first time that task itself reads the clock, and records what
+    `probe` returns on each of its later reads."""
 
     target: asyncio.Task[None] | None = None
+    probe: Callable[[], bool] = bool
+    cancelled = False
+
+    def __init__(self, now: datetime) -> None:
+        super().__init__(now)
+        self.later_reads: list[bool] = []
 
     def __call__(self) -> datetime:
-        if self.target is not None and asyncio.current_task() is self.target:
-            self.target.cancel()
-            self.target = None
+        on_loop = threading.current_thread() is threading.main_thread()
+        if on_loop and self.target is not None and asyncio.current_task() is self.target:
+            if self.cancelled:
+                self.later_reads.append(self.probe())
+            else:
+                self.cancelled = True
+                self.target.cancel()
         return self.now
 
 
 async def test_pending_cancel_auth_still_halts(tmp_path: Path) -> None:
     """A cancellation already pending when the auth handler reaches its halt write, as Python
     3.13's TaskGroup leaves one after an outside cancel, neither skips the write nor replaces
-    the auth error, and the run does not finish before the halt is committed."""
+    the auth error, and the run does not move on before the halt is committed."""
     clock = _CancellingClock(T_OPEN_1012)
 
     async def auth_fail_runner(
@@ -2800,9 +2811,7 @@ async def test_pending_cancel_auth_still_halts(tmp_path: Path) -> None:
     halt_started = threading.Event()
     release_halt = threading.Event()
     halt_committed = threading.Event()
-    finalised_after_halt: list[bool] = []
     save_risk_state = store.save_risk_state
-    runtime_status = store.runtime_status
 
     def blocked_halt(state: RiskStateSnapshot) -> None:
         if state.mode is not PortfolioRiskMode.HALTED:
@@ -2813,27 +2822,25 @@ async def test_pending_cancel_auth_still_halts(tmp_path: Path) -> None:
         save_risk_state(state)
         halt_committed.set()
 
-    def observed_status(*args: Any) -> None:
-        finalised_after_halt.append(halt_committed.is_set())
-        runtime_status(*args)
-
     store.save_risk_state = blocked_halt  # type: ignore[method-assign]
-    store.runtime_status = observed_status  # type: ignore[method-assign]
     run = asyncio.create_task(core.run(asyncio.Event()))
-    # The run task reads the clock only once the auth error has reached its handler.
+    # The run task first reads the clock in the auth handler, where it is cancelled, and next
+    # when it starts recording its final status.
     clock.target = run
+    clock.probe = halt_committed.is_set
     try:
         assert await asyncio.to_thread(halt_started.wait, 5.0)
-        # Room for the run to finish early if it does not wait for the halt.
-        await asyncio.wait({run}, timeout=0.2)
-        assert not run.done()
+        # The cancellation is delivered within these loop turns; a handler that does not wait
+        # for the blocked halt reaches its final status read here.
+        for _ in range(10):
+            await asyncio.sleep(0)
     finally:
         release_halt.set()
 
     with pytest.raises(BrokerAuthError, match="invalid token"):
         await asyncio.wait_for(run, timeout=5.0)
-    assert clock.target is None
-    assert finalised_after_halt == [True]
+    assert clock.cancelled
+    assert clock.later_reads == [True]
     state = store.risk_state()
     assert state is not None and state.mode is PortfolioRiskMode.HALTED
 

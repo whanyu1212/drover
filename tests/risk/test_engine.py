@@ -167,17 +167,27 @@ def test_stale_step_keeps_forced_halt(store: StateStore) -> None:
     halt and undo it."""
     engine = RiskEngine(store)
     engine.update_risk_mode(at=T0)
-    write_started = threading.Event()
-    release_write = threading.Event()
+    stale_read = threading.Event()
+    halt_committed = threading.Event()
+    risk_state = store.risk_state
     save_risk_state = store.save_risk_state
 
-    def blocked_normal(state: RiskStateSnapshot) -> None:
-        if state.mode is PortfolioRiskMode.NORMAL:
-            write_started.set()
-            release_write.wait(timeout=5.0)
-        save_risk_state(state)
+    def paused_read() -> RiskStateSnapshot | None:
+        state = risk_state()
+        if threading.current_thread() is stale:
+            stale_read.set()
+            # A halt that does not wait for this step commits and ends the pause; one that
+            # does wait can only be told apart by letting the pause run out.
+            halt_committed.wait(timeout=0.5)
+        return state
 
-    store.save_risk_state = blocked_normal  # type: ignore[method-assign]
+    def observed_save(state: RiskStateSnapshot) -> None:
+        save_risk_state(state)
+        if state.mode is PortfolioRiskMode.HALTED:
+            halt_committed.set()
+
+    store.risk_state = paused_read  # type: ignore[method-assign]
+    store.save_risk_state = observed_save  # type: ignore[method-assign]
     stale = threading.Thread(
         target=lambda: engine.update_risk_mode(at=T0 + timedelta(minutes=1)), daemon=True
     )
@@ -186,15 +196,13 @@ def test_stale_step_keeps_forced_halt(store: StateStore) -> None:
         daemon=True,
     )
     stale.start()
-    assert write_started.wait(timeout=5.0)
+    assert stale_read.wait(timeout=5.0)
     halt.start()
-    # Room for the halt to land first if the two steps are not serialised.
-    halt.join(timeout=0.2)
-    release_write.set()
     stale.join(timeout=5.0)
     halt.join(timeout=5.0)
 
-    state = store.risk_state()
+    assert halt_committed.is_set()
+    state = risk_state()
     assert state is not None and state.mode is PortfolioRiskMode.HALTED
 
 

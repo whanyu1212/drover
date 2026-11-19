@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import contextvars
 import logging
 import threading
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
@@ -131,7 +132,11 @@ async def _finish_in_thread[T](work: Callable[[], T], *, required: bool) -> T:
             started = True
         return work()
 
-    worker = asyncio.create_task(asyncio.to_thread(gated_work))
+    # An executor future rather than a task: loop shutdown cancels every task, and a required
+    # write has to outlive that too.
+    worker = asyncio.get_running_loop().run_in_executor(
+        None, contextvars.copy_context().run, gated_work
+    )
     cancellation: asyncio.CancelledError | None = None
     while not worker.done():
         try:
@@ -148,7 +153,10 @@ async def _finish_in_thread[T](work: Callable[[], T], *, required: bool) -> T:
                 raise
     if cancellation is None:
         return worker.result()
-    if not worker.cancelled() and (failure := worker.exception()) is not None:
+    if worker.cancelled():
+        # Callers treat a cancellation raised from here as "the work is done".
+        raise RuntimeError(f"{work} was cancelled before it ran") from cancellation
+    if (failure := worker.exception()) is not None:
         logger.error("%s failed while its caller was being cancelled", work, exc_info=failure)
     raise cancellation
 
