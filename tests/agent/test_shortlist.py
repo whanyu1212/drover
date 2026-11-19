@@ -42,7 +42,7 @@ def test_shortlist_role_toolset_and_limits() -> None:
     role: AgentRole = shortlist_role()
 
     assert role.name == "shortlist"
-    assert (role.max_turns, role.timeout_s) == (12, 75.0)
+    assert (role.max_turns, role.timeout_s) == (12, 180.0)
     assert {SCREEN_MARKET, GET_SECTOR_MOVERS, RUN_BACKTEST, SUBMIT_WATCHLIST} <= SHORTLIST_TOOLS
     assert GET_ORDER_BOOK not in SHORTLIST_TOOLS
     assert SUBMIT_PLAN not in SHORTLIST_TOOLS
