@@ -47,7 +47,9 @@ MAX_DISPLAY_BARS = 16
 
 LANE_LIMITS: dict[Literal[1, 2], tuple[int, float]] = {
     1: (12, 75.0),  # Portfolio review / risk review across holdings
-    2: (6, 30.0),  # Single-symbol coalesced mailbox evaluation
+    # Single-symbol coalesced mailbox evaluation. Completed live runs take up to about 28s,
+    # so a 30s limit cut off runs that were about to finish.
+    2: (6, 60.0),
 }
 
 SYSTEM_PROMPT = """\
