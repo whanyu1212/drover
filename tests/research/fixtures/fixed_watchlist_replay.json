@@ -1,0 +1,124 @@
+{
+  "version": 1,
+  "session_date": "2026-11-16",
+  "watchlist": ["US.NVDA"],
+  "starting_cash": 1000000,
+  "frames": [
+    {
+      "at": "2026-11-16T14:00:00Z",
+      "quotes": [
+        {
+          "symbol": "US.NVDA",
+          "last_price": 141,
+          "prev_close": 141,
+          "open": 141,
+          "high": 141,
+          "low": 141,
+          "volume": 100000,
+          "ts": "2026-11-16T14:00:00Z"
+        }
+      ]
+    },
+    {
+      "at": "2026-11-16T14:30:00Z"
+    },
+    {
+      "at": "2026-11-16T14:45:06Z",
+      "quotes": [
+        {
+          "symbol": "US.NVDA",
+          "last_price": 142.2,
+          "prev_close": 141,
+          "open": 141,
+          "high": 142.2,
+          "low": 141,
+          "volume": 200000,
+          "ts": "2026-11-16T14:45:06Z"
+        }
+      ],
+      "bars": [
+        {
+          "symbol": "US.NVDA",
+          "interval": "15m",
+          "end": "2026-11-16T14:45:00Z",
+          "open": 141,
+          "high": 142.2,
+          "low": 141,
+          "close": 142.2,
+          "volume": 100000
+        }
+      ],
+      "decisions": [
+        {
+          "label": "SYMBOL_EVAL",
+          "symbols": ["US.NVDA"],
+          "credits": 0.04,
+          "plans": [
+            {
+              "symbol": "US.NVDA",
+              "stance": "TARGET",
+              "target_weight": 0.12,
+              "urgency": "IMMEDIATE",
+              "limit_band": [141.5, 143],
+              "stop_price": 140,
+              "confidence": 0.85,
+              "thesis": "Strong opening bar.",
+              "invalidation": "Below 140.",
+              "reason": "Enter on opening strength."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "at": "2026-11-16T14:45:11Z",
+      "fills": [{"ref": "plan-1:1", "qty": 100, "price": 142.2}],
+      "decisions": [{"label": "SYMBOL_EVAL", "symbols": ["US.NVDA"], "credits": 0.04}]
+    },
+    {
+      "at": "2026-11-16T20:44:55Z",
+      "quotes": [
+        {
+          "symbol": "US.NVDA",
+          "last_price": 139.5,
+          "prev_close": 141,
+          "open": 141,
+          "high": 142.2,
+          "low": 139.5,
+          "volume": 2000000,
+          "ts": "2026-11-16T20:44:55Z"
+        }
+      ],
+      "decisions": [{"label": "SYMBOL_EVAL", "symbols": ["US.NVDA"], "credits": 0.04}]
+    },
+    {
+      "at": "2026-11-16T20:45:00Z",
+      "decisions": [
+        {
+          "label": "PORTFOLIO_REVIEW:PRE_CLOSE",
+          "symbols": ["US.NVDA"],
+          "credits": 0.04,
+          "plans": [
+            {
+              "symbol": "US.NVDA",
+              "stance": "EXIT",
+              "urgency": "IMMEDIATE",
+              "confidence": 1,
+              "thesis": "The opening move failed.",
+              "invalidation": "The stop has already been breached.",
+              "reason": "Maintain the outstanding stop exit."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "at": "2026-11-16T20:45:05Z",
+      "fills": [{"ref": "plan-2:1", "qty": 100, "price": 139.5}],
+      "decisions": [{"label": "SYMBOL_EVAL", "symbols": ["US.NVDA"], "credits": 0.04}]
+    },
+    {
+      "at": "2026-11-16T21:00:00Z"
+    }
+  ]
+}

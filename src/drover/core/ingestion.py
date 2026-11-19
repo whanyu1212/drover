@@ -12,7 +12,7 @@ order convergence) can react immediately on every poll.
 import asyncio
 import contextlib
 import logging
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from time import monotonic
@@ -180,11 +180,17 @@ class Ingestor:
             bars = await self._broker.get_bars(
                 symbol, self._config.bar_interval, self._config.bar_poll_count
             )
-            closed = await asyncio.to_thread(self._store.upsert_bars, bars, self._clock())
-            self._pending_bars.extend(closed)
+            await self.receive_bars(bars, at=self._clock())
         closed_bars = list(self._pending_bars)
         self._pending_bars.clear()
         return closed_bars
+
+    async def receive_bars(self, bars: Sequence[Bar], *, at: datetime) -> None:
+        """Store an observed batch and queue closes for the configured intraday interval."""
+        closed = await asyncio.to_thread(self._store.upsert_bars, bars, at)
+        self._pending_bars.extend(
+            bar for bar in closed if bar.interval is self._config.bar_interval
+        )
 
     async def poll_account(self, lookback: timedelta = timedelta(hours=1)) -> list[Fill]:
         """Refresh cash, positions and orders; return fills not recorded before."""

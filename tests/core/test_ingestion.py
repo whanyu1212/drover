@@ -106,6 +106,21 @@ def _ingestor(broker: FakeBroker, store: StateStore, clock: Clock) -> Ingestor:
     return Ingestor(broker, store, ["US.AAPL"], clock=clock, regime_symbols=())
 
 
+async def test_daily_receipt_updates_context(
+    broker: CountingBroker, store: StateStore, clock: Clock
+) -> None:
+    ingestor = _ingestor(broker, store, clock)
+    [bar] = _bars("US.AAPL", [T0 - timedelta(days=1)])
+    prior = Bar.model_validate({**bar.model_dump(), "interval": BarInterval.DAY})
+    correction = prior.model_copy(update={"close": 100.5})
+    store.upsert_bars([prior], T0 - timedelta(seconds=1))
+
+    await ingestor.receive_bars([correction], at=T0)
+
+    assert store.bars("US.AAPL", BarInterval.DAY, 1) == [correction]
+    assert (await ingestor.tick()).closed_bars == ()
+
+
 async def test_rebuild_tracks_held_symbols(
     broker: CountingBroker, store: StateStore, clock: Clock
 ) -> None:
