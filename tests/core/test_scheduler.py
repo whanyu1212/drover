@@ -2556,6 +2556,48 @@ async def test_runner_failures_back_off_preserve_triggers_and_preclose_gate(tmp_
     assert core.scheduler.next_ready_in(clock.now) == pytest.approx(33.0)
 
 
+async def test_cancelled_auth_audit_still_halts(tmp_path: Path) -> None:
+    """A shutdown that lands during the failed turn's audit write must not hide the auth error."""
+    clock = Clock(T_OPEN_1012)
+
+    async def auth_fail_runner(
+        role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]
+    ) -> AgentRun:
+        raise BrokerAuthError("invalid token")
+
+    _, store, core = _make_core(tmp_path, clock, auth_fail_runner)
+    await core.startup()
+    store.add_trigger(
+        PendingTrigger(type=TriggerType.PRICE_BREAK, symbol="US.NVDA", ts=T_OPEN_1012)
+    )
+    write_started = threading.Event()
+    release_write = threading.Event()
+    write_finished = threading.Event()
+    record_agent_run = store.record_agent_run
+
+    def blocked_record(record: AgentRunRecord) -> int:
+        write_started.set()
+        release_write.wait(timeout=5.0)
+        try:
+            return record_agent_run(record)
+        finally:
+            write_finished.set()
+
+    store.record_agent_run = blocked_record  # type: ignore[method-assign]
+    run = asyncio.create_task(core.run(asyncio.Event()))
+    try:
+        assert await asyncio.to_thread(write_started.wait, 5.0)
+        run.cancel()
+    finally:
+        release_write.set()
+
+    with pytest.raises(BrokerAuthError, match="invalid token"):
+        await asyncio.wait_for(run, timeout=5.0)
+    assert await asyncio.to_thread(write_finished.wait, 5.0)
+    state = store.risk_state()
+    assert state is not None and state.mode is PortfolioRiskMode.HALTED
+
+
 async def test_core_run_contains_runner_error_while_lane0_keeps_running(tmp_path: Path) -> None:
     """DroverCore.run keeps Lane 0 alive on runner crashes and propagates BrokerAuthError."""
     # Every component shares one in-session clock; on the wall clock the outcome depended on

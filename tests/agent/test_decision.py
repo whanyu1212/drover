@@ -130,6 +130,19 @@ async def test_invalid_plan_submission_explained() -> None:
     assert len(rejected) == 1
 
 
+async def test_non_finite_price_rejected() -> None:
+    accepted: list[PlanUpdate] = []
+    rejected: list[str] = []
+    submit = submit_plan_tool(accepted, rejected)
+
+    reply = await submit.handler({**TARGET, "watch_levels": ["NaN"]})
+
+    assert reply["is_error"] is True
+    assert "watch_levels" in reply["content"][0]["text"]
+    assert accepted == []
+    assert len(rejected) == 1
+
+
 def test_prompt_renders_regime_triggers_and_prior_plan() -> None:
     aapl_quote = Quote(
         symbol="US.AAPL",

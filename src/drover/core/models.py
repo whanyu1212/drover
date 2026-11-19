@@ -4,7 +4,15 @@ from datetime import date, datetime
 from enum import StrEnum
 from typing import Any, Literal, Self
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    FiniteFloat,
+    field_validator,
+    model_validator,
+)
 
 from drover.core import market_calendar
 
@@ -80,10 +88,11 @@ class PlanUpdate(_Model):
         ),
     )
     urgency: Urgency = Urgency.NORMAL
-    limit_band: tuple[float, float] | None = None
-    stop_price: float | None = Field(default=None, gt=0)
-    take_profit_price: float | None = Field(default=None, gt=0)
-    watch_levels: tuple[float, ...] = ()
+    # Prices are finite so a recorded submission stays valid JSON and replayable.
+    limit_band: tuple[FiniteFloat, FiniteFloat] | None = None
+    stop_price: FiniteFloat | None = Field(default=None, gt=0)
+    take_profit_price: FiniteFloat | None = Field(default=None, gt=0)
+    watch_levels: tuple[FiniteFloat, ...] = ()
     hold_overnight: bool = False
     confidence: float = Field(ge=0.0, le=1.0)
     thesis: str = Field(min_length=1)

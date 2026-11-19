@@ -880,6 +880,10 @@ class ThreeLaneScheduler:
                 await self._record_run(
                     lane=lane, role=role, symbols=symbols, prompt=prompt, decision=aborted
                 )
+            except asyncio.CancelledError:
+                # Cancelled mid-write: re-raise the original error below, so an auth failure
+                # still reaches the core and forces HALTED.
+                logger.warning("cancelled while recording aborted Decision turn %s", label)
             except Exception:
                 # An audit failure must not replace the fatal error or cancellation.
                 logger.exception("failed to record aborted Decision turn %s", label)
