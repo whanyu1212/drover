@@ -4,6 +4,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Awaitable, Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -2486,7 +2487,10 @@ async def test_cancelled_apply_keeps_later_exit(tmp_path: Path) -> None:
         finally:
             save_finished.set()
 
+    lock_held_on_arrival: list[bool] = []
+
     async def exit_under_lock() -> None:
+        lock_held_on_arrival.append(lock.locked())
         exit_update = PlanUpdate(
             symbol="US.NVDA",
             stance=PlanStance.EXIT,
@@ -2505,9 +2509,10 @@ async def test_cancelled_apply_keeps_later_exit(tmp_path: Path) -> None:
     try:
         assert await asyncio.to_thread(save_started.wait, 5.0)
         step.cancel()
+        # Starts only after the step has been handed its cancellation.
         exit_task = asyncio.create_task(exit_under_lock())
-        # Room for the EXIT to land first if the cancelled step gave the lock up early.
-        await asyncio.wait({exit_task}, timeout=0.2)
+        while not lock_held_on_arrival:
+            await asyncio.sleep(0)
     finally:
         release_save.set()
 
@@ -2515,12 +2520,77 @@ async def test_cancelled_apply_keeps_later_exit(tmp_path: Path) -> None:
         await asyncio.wait_for(step, timeout=5.0)
     await asyncio.wait_for(exit_task, timeout=5.0)
     assert await asyncio.to_thread(save_finished.wait, 5.0)
+    assert lock_held_on_arrival == [True]
     active = store.plan("US.NVDA")
     assert active is not None and active.stance is PlanStance.EXIT
     assert [p.stance for p in store.plan_history("US.NVDA")] == [
         PlanStance.EXIT,
         PlanStance.TARGET,
     ]
+
+
+async def test_cancelled_queued_apply_dropped(tmp_path: Path) -> None:
+    """An evaluation still queued behind a busy executor when its step is cancelled never runs."""
+    clock = Clock(T_OPEN_1012)
+    loop = asyncio.get_running_loop()
+    executor = ThreadPoolExecutor(max_workers=1)
+    loop.set_default_executor(executor)
+    submitted = False
+    worker_held = asyncio.Event()
+    release_worker = threading.Event()
+
+    async def runner(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]) -> AgentRun:
+        nonlocal submitted
+        await _submit(
+            tools,
+            {
+                "symbol": "US.NVDA",
+                "stance": "TARGET",
+                "target_weight": 0.05,
+                "urgency": "IMMEDIATE",
+                "stop_price": 135.0,
+                "confidence": 0.8,
+                "thesis": "Breakout.",
+                "invalidation": "Below 135.",
+                "reason": "Enter.",
+            },
+        )
+        submitted = True
+        return AgentRun(num_turns=1)
+
+    def hold_worker() -> None:
+        loop.call_soon_threadsafe(worker_held.set)
+        release_worker.wait(timeout=5.0)
+
+    _, store, core = _make_core(tmp_path, clock, runner)
+    await core.startup()
+    store.add_trigger(PendingTrigger(type=TriggerType.PRICE_BREAK, symbol="US.NVDA", ts=clock.now))
+    pending_triggers = store.pending_triggers
+
+    def occupy_worker_after(*args: Any, **kwargs: Any) -> list[PendingTrigger]:
+        nonlocal submitted
+        if submitted:
+            # The last store read before the evaluation: queue the hold ahead of it.
+            submitted = False
+            loop.call_soon_threadsafe(executor.submit, hold_worker)
+        return pending_triggers(*args, **kwargs)
+
+    store.pending_triggers = occupy_worker_after  # type: ignore[method-assign]
+    step = asyncio.create_task(core.scheduler.step_once())
+    try:
+        await asyncio.wait_for(worker_held.wait(), timeout=5.0)
+        step.cancel()
+        # Let the step take its cancellation while the evaluation is still queued.
+        for _ in range(5):
+            await asyncio.sleep(0)
+    finally:
+        release_worker.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(step, timeout=5.0)
+    await loop.run_in_executor(None, lambda: None)
+    assert store.plan_history("US.NVDA") == []
+    assert [t.type for t in pending_triggers()] == [TriggerType.PRICE_BREAK]
 
 
 async def test_runner_failures_back_off_preserve_triggers_and_preclose_gate(tmp_path: Path) -> None:
@@ -2714,7 +2784,7 @@ class _CancellingClock(Clock):
 async def test_pending_cancel_auth_still_halts(tmp_path: Path) -> None:
     """A cancellation already pending when the auth handler reaches its halt write, as Python
     3.13's TaskGroup leaves one after an outside cancel, neither skips the write nor replaces
-    the auth error."""
+    the auth error, and the run does not finish before the halt is committed."""
     clock = _CancellingClock(T_OPEN_1012)
 
     async def auth_fail_runner(
@@ -2727,15 +2797,72 @@ async def test_pending_cancel_auth_still_halts(tmp_path: Path) -> None:
     store.add_trigger(
         PendingTrigger(type=TriggerType.PRICE_BREAK, symbol="US.NVDA", ts=T_OPEN_1012)
     )
+    halt_started = threading.Event()
+    release_halt = threading.Event()
+    halt_committed = threading.Event()
+    finalised_after_halt: list[bool] = []
+    save_risk_state = store.save_risk_state
+    runtime_status = store.runtime_status
+
+    def blocked_halt(state: RiskStateSnapshot) -> None:
+        if state.mode is not PortfolioRiskMode.HALTED:
+            save_risk_state(state)
+            return
+        halt_started.set()
+        release_halt.wait(timeout=5.0)
+        save_risk_state(state)
+        halt_committed.set()
+
+    def observed_status(*args: Any) -> None:
+        finalised_after_halt.append(halt_committed.is_set())
+        runtime_status(*args)
+
+    store.save_risk_state = blocked_halt  # type: ignore[method-assign]
+    store.runtime_status = observed_status  # type: ignore[method-assign]
     run = asyncio.create_task(core.run(asyncio.Event()))
     # The run task reads the clock only once the auth error has reached its handler.
     clock.target = run
+    try:
+        assert await asyncio.to_thread(halt_started.wait, 5.0)
+        # Room for the run to finish early if it does not wait for the halt.
+        await asyncio.wait({run}, timeout=0.2)
+        assert not run.done()
+    finally:
+        release_halt.set()
 
     with pytest.raises(BrokerAuthError, match="invalid token"):
         await asyncio.wait_for(run, timeout=5.0)
     assert clock.target is None
+    assert finalised_after_halt == [True]
     state = store.risk_state()
     assert state is not None and state.mode is PortfolioRiskMode.HALTED
+
+
+async def test_failed_halt_write_keeps_auth_error(tmp_path: Path) -> None:
+    clock = Clock(T_OPEN_1012)
+
+    async def auth_fail_runner(
+        role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]
+    ) -> AgentRun:
+        raise BrokerAuthError("invalid token")
+
+    _, store, core = _make_core(tmp_path, clock, auth_fail_runner)
+    await core.startup()
+    store.add_trigger(
+        PendingTrigger(type=TriggerType.PRICE_BREAK, symbol="US.NVDA", ts=T_OPEN_1012)
+    )
+    save_risk_state = store.save_risk_state
+
+    def failing_halt(state: RiskStateSnapshot) -> None:
+        if state.mode is PortfolioRiskMode.HALTED:
+            raise sqlite3.OperationalError("database is locked")
+        save_risk_state(state)
+
+    store.save_risk_state = failing_halt  # type: ignore[method-assign]
+
+    with pytest.raises(BrokerAuthError, match="invalid token") as raised:
+        await asyncio.wait_for(core.run(asyncio.Event()), timeout=5.0)
+    assert isinstance(raised.value.__cause__, sqlite3.OperationalError)
 
 
 async def test_core_run_contains_runner_error_while_lane0_keeps_running(tmp_path: Path) -> None:

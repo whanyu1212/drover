@@ -1,3 +1,4 @@
+import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,7 @@ from drover.core.models import (
     PortfolioRiskMode,
     Position,
     Quote,
+    RiskStateSnapshot,
     TriggerType,
     Urgency,
 )
@@ -158,6 +160,42 @@ def test_risk_mode_transitions_and_next_session_reset(store: StateStore, tmp_pat
     assert s_next.mode is PortfolioRiskMode.NORMAL
     assert s_next.day_start_equity == 1_005_000
     assert s_next.halted_at is None
+
+
+def test_stale_step_keeps_forced_halt(store: StateStore) -> None:
+    """A step caught between reading NORMAL and writing it back cannot land after a forced
+    halt and undo it."""
+    engine = RiskEngine(store)
+    engine.update_risk_mode(at=T0)
+    write_started = threading.Event()
+    release_write = threading.Event()
+    save_risk_state = store.save_risk_state
+
+    def blocked_normal(state: RiskStateSnapshot) -> None:
+        if state.mode is PortfolioRiskMode.NORMAL:
+            write_started.set()
+            release_write.wait(timeout=5.0)
+        save_risk_state(state)
+
+    store.save_risk_state = blocked_normal  # type: ignore[method-assign]
+    stale = threading.Thread(
+        target=lambda: engine.update_risk_mode(at=T0 + timedelta(minutes=1)), daemon=True
+    )
+    halt = threading.Thread(
+        target=lambda: engine.update_risk_mode(at=T0 + timedelta(minutes=2), force_halt=True),
+        daemon=True,
+    )
+    stale.start()
+    assert write_started.wait(timeout=5.0)
+    halt.start()
+    # Room for the halt to land first if the two steps are not serialised.
+    halt.join(timeout=0.2)
+    release_write.set()
+    stale.join(timeout=5.0)
+    halt.join(timeout=5.0)
+
+    state = store.risk_state()
+    assert state is not None and state.mode is PortfolioRiskMode.HALTED
 
 
 def test_clamps_symbol_and_gross_weights_across_pending_plans(store: StateStore) -> None:

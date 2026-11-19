@@ -1,6 +1,7 @@
 """Pure-code graduated portfolio risk engine and `PlanUpdate` gate (spec section 8)."""
 
 import logging
+import threading
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -69,6 +70,9 @@ class RiskEngine:
     def __init__(self, store: StateStore, config: RiskConfig = DEFAULT_RISK_CONFIG) -> None:
         self._store = store
         self._config = config
+        # Risk-mode steps read the prior state and write the next one from worker threads; a
+        # step that outlives its cancelled caller must not write a stale mode over a newer halt.
+        self._mode_lock = threading.Lock()
 
     @property
     def config(self) -> RiskConfig:
@@ -82,6 +86,12 @@ class RiskEngine:
         self, *, at: datetime, force_halt: bool = False
     ) -> tuple[RiskStateSnapshot, PendingTrigger | None]:
         """Step the `NORMAL -> DEFENSIVE -> HALTED` state machine and persist it."""
+        with self._mode_lock:
+            return self._step_risk_mode(at=at, force_halt=force_halt)
+
+    def _step_risk_mode(
+        self, *, at: datetime, force_halt: bool
+    ) -> tuple[RiskStateSnapshot, PendingTrigger | None]:
         cash = self._store.cash()
         if cash is None:
             raise RuntimeError("cannot evaluate risk mode before cash is loaded into StateStore")
@@ -148,7 +158,8 @@ class RiskEngine:
             session_peak_equity=equity,
             updated_at=at,
         )
-        self._store.save_risk_state(snapshot)
+        with self._mode_lock:
+            self._store.save_risk_state(snapshot)
         return snapshot
 
     def evaluate_plan(
