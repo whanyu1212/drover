@@ -99,6 +99,13 @@ Watch for:
 - **Execution issues:** the dashboard's unresolved issues, such as `EXIT_BLOCKED`,
   `STOP_UNPROTECTED`, `OUTCOME_UNKNOWN` or `AGENT_BUDGET_EXHAUSTED`.
 
+The core log records each completed `account_refresh` with the UTC receipt time used for
+freshness and the refresh duration in milliseconds. Consecutive `received_at` values give
+account receipt gaps. `order_submit` records the time spent on a submission call and its
+plan reference. `outcome=acknowledged` measures a direct acknowledgement. A
+`lookup_required` line marks an error before reconciliation and is excluded from
+acknowledgement timings.
+
 ## Stopping
 
 There are two ways to stop, and they leave the account in different states.

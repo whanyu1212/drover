@@ -175,12 +175,19 @@ async def test_order_status_from_fills(
     assert order.avg_fill_price == (356.1 if cum_qty != "0" else None)
 
 
-async def test_place_sends_limit_order() -> None:
+async def test_place_sends_limit_order(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
     broker, caller = await _verified_broker({"sim_trade_input_order": [payloads.PLACED]})
+    readings = iter((10.0, 10.25))
+    monkeypatch.setattr("drover.broker.moomoo.monotonic", lambda: next(readings))
+    caplog.set_level("INFO", logger="drover.broker.moomoo")
 
     order_id = await broker.place_limit_order(REQUEST)
 
     assert order_id == "3376370"
+    [submission] = [message for message in caplog.messages if message.startswith("order_submit ")]
+    assert submission == f"order_submit ref={REQUEST.ref} outcome=acknowledged duration_ms=250.000"
     assert caller.calls[-1] == (
         "sim_trade_input_order",
         {
@@ -197,7 +204,7 @@ async def test_place_sends_limit_order() -> None:
     )
 
 
-async def test_lost_place_finds_existing_order() -> None:
+async def test_lost_place_finds_existing_order(caplog: pytest.LogCaptureFixture) -> None:
     placed = payloads.order_item(
         order_id="77", text=REQUEST.ref, status=2, create_time=str(int(NOW.timestamp() * 1e6))
     )
@@ -207,9 +214,13 @@ async def test_lost_place_finds_existing_order() -> None:
             "sim_trade_history_order_list": [payloads.order_page([placed])],
         }
     )
+    caplog.set_level("INFO", logger="drover.broker.moomoo")
 
     assert await broker.place_limit_order(REQUEST) == "77"
     assert caller.tools_called().count("sim_trade_input_order") == 1
+    [submission] = [message for message in caplog.messages if message.startswith("order_submit ")]
+    assert submission.startswith(f"order_submit ref={REQUEST.ref} outcome=lookup_required ")
+    assert "error_class=BrokerTransportError" in submission
 
 
 async def test_lost_place_without_order_is_unknown() -> None:
