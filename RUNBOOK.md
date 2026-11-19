@@ -90,7 +90,10 @@ receipts, the account refresh and the core heartbeat are fresh.
 Watch for:
 
 - **Stale data:** a stale badge on the dashboard, or `/readyz` returning 503. New risk is
-  blocked while quotes are over 15s or the account sync is over 45s old.
+  blocked while quotes are over 15s or the account sync is over 45s old. Quotes normally
+  arrive every 5s, and a slow broker call can stretch one gap to about 12s. Stops are checked
+  only when a quote arrives, so stale quotes that persist mean the stops are not being
+  checked; look at the log for broker errors.
 - **Risk mode:** `DEFENSIVE` (day loss 2%, or drawdown 2.5%) blocks new risk; `HALTED` (day
   loss 3.5%, or the kill switch) cancels working orders and sells the long positions.
 - **Execution issues:** the dashboard's unresolved issues, such as `EXIT_BLOCKED`,
