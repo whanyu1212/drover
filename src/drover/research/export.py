@@ -2,7 +2,8 @@
 
 Every record enters the frame at its own receipt or availability time, never a broker time.
 The one exception delays records: everything the core received while starting, up to its first
-quotes, enters the startup frame at the time of those quotes. Whatever replay cannot model is
+quotes, enters the startup frame at the time of those quotes, with the latest revision of each
+bar an earlier session left in the store. Whatever replay cannot model is
 refused with a `ReplayError` rather than approximated.
 """
 
@@ -19,7 +20,6 @@ from drover.core.market_calendar import NEW_YORK
 from drover.core.models import (
     Bar,
     BarInterval,
-    Fill,
     OrderEvent,
     OrderStatus,
     Quote,
@@ -106,12 +106,20 @@ def export_session(store: StateStore, session_date: date) -> ReplaySession:
             )
         frames[received.received_at].quotes[quote.symbol] = quote
 
+    # The starting core also read the bars an earlier session left in the store, so the startup
+    # frame takes the latest revision of every bar received up to the first quotes.
+    startup_bars: dict[tuple[str, BarInterval, datetime], ReceivedBar] = {}
     for symbol in dict.fromkeys((*watchlist, *DEFAULT_REGIME_SYMBOLS)):
         for interval in BarInterval:
             for revision in store.bar_history(symbol, interval):
-                if in_session(revision.received_at):
-                    at = frame_at(revision.received_at)
-                    frames[at].bars[symbol, interval, revision.bar.end] = _bar_at(revision, at)
+                key = (symbol, interval, revision.bar.end)
+                if revision.received_at <= first_at:
+                    startup_bars[key] = revision
+                elif revision.received_at < day_end:
+                    frames[revision.received_at].bars[key] = revision.bar
+    frames[first_at].bars = {
+        key: _startup_bar(revision, first_at) for key, revision in startup_bars.items()
+    }
 
     for seen_at, fill in _session_fills(store, started_at, day_end):
         frames[frame_at(seen_at)].fills.append(fill)
@@ -144,14 +152,14 @@ def export_session(store: StateStore, session_date: date) -> ReplaySession:
     )
 
 
-def _bar_at(revision: ReceivedBar, at: datetime) -> Bar:
-    """The bar, refused if delaying it to the startup frame would turn it into a closed bar."""
+def _startup_bar(revision: ReceivedBar, first_at: datetime) -> Bar:
+    """The bar, refused if the startup frame would turn its forming revision into a closed bar."""
     bar = revision.bar
-    if revision.closed != (bar.end <= at):
+    if revision.closed != (bar.end <= first_at):
         raise ReplayError(
             f"{bar.symbol} {bar.interval.value} bar ending {bar.end.isoformat()} was still "
-            f"forming when received at {revision.received_at.isoformat()}, but its "
-            f"startup frame at {at.isoformat()} would replay it as closed"
+            f"forming when last received at {revision.received_at.isoformat()}, but the "
+            f"startup frame at {first_at.isoformat()} would replay it as closed"
         )
     return bar
 
@@ -233,12 +241,7 @@ def _session_fills(
     events = store.order_events()
     first_seen = _first_events(events, started_at)
 
-    recorded: dict[tuple[str, int], Fill] = {}
-    cumulative: defaultdict[str, int] = defaultdict(int)
-    for fill in store.fills():
-        cumulative[fill.order_id] += fill.qty
-        recorded[fill.order_id, cumulative[fill.order_id]] = fill
-
+    recorded = store.fills_by_cumulative_qty()
     fills: list[tuple[datetime, ReplayFill]] = []
     filled: defaultdict[str, int] = defaultdict(int)
     for event in events:

@@ -1006,6 +1006,12 @@ class StateStore:
             ).fetchall()
         return [_row_to_fill(row) for row in rows]
 
+    def fills_by_cumulative_qty(self) -> dict[tuple[str, int], Fill]:
+        """Each fill keyed by its order ID and the cumulative filled quantity it reached."""
+        with self._lock:
+            rows = self._db.execute("SELECT * FROM fills ORDER BY order_id, cum_qty").fetchall()
+        return {(row["order_id"], row["cum_qty"]): _row_to_fill(row) for row in rows}
+
     # Watchlist
 
     def replace_watchlist(

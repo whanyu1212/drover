@@ -27,7 +27,7 @@ from drover.core.models import (
 )
 from drover.core.store import StateStore
 from drover.research.export import export_database
-from drover.research.replay import ReplayError, ReplayFrame, run_replay
+from drover.research.replay import ReplayError, ReplayFrame, ReplaySession, run_replay
 from tests.core.fixed_session import (
     SESSION_CLOSE,
     SESSION_OPEN,
@@ -106,7 +106,14 @@ def _record_turn(
     )
 
 
-def _order(at: datetime, status: OrderStatus = OrderStatus.SUBMITTED) -> Order:
+def _order(
+    at: datetime,
+    status: OrderStatus = OrderStatus.SUBMITTED,
+    *,
+    filled_qty: int = 0,
+    avg_fill_price: float | None = None,
+    updated_at: datetime | None = None,
+) -> Order:
     return Order(
         order_id="order-1",
         symbol=SYMBOL,
@@ -115,20 +122,33 @@ def _order(at: datetime, status: OrderStatus = OrderStatus.SUBMITTED) -> Order:
         limit_price=141,
         status=status,
         status_code=99 if status is OrderStatus.UNKNOWN else 1,
-        filled_qty=0,
-        avg_fill_price=None,
+        filled_qty=filled_qty,
+        avg_fill_price=avg_fill_price,
         ref="plan-1:1",
         created_at=at,
-        updated_at=at,
+        updated_at=updated_at or at,
     )
 
 
-def _export_recording(tmp_path: Path, record: Callable[[StateStore], None]) -> ReplayFrame:
-    """Export a hand-written recording and return its last frame."""
+def _bar(end: datetime, *, close: float = 141) -> Bar:
+    return Bar(
+        symbol=SYMBOL,
+        interval=BarInterval.M15,
+        end=end,
+        open=141,
+        high=max(141, close),
+        low=min(141, close),
+        close=close,
+        volume=1_000,
+    )
+
+
+def _export_recording(tmp_path: Path, record: Callable[[StateStore], None]) -> ReplaySession:
+    """Export a hand-written recording."""
     path = tmp_path / "recording.db"
     with closing(StateStore(path)) as store:
         record(store)
-    return export_database(path, SESSION_DATE).frames[-1]
+    return export_database(path, SESSION_DATE)
 
 
 async def test_export_replays_recorded_session(tmp_path: Path) -> None:
@@ -212,7 +232,7 @@ def test_turn_within_one_interval_exports(tmp_path: Path) -> None:
         _record_startup(store)
         _record_turn(store, started_at=started_at, available_at=available_at)
 
-    frame = _export_recording(tmp_path, record)
+    frame = _export_recording(tmp_path, record).frames[-1]
 
     [decision] = frame.decisions
     assert (frame.at, decision.started_at, decision.available_at) == (
@@ -237,6 +257,56 @@ def test_refuses_turn_spanning_frames(tmp_path: Path) -> None:
 
     with pytest.raises(ReplayError, match="turns that span frames are not supported"):
         _export_recording(tmp_path, record)
+
+
+def test_startup_frame_keeps_earlier_bars(tmp_path: Path) -> None:
+    """A bar stored by an earlier session is not received again unless it changed."""
+    previous_day = STARTED - timedelta(days=3)  # 16 Nov 2026 is a Monday.
+    unchanged = _bar(previous_day)
+    last_end = previous_day + timedelta(minutes=15)
+    closed_at_startup = _bar(last_end, close=142)
+
+    def record(store: StateStore) -> None:
+        store.upsert_bars([unchanged, _bar(last_end)], previous_day + timedelta(minutes=1))
+        _record_startup(store)
+        store.upsert_bars([unchanged, closed_at_startup], STARTED)
+
+    startup, opened = _export_recording(tmp_path, record).frames
+
+    assert startup.bars == (unchanged, closed_at_startup)
+    assert opened.bars == ()
+
+
+def test_fills_follow_receipt_order(tmp_path: Path) -> None:
+    """The broker stamps the second partial fill earlier than the first."""
+    first_seen = SESSION_OPEN + timedelta(seconds=5)
+    second_seen = SESSION_OPEN + timedelta(seconds=10)
+    partial = OrderStatus.PARTIALLY_FILLED
+
+    def record(store: StateStore) -> None:
+        _record_startup(store)
+        store.record_submitted_order(_order(SESSION_OPEN), seen_at=SESSION_OPEN)
+        for seen_at, filled_qty, average, broker_time in (
+            (first_seen, 4, 141.0, second_seen),
+            (second_seen, 10, 140.4, first_seen),
+        ):
+            update = _order(
+                SESSION_OPEN,
+                partial,
+                filled_qty=filled_qty,
+                avg_fill_price=average,
+                updated_at=broker_time,
+            )
+            _publish_account(store, seen_at, orders=(update,))
+
+    *_, first, second = _export_recording(tmp_path, record).frames
+
+    assert [
+        (frame.at, [(fill.qty, fill.price) for fill in frame.fills]) for frame in (first, second)
+    ] == [
+        (first_seen, [(4, 141.0)]),
+        (second_seen, [(6, 140.0)]),
+    ]
 
 
 def _open_position(store: StateStore) -> None:
@@ -299,16 +369,7 @@ def _unmapped_order_status(store: StateStore) -> None:
 
 
 def _bar_closing_during_startup(store: StateStore) -> None:
-    forming = Bar(
-        symbol=SYMBOL,
-        interval=BarInterval.M15,
-        end=STARTED + timedelta(seconds=30),
-        open=141,
-        high=141,
-        low=141,
-        close=141,
-        volume=1_000,
-    )
+    forming = _bar(STARTED + timedelta(seconds=30))
     _record_startup(store, quotes_at=STARTED + timedelta(minutes=1))
     store.upsert_bars([forming], STARTED)
 

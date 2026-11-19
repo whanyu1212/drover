@@ -164,7 +164,8 @@ byte-identical output.
 Every record enters at the time Drover received it: quotes and bar revisions at their
 receipt, fills when their order event was first seen, and decisions when their output
 became available. Records the core received while starting, up to its first quotes, form
-the startup frame. Starting cash comes from the account observation of that startup.
+the startup frame, together with the latest revision of each bar an earlier session left
+in the store. Starting cash comes from the account observation of that startup.
 
 A session can be exported when the database is schema v10 or later and holds, for that date:
 
