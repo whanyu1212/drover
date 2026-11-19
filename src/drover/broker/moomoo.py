@@ -770,15 +770,13 @@ def _order_status(status_code: int, qty: int, filled_qty: int, order_id: str) ->
 
 
 def _parse_position(item: Mapping[str, Any]) -> Position:
-    # No position has been observed yet (the probe ran with an empty book). These field
-    # names are unverified; a mismatch raises with the real keys listed, so the first live
-    # fill shows what to change.
+    # Field names as moomoo returned them for the first held position (19 Nov 2026).
     symbol = _normalise_symbol(str(_field(item, "symbol")), item.get("market"))
     return Position(
         symbol=symbol,
         qty=_whole(_field(item, "qty"), "qty"),
         avg_cost=float(_field(item, "cost_price")),
-        market_value=float(_field(item, "market_val")),
+        market_value=float(_field(item, "mv")),
     )
 
 

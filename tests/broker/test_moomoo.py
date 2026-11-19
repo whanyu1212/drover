@@ -87,6 +87,49 @@ async def test_parses_cash() -> None:
     assert (cash.cash, cash.buying_power, cash.total_assets) == (1e6, 2e6, 1e6)
 
 
+async def test_parses_live_position_fields() -> None:
+    """Field names are the ones moomoo returned for the first held position (19 Nov 2026).
+
+    Only the names were captured; the values here are illustrative.
+    """
+    item = {
+        "buy_avg_price": "541.64",
+        "cost_price": "541.64",
+        "cur_price": "542.10",
+        "market": 100,
+        "mv": "39573.3",
+        "profit": "33.58",
+        "profit_ratio": "0.0008",
+        "pstn_id": "1",
+        "pstn_type": 0,
+        "qty": "73",
+        "qty_avbl": "73",
+        "realized_profit": "0",
+        "stock_name": "Advanced Micro Devices",
+        "symbol": "AMD",
+        "today_buy_avg_price": "541.64",
+        "today_buy_qty": "73",
+        "today_buy_turnover": "39539.72",
+        "today_profit": "33.58",
+        "today_sell_avg_price": "0",
+        "today_sell_qty": "0",
+        "today_sell_turnover": "0",
+        "today_turnover": "39539.72",
+        "unrealized_profit": "33.58",
+    }
+    reply = {"ret_code": 0, "data": {"positions": [item]}}
+    broker, _ = await _verified_broker({"sim_trade_position_list": [reply]})
+
+    [position] = await broker.get_positions()
+
+    assert (position.symbol, position.qty, position.avg_cost, position.market_value) == (
+        "US.AMD",
+        73,
+        541.64,
+        39573.3,
+    )
+
+
 async def test_unobserved_position_shape_names_keys() -> None:
     reply = {"ret_code": 0, "data": {"positions": [{"code": "AAPL", "quantity": "1"}]}}
     broker, _ = await _verified_broker({"sim_trade_position_list": [reply]})
@@ -366,7 +409,7 @@ async def test_normalises_position_and_share_class_symbols(
         "symbol": raw_symbol,
         "qty": "5",
         "cost_price": "350",
-        "market_val": "1780",
+        "mv": "1780",
     }
     if market is not None:
         pos_item["market"] = market
@@ -390,9 +433,7 @@ async def test_rejects_foreign_prefixed_position_symbol() -> None:
     reply = {
         "ret_code": 0,
         "data": {
-            "positions": [
-                {"symbol": "HK.00700", "qty": "100", "cost_price": "400", "market_val": "40000"}
-            ]
+            "positions": [{"symbol": "HK.00700", "qty": "100", "cost_price": "400", "mv": "40000"}]
         },
     }
     broker, _ = await _verified_broker({"sim_trade_position_list": [reply]})
