@@ -19,6 +19,7 @@ from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from html.parser import HTMLParser
+from time import monotonic
 from typing import Any, cast
 from zoneinfo import ZoneInfo
 
@@ -454,12 +455,18 @@ class MoomooBroker:
             "order_trade_time_type": _REGULAR_HOURS_ONLY,
             "text": request.ref,
         }
+        submit_started = monotonic()
         try:
             payload = await self._tools.call("sim_trade_input_order", args)
         except (BrokerTransportError, BrokerApiError) as err:
             # Placing is not idempotent, and moomoo's error codes are too generic to prove
             # nothing was placed, so look the order up by ref instead of resending.
-            logger.warning("placing %s failed (%s); looking it up", request.ref, err)
+            logger.warning(
+                "order_submit ref=%s outcome=lookup_required error_class=%s duration_ms=%.3f",
+                request.ref,
+                type(err).__name__,
+                (monotonic() - submit_started) * 1_000,
+            )
             try:
                 existing = await self.find_order(request.ref, since=started - _LOOKUP_WINDOW)
             except BrokerError as lookup_err:
@@ -469,7 +476,12 @@ class MoomooBroker:
             if isinstance(err, BrokerApiError):
                 raise  # moomoo answered, and no order carries the ref: a real rejection
             raise OrderOutcomeUnknownError(request.ref) from err
-        return str(_field(_data(payload, "sim_trade_input_order"), "order_id"))
+        duration_ms = (monotonic() - submit_started) * 1_000
+        order_id = str(_field(_data(payload, "sim_trade_input_order"), "order_id"))
+        logger.info(
+            "order_submit ref=%s outcome=acknowledged duration_ms=%.3f", request.ref, duration_ms
+        )
+        return order_id
 
     async def cancel_order(self, order_id: str) -> None:
         self._require_verified()

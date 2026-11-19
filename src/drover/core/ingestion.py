@@ -15,6 +15,7 @@ import logging
 from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from time import monotonic
 
 from drover.broker.base import BrokerAdapter, BrokerAuthError, BrokerError
 from drover.core.models import Bar, BarInterval, Fill, Quote
@@ -191,6 +192,7 @@ class Ingestor:
             self._account_lock if self._account_lock is not None else contextlib.nullcontext()
         )
         async with lock_ctx:
+            started = monotonic()
             now = self._clock()
             since = now - lookback
             # list_orders filters on creation time, so reach back to every open order, and
@@ -204,13 +206,19 @@ class Ingestor:
             orders = await self._broker.list_orders(since)
             positions = await self._broker.get_positions()
             cash = await self._broker.get_cash()
+            received_at = self._clock()
             fills = await asyncio.to_thread(
                 self._store.publish_account,
                 orders,
                 positions,
                 cash,
-                at=self._clock(),
+                at=received_at,
                 equity_every=_EQUITY_EVERY,
+            )
+            logger.info(
+                "account_refresh received_at=%s duration_ms=%.3f",
+                received_at.isoformat(),
+                (monotonic() - started) * 1_000,
             )
             for fill in fills:
                 logger.info(

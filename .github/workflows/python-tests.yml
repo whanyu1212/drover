@@ -1,0 +1,26 @@
+name: Python tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: '0.9.8'
+          python-version: '3.12'
+      - name: Install locked dependencies
+        run: uv sync --locked
+      - name: Test core and offline paper session
+        run: timeout 120s uv run --no-sync pytest -q

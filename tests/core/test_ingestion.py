@@ -519,18 +519,25 @@ async def test_loop_stops_on_lost_login(store: StateStore) -> None:
         await asyncio.wait_for(Ingestor(broker, store, [], regime_symbols=()).run(stop), timeout=5)
 
 
-async def test_failed_refresh_keeps_freshness(tmp_path: Path, clock: Clock) -> None:
+async def test_failed_refresh_keeps_freshness(
+    tmp_path: Path, clock: Clock, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
     class FailingCashBroker(FakeBroker):
         fail = False
 
         async def get_cash(self) -> CashBalance:
             if self.fail:
                 raise BrokerTransportError("cash unavailable")
-            return await super().get_cash()
+            cash = await super().get_cash()
+            clock.now += timedelta(seconds=2)
+            return cash
 
     broker = FailingCashBroker(clock=clock)
     store = StateStore(tmp_path / "atomic.db")
     ingestor = Ingestor(broker, store, [], clock=clock, regime_symbols=())
+    readings = iter((10.0, 10.5, 11.0))
+    monkeypatch.setattr("drover.core.ingestion.monotonic", lambda: next(readings))
+    caplog.set_level("INFO", logger="drover.core.ingestion")
     await ingestor.poll_account()
     original = store.dashboard_state()
     clock.now += timedelta(seconds=15)
@@ -539,9 +546,13 @@ async def test_failed_refresh_keeps_freshness(tmp_path: Path, clock: Clock) -> N
     with pytest.raises(BrokerTransportError):
         await ingestor.poll_account()
     current = store.dashboard_state()
-    assert current.account_updated_at == original.account_updated_at == T0
+    received_at = T0 + timedelta(seconds=2)
+    assert current.account_updated_at == original.account_updated_at == received_at
     assert current.orders == original.orders == ()
     assert current.cash == original.cash
+    assert [message for message in caplog.messages if message.startswith("account_refresh ")] == [
+        f"account_refresh received_at={received_at.isoformat()} duration_ms=500.000"
+    ]
     store.close()
 
 
