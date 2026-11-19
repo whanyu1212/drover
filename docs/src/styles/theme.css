@@ -18,12 +18,16 @@ html[data-edition="paper"] {
   --ed-logo: #1f8a4c;
   --ed-warn: #b93126;
   --ed-warn-soft: #fbe6e4;
+  --ed-amber: #a16a12;
+  --ed-amber-soft: #f6ead2;
   --ed-ai: #7a4fb5;
   --ed-ai-soft: #efe8f8;
   --ed-shadow: rgba(40, 30, 10, 0.22);
 }
 
-html[data-edition="night"] {
+/* .ed-night opts one element into the night palette in either edition (slide 04's terminal log). */
+html[data-edition="night"],
+.ed-night {
   color-scheme: dark;
   --ed-bg: #0c0d0f;
   --ed-surface: #141619;
@@ -35,6 +39,8 @@ html[data-edition="night"] {
   --ed-logo: #4ade80;
   --ed-warn: #f26457;
   --ed-warn-soft: rgba(242, 100, 87, 0.14);
+  --ed-amber: #e5a845;
+  --ed-amber-soft: rgba(229, 168, 69, 0.14);
   --ed-ai: #c4a6f2;
   --ed-ai-soft: rgba(196, 166, 242, 0.14);
   --ed-shadow: rgba(0, 0, 0, 0.6);
