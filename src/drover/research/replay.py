@@ -18,6 +18,7 @@ from drover.broker.fake import FakeBroker
 from drover.core import market_calendar
 from drover.core.ingestion import DEFAULT_REGIME_SYMBOLS, IngestionConfig, Ingestor
 from drover.core.models import (
+    AgentRunRecord,
     Bar,
     BarInterval,
     CashBalance,
@@ -60,6 +61,27 @@ class ReplayDecision(_ReplayModel):
     symbols: tuple[UsSymbol, ...] = Field(min_length=1)
     plans: tuple[PlanUpdate, ...] = ()
     credits: FiniteFloat = Field(default=0.0, ge=0)
+    available_at: AwareDatetime | None = None
+    timed_out: bool = False
+
+    @classmethod
+    def from_run(cls, run: AgentRunRecord) -> Self:
+        """Convert a captured turn whose scheduler processing finished."""
+        turn = run.decision_turn
+        if turn is None:
+            raise ReplayError(f"run {run.run_id} has no structured Decision turn")
+        if turn.outcome in ("failed", "interrupted"):
+            raise ReplayError(f"run {run.run_id} {turn.outcome} before applying its proposals")
+        if not run.completed:
+            raise ReplayError(f"run {run.run_id} did not finish processing its proposals")
+        return cls(
+            label=turn.label,
+            symbols=run.symbols,
+            plans=turn.submissions,
+            credits=run.credits or 0.0,
+            available_at=turn.available_at,
+            timed_out=turn.outcome == "timed_out",
+        )
 
     @model_validator(mode="after")
     def _finite_prices(self) -> Self:
@@ -85,7 +107,7 @@ class ReplayFrame(_ReplayModel):
     decisions: tuple[ReplayDecision, ...] = ()
 
     @model_validator(mode="after")
-    def _validate_market_data(self) -> Self:
+    def _validate_receipts(self) -> Self:
         for quote in self.quotes:
             if quote.ts.utcoffset() is None or quote.ts > self.at:
                 raise ValueError(f"{quote.symbol} quote needs a source time at or before {self.at}")
@@ -99,6 +121,9 @@ class ReplayFrame(_ReplayModel):
                 raise ValueError("replay supports 15m bars and 1d context")
             if not all(map(isfinite, (bar.open, bar.high, bar.low, bar.close))):
                 raise ValueError(f"{bar.symbol} bar prices must be finite")
+        for decision in self.decisions:
+            if decision.available_at is not None and decision.available_at > self.at:
+                raise ValueError(f"decision {decision.label} is unavailable at {self.at}")
         return self
 
 
@@ -285,7 +310,7 @@ class _RecordedDecisions:
             if response.get("is_error"):
                 raise ReplayError(f"recorded submission rejected by tool for {plan.symbol}")
         self.pending.popleft()
-        return AgentRun(credits=decision.credits)
+        return AgentRun(credits=decision.credits, timed_out=decision.timed_out)
 
     def check_frame(self, frame: ReplayFrame, store: StateStore) -> None:
         if self.failure is not None:

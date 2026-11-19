@@ -29,6 +29,7 @@ from drover.core.models import (
     Bar,
     BarInterval,
     CashBalance,
+    DecisionTurn,
     Order,
     PendingTrigger,
     PlanStance,
@@ -76,6 +77,15 @@ _HIGH_ROUTINE = frozenset({TriggerType.PRICE_BREAK, TriggerType.NEWS, TriggerTyp
 
 type DecisionRunner = Callable[[AgentRole, str, Sequence[SdkMcpTool[Any]]], Awaitable[AgentRun]]
 type ScreenHandler = Callable[[PendingTrigger], Awaitable[Any]]
+
+
+@dataclass(frozen=True)
+class _DecisionResult:
+    accepted: list[PlanUpdate]
+    rejected: list[str]
+    run: AgentRun
+    started_at: datetime
+    turn: DecisionTurn
 
 
 @contextlib.asynccontextmanager
@@ -506,39 +516,25 @@ class ThreeLaneScheduler:
             overnight_gate_warning=is_pre_close,
         )
         role = decision_role(tradable, lane=1)
-        accepted, rejected, run, started_at, runner_failed = await self._invoke_decision(
-            role, prompt, lane=1
+        symbols = tuple(reviewed)
+        decision = await self._invoke_decision(
+            role, prompt, lane=1, label=run_label, symbols=symbols
         )
-        if runner_failed:
-            await self._record_run(
-                lane=1,
-                role=role,
-                symbols=tuple(reviewed),
-                prompt=prompt,
-                run=run,
-                applied_count=0,
-                rejected=rejected,
-                started_at=started_at,
-                consumed_ids=(),
-            )
+        if decision.turn.outcome == "failed":
             if is_pre_close:
                 flattened = await self.enforce_overnight_gate(at=self._clock())
                 if flattened:
                     await self.converge_if_market_open()
             return False
-        ordered = await self._order_lane1_updates(accepted, reviewed, positions, cash.total_assets)
-
         run_id = await self._record_run(
             lane=1,
             role=role,
-            symbols=tuple(reviewed),
+            symbols=symbols,
             prompt=prompt,
-            run=run,
-            applied_count=0,
-            rejected=rejected,
-            started_at=started_at,
-            consumed_ids=(),
-            completed=False,
+            decision=decision,
+        )
+        ordered = await self._order_lane1_updates(
+            decision.accepted, reviewed, positions, cash.total_assets
         )
         applied_count = await self._apply_updates(
             ordered,
@@ -546,8 +542,8 @@ class ThreeLaneScheduler:
             pulled_map=pulled_map,
             consumed_ids=set(consumed_ids),
             tradable=tradable,
-            rejected=rejected,
-            run=run,
+            rejected=decision.rejected,
+            run=decision.run,
             run_id=run_id,
             bypass_min_hold=lead.type is TriggerType.RISK_REVIEW or is_pre_close,
             reject_non_overnight_target=is_pre_close,
@@ -556,7 +552,7 @@ class ThreeLaneScheduler:
             self._store.complete_agent_run,
             run_id,
             accepted_count=applied_count,
-            rejected_errors=rejected,
+            rejected_errors=decision.rejected,
             consumed_trigger_ids=consumed_ids,
         )
         updated = applied_count > 0
@@ -690,31 +686,21 @@ class ThreeLaneScheduler:
             [symbol], triggers_by_sym={symbol: triggers}, at=at
         )
         pre_close_held = _is_pre_close_window(at) and symbol in held_syms
+        run_label = "SYMBOL_EVAL"
         prompt = await self._render_prompt(
             contexts,
             at=at,
             cash=cash,
             positions=positions,
             open_orders=open_orders,
-            run_label="SYMBOL_EVAL",
+            run_label=run_label,
             overnight_gate_warning=pre_close_held,
         )
         role = decision_role(tradable, lane=2)
-        accepted, rejected, run, started_at, runner_failed = await self._invoke_decision(
-            role, prompt, lane=2
+        decision = await self._invoke_decision(
+            role, prompt, lane=2, label=run_label, symbols=(symbol,)
         )
-        if runner_failed:
-            await self._record_run(
-                lane=2,
-                role=role,
-                symbols=(symbol,),
-                prompt=prompt,
-                run=run,
-                applied_count=0,
-                rejected=rejected,
-                started_at=started_at,
-                consumed_ids=(),
-            )
+        if decision.turn.outcome == "failed":
             return False
 
         eval_at = self._clock()
@@ -726,21 +712,16 @@ class ThreeLaneScheduler:
             role=role,
             symbols=(symbol,),
             prompt=prompt,
-            run=run,
-            applied_count=0,
-            rejected=rejected,
-            started_at=started_at,
-            consumed_ids=(),
-            completed=False,
+            decision=decision,
         )
         applied_count = await self._apply_updates(
-            accepted,
+            decision.accepted,
             expected_symbols=(symbol,),
             pulled_map=pulled_map,
             consumed_ids=set(consumed_ids),
             tradable=tradable,
-            rejected=rejected,
-            run=run,
+            rejected=decision.rejected,
+            run=decision.run,
             run_id=run_id,
             bypass_min_hold=bypass,
             reject_non_overnight_target=_is_pre_close_window(eval_at),
@@ -749,7 +730,7 @@ class ThreeLaneScheduler:
             self._store.complete_agent_run,
             run_id,
             accepted_count=applied_count,
-            rejected_errors=rejected,
+            rejected_errors=decision.rejected,
             consumed_trigger_ids=consumed_ids,
         )
         self._last_symbol_eval[symbol] = eval_at
@@ -856,36 +837,98 @@ class ThreeLaneScheduler:
         )
 
     async def _invoke_decision(
-        self, role: AgentRole, prompt: str, *, lane: Literal[1, 2]
-    ) -> tuple[list[PlanUpdate], list[str], AgentRun, datetime, bool]:
+        self,
+        role: AgentRole,
+        prompt: str,
+        *,
+        lane: Literal[1, 2],
+        label: str,
+        symbols: tuple[str, ...],
+    ) -> _DecisionResult:
         accepted: list[PlanUpdate] = []
         rejected: list[str] = []
-        tools = [*self._toolbox.read_tools(), submit_plan_tool(accepted, rejected)]
+        submissions: list[PlanUpdate] = []
+        tools = [
+            *self._toolbox.read_tools(),
+            submit_plan_tool(accepted, rejected, submissions=submissions),
+        ]
         identity = agent_identity(role, tools)
         started_at = self._clock()
         try:
             run = await self._decision_runner(role, prompt, tools)
-        except (BrokerAuthError, asyncio.CancelledError):
+        except (BrokerAuthError, asyncio.CancelledError) as err:
+            interrupted = isinstance(err, asyncio.CancelledError)
+            ended_at = self._clock()
+            if not interrupted:
+                rejected.append("broker authentication failed")
+            aborted = _DecisionResult(
+                accepted=[],
+                rejected=rejected,
+                run=AgentRun(
+                    duration_s=max(0.0, (ended_at - started_at).total_seconds()),
+                    identity=identity,
+                ),
+                started_at=started_at,
+                turn=DecisionTurn(
+                    label=label,
+                    available_at=None if interrupted else ended_at,
+                    outcome="interrupted" if interrupted else "failed",
+                    submissions=tuple(submissions),
+                ),
+            )
+            try:
+                await self._record_run(
+                    lane=lane, role=role, symbols=symbols, prompt=prompt, decision=aborted
+                )
+            except Exception:
+                # An audit failure must not replace the fatal error or cancellation.
+                logger.exception("failed to record aborted Decision turn %s", label)
             raise
         except Exception as exc:
             logger.exception("decision runner failed for role=%s", role.name)
             failed_at = self._clock()
             duration = max(0.0, (failed_at - started_at).total_seconds())
             self._note_runner_failure(failed_at)
+            failure = _DecisionResult(
+                accepted=[],
+                rejected=[f"decision runner error: {type(exc).__name__}: {exc}"],
+                run=AgentRun(duration_s=duration, identity=identity),
+                started_at=started_at,
+                turn=DecisionTurn(
+                    label=label,
+                    available_at=failed_at,
+                    outcome="failed",
+                    submissions=tuple(submissions),
+                ),
+            )
+            await self._record_run(
+                lane=lane,
+                role=role,
+                symbols=symbols,
+                prompt=prompt,
+                decision=failure,
+                completed=True,
+            )
             await asyncio.to_thread(
                 self._store.record_lane_activity, lane, "agent decision", "failed", failed_at
             )
-            return (
-                [],
-                [f"decision runner error: {type(exc).__name__}: {exc}"],
-                AgentRun(duration_s=duration, identity=identity),
-                started_at,
-                True,
-            )
+            return failure
+        available_at = self._clock()
         self._consecutive_failures = 0
         self._retry_not_before = None
         run.identity = identity
-        return accepted, rejected, run, started_at, False
+        return _DecisionResult(
+            accepted=accepted,
+            rejected=rejected,
+            run=run,
+            started_at=started_at,
+            turn=DecisionTurn(
+                label=label,
+                available_at=available_at,
+                outcome="timed_out" if run.timed_out else "returned",
+                submissions=tuple(submissions),
+            ),
+        )
 
     async def _apply_updates(
         self,
@@ -989,40 +1032,35 @@ class ThreeLaneScheduler:
     async def _record_run(
         self,
         *,
-        lane: int,
+        lane: Literal[1, 2],
         role: AgentRole,
         symbols: tuple[str, ...],
         prompt: str,
-        run: AgentRun,
-        applied_count: int,
-        rejected: Sequence[str],
-        started_at: datetime,
-        consumed_ids: Sequence[int],
-        completed: bool = True,
+        decision: _DecisionResult,
+        completed: bool = False,
     ) -> int:
-        lane_val = 1 if lane == 1 else 2
+        run = decision.run
         record = AgentRunRecord(
-            lane=lane_val,
+            lane=lane,
             role=role.name,
             symbols=symbols,
             prompt=prompt,
             tool_calls_json=run.tool_calls_json(),
-            accepted_count=applied_count,
-            rejected_errors=tuple(rejected),
+            accepted_count=0,
+            rejected_errors=tuple(decision.rejected),
             num_turns=run.num_turns,
             credits=run.credits,
             duration_s=run.duration_s,
             timed_out=run.timed_out,
-            started_at=started_at,
+            started_at=decision.started_at,
             completed=completed,
             model=run.model,
             system_prompt_sha256=run.identity.system_prompt_sha256 if run.identity else None,
             tools_sha256=run.identity.tools_sha256 if run.identity else None,
             sdk_version=run.identity.sdk_version if run.identity else None,
+            decision_turn=decision.turn,
         )
-        return await asyncio.to_thread(
-            self._store.record_agent_run, record, consumed_trigger_ids=consumed_ids
-        )
+        return await asyncio.to_thread(self._store.record_agent_run, record)
 
     async def converge_if_market_open(self) -> None:
         now = self._clock()

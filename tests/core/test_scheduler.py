@@ -38,6 +38,7 @@ from drover.core.models import (
     ScreenedStock,
     SectorMover,
     TriggerType,
+    Urgency,
     WatchlistEntry,
 )
 from drover.core.scheduler import (
@@ -276,25 +277,29 @@ async def test_early_close_bootstrap_window(tmp_path: Path, at: datetime, bootst
 async def test_plan_traces_to_agent_run(tmp_path: Path) -> None:
     """A plan names the agent run that proposed it, and that run consumed its trigger."""
     clock = Clock(T_OPEN_1012)
+    output_at = clock.now + timedelta(seconds=1, microseconds=123)
+    final = PlanUpdate(
+        symbol="US.NVDA",
+        stance=PlanStance.TARGET,
+        target_weight=0.25,
+        urgency=Urgency.IMMEDIATE,
+        stop_price=135.0,
+        confidence=0.8,
+        thesis="Breakout.",
+        invalidation="Below 135.",
+        reason="Enter.",
+    )
+    first = final.model_copy(update={"target_weight": 0.05, "reason": "Start small."})
 
     async def runner(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]) -> AgentRun:
-        await _submit(
-            tools,
-            {
-                "symbol": "US.NVDA",
-                "stance": "TARGET",
-                "target_weight": 0.25,
-                "urgency": "IMMEDIATE",
-                "stop_price": 135.0,
-                "confidence": 0.8,
-                "thesis": "Breakout.",
-                "invalidation": "Below 135.",
-                "reason": "Enter.",
-            },
-        )
-        return AgentRun(num_turns=1, credits=0.03)
+        await _submit(tools, first.model_dump(mode="json"))
+        invalid = await _submit(tools, {**final.model_dump(mode="json"), "target_weight": 2.0})
+        assert invalid["is_error"]
+        await _submit(tools, final.model_dump(mode="json"))
+        clock.now = output_at
+        return AgentRun(num_turns=1, credits=0.03, duration_s=0.25)
 
-    _, store, core = _make_core(tmp_path, clock, runner)
+    _, store, core = _make_core(tmp_path, clock, runner, watchlist=("US.AAPL", "US.NVDA"))
     await core.startup()
     store.add_trigger(PendingTrigger(type=TriggerType.PRICE_BREAK, symbol="US.NVDA", ts=clock.now))
 
@@ -304,7 +309,15 @@ async def test_plan_traces_to_agent_run(tmp_path: Path) -> None:
     plan = store.plan("US.NVDA")
     assert plan is not None and plan.originating_run_id == run.run_id
     assert plan.adjustments == ("clamped weight 0.250 -> 0.150 (symbol cap)",)
-    assert run.accepted_count == 1 and run.rejected_errors == () and run.completed
+    assert run.accepted_count == 1 and run.completed
+    [rejected] = run.rejected_errors
+    assert "target_weight" in rejected
+    assert run.symbols == ("US.NVDA",)
+    assert run.started_at == T_OPEN_1012
+    turn = run.decision_turn
+    assert turn is not None
+    assert (turn.label, turn.outcome, turn.available_at) == ("SYMBOL_EVAL", "returned", output_at)
+    assert turn.submissions == (first, final)
     assert store.pending_triggers() == []
     [order] = store.orders(open_only=True)
     assert order.ref == f"plan-{plan.plan_id}:1" and order.arrival_price == 141.0
@@ -331,6 +344,11 @@ async def test_run_records_agent_identity(tmp_path: Path, fails: bool) -> None:
     assert run.system_prompt_sha256 == hashlib.sha256(DECISION_SYSTEM_PROMPT.encode()).hexdigest()
     assert run.tools_sha256 is not None and len(run.tools_sha256) == 64
     assert run.sdk_version == qoder_agent_sdk.__version__
+    turn = run.decision_turn
+    assert turn is not None
+    assert turn.outcome == ("failed" if fails else "returned")
+    assert turn.available_at == clock.now
+    assert turn.submissions == ()
 
 
 async def test_interrupted_run_left_incomplete(
@@ -370,7 +388,92 @@ async def test_interrupted_run_left_incomplete(
 
     [run] = store.agent_runs()
     assert (run.completed, run.accepted_count) == (False, 0)
+    turn = run.decision_turn
+    assert turn is not None
+    assert (turn.outcome, turn.available_at) == ("returned", clock.now)
+    assert len(turn.submissions) == 1
     assert [t.type for t in store.pending_triggers()] == [TriggerType.PRICE_BREAK]
+
+
+async def test_review_capture_precedes_ordering(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = Clock(T_OPEN_1012)
+    update = PlanUpdate(
+        symbol="US.NVDA",
+        stance=PlanStance.EXIT,
+        confidence=0.8,
+        thesis="Reduce exposure.",
+        invalidation="N/A",
+        reason="Exit the holding.",
+    )
+
+    async def runner(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]) -> AgentRun:
+        await _submit(tools, update.model_dump(mode="json"))
+        return AgentRun()
+
+    async def interrupt_ordering(*args: object, **kwargs: object) -> list[PlanUpdate]:
+        raise asyncio.CancelledError
+
+    broker, store, core = _make_core(tmp_path, clock, runner)
+    order_id = await broker.place_limit_order(
+        OrderRequest(symbol="US.NVDA", side=OrderSide.BUY, qty=10, limit_price=141, ref="seed")
+    )
+    broker.fill(order_id, 10, 141)
+    await core.startup()
+    store.add_trigger(PendingTrigger(type=TriggerType.PORTFOLIO_REVIEW, ts=clock.now))
+    pending = store.pending_triggers()
+    monkeypatch.setattr(ThreeLaneScheduler, "_order_lane1_updates", interrupt_ordering)
+
+    with pytest.raises(asyncio.CancelledError):
+        await core.scheduler.step_once()
+
+    [run] = store.agent_runs()
+    assert not run.completed
+    assert run.decision_turn is not None
+    assert run.decision_turn.submissions == (update,)
+    assert store.pending_triggers() == pending
+
+
+async def test_cancelled_runner_records_submission(tmp_path: Path) -> None:
+    clock = Clock(T_OPEN_1012)
+    submitted = asyncio.Event()
+    update = PlanUpdate(
+        symbol="US.NVDA",
+        stance=PlanStance.KEEP,
+        confidence=0.7,
+        thesis="Range intact.",
+        invalidation="Break below support.",
+        reason="Maintain the plan.",
+    )
+
+    async def runner(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]) -> AgentRun:
+        await _submit(tools, update.model_dump(mode="json"))
+        submitted.set()
+        await asyncio.Future[None]()
+        return AgentRun()
+
+    _, store, core = _make_core(tmp_path, clock, runner)
+    await core.startup()
+    trigger = store.add_trigger(
+        PendingTrigger(type=TriggerType.PRICE_BREAK, symbol="US.NVDA", ts=clock.now)
+    )
+    step = asyncio.create_task(core.scheduler.step_once())
+    try:
+        await asyncio.wait_for(submitted.wait(), timeout=2.0)
+    finally:
+        step.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(step, timeout=2.0)
+
+    [run] = store.agent_runs()
+    assert (run.completed, run.accepted_count) == (False, 0)
+    turn = run.decision_turn
+    assert turn is not None
+    assert (turn.label, turn.outcome, turn.available_at) == ("SYMBOL_EVAL", "interrupted", None)
+    assert turn.submissions == (update,)
+    assert store.plan("US.NVDA") is None
+    assert store.pending_triggers() == [trigger]
 
 
 def _seed_spend(store: StateStore, credits: float, at: datetime) -> None:
@@ -649,6 +752,15 @@ async def test_priority_lane1_then_urgent_then_routine_and_timeout_fail_closed(
 ) -> None:
     clock = Clock(T_OPEN_1012)
     order_of_runs: list[tuple[int, str]] = []
+    timed_out_update = PlanUpdate(
+        symbol="US.AAPL",
+        stance=PlanStance.EXIT,
+        confidence=0.8,
+        thesis="Support broken.",
+        invalidation="Recovery above support.",
+        reason="Exit after the stop.",
+    )
+    timeout_at = clock.now + timedelta(seconds=1)
 
     async def runner(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]) -> AgentRun:
         sym = (
@@ -658,7 +770,8 @@ async def test_priority_lane1_then_urgent_then_routine_and_timeout_fail_closed(
         )
         order_of_runs.append((1 if role.max_turns == 12 else 2, prompt.splitlines()[0]))
         if sym == "US.AAPL" and "STOP_EXIT" in prompt:
-            # Simulate a timeout leaving zero accepted updates -> fail closed, keep prior plan!
+            await _submit(tools, timed_out_update.model_dump(mode="json"))
+            clock.now = timeout_at
             return AgentRun(timed_out=True, duration_s=30.0)
         await _submit(
             tools,
@@ -733,7 +846,12 @@ async def test_priority_lane1_then_urgent_then_routine_and_timeout_fail_closed(
     runs = store.agent_runs()
     timed_out_run = next(r for r in runs if r.symbols == ("US.AAPL",))
     assert timed_out_run.timed_out is True
+    assert timed_out_run.accepted_count == 0
     assert "agent run timed out" in timed_out_run.rejected_errors
+    turn = timed_out_run.decision_turn
+    assert turn is not None
+    assert (turn.outcome, turn.available_at) == ("timed_out", timeout_at)
+    assert turn.submissions == (timed_out_update,)
 
 
 async def test_closed_loop_walkthrough_entry_fill_keep_stop_exit(tmp_path: Path) -> None:
@@ -1739,6 +1857,17 @@ async def test_lane1_apply_order_sequence_via_plan_ids(tmp_path: Path) -> None:
     # Newest 5 plans in history were applied oldest->newest: MSFT, NVDA, AAPL, TSLA, AMZN.
     applied_order = [p.symbol for p in reversed(store.plan_history(limit=5))]
     assert applied_order == ["US.MSFT", "US.NVDA", "US.AAPL", "US.TSLA", "US.AMZN"]
+    [run] = store.agent_runs()
+    assert run.symbols == ("US.AAPL", "US.AMZN", "US.MSFT", "US.NVDA")
+    turn = run.decision_turn
+    assert turn is not None and turn.label == "PORTFOLIO_REVIEW"
+    assert [update.symbol for update in turn.submissions] == [
+        "US.TSLA",
+        "US.AMZN",
+        "US.AAPL",
+        "US.NVDA",
+        "US.MSFT",
+    ]
 
 
 async def test_overnight_gate_edge_cases_preserve_valid_targets_and_flat_keeps(
@@ -2545,9 +2674,12 @@ async def test_core_run_contains_runner_error_while_lane0_keeps_running(tmp_path
     assert store.pending_triggers() == []
 
     # BrokerAuthError inside decision_runner still propagates and forces HALTED.
+    before_auth_failure = _keep("US.NVDA", hold=False)
+
     async def auth_fail_runner(
         role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]
     ) -> AgentRun:
+        await _submit(tools, before_auth_failure.model_dump(mode="json"))
         raise BrokerAuthError("invalid token")
 
     stop2 = asyncio.Event()
@@ -2584,6 +2716,11 @@ async def test_core_run_contains_runner_error_while_lane0_keeps_running(tmp_path
     assert runtime is not None and runtime.status == "failed"
     risk_after = store.risk_state()
     assert risk_after is not None and risk_after.mode is PortfolioRiskMode.HALTED
+    latest = store.agent_runs()[0]
+    assert not latest.completed and latest.accepted_count == 0
+    assert latest.decision_turn is not None
+    assert latest.decision_turn.outcome == "failed"
+    assert latest.decision_turn.submissions == (before_auth_failure,)
 
 
 async def test_account_poll_serializes_with_executor_reconciliation(tmp_path: Path) -> None:
@@ -3263,6 +3400,7 @@ async def test_closed_loop_discovery_rotation_priming_and_restart_hydration(
     shortlist_runs = [r for r in runs if r.role == "shortlist"]
     assert len(shortlist_runs) == 2
     assert all(r.lane == 1 and r.accepted_count == 8 for r in shortlist_runs)
+    assert all(r.decision_turn is None for r in shortlist_runs)
     with sqlite3.connect(db_path) as raw:
         screen_run_ids = [
             row[0]
