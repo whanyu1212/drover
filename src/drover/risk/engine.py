@@ -118,11 +118,15 @@ class RiskEngine:
                 if prior is not None and base_mode is PortfolioRiskMode.HALTED
                 else at
             )
+        # A tick older than the stored state still applies its mode, but must not pull the
+        # stored time back: across New York midnight the next tick would then look like a new
+        # day and clear a halt.
+        updated_at = at if prior is None else max(at, prior.updated_at)
         snapshot = RiskStateSnapshot(
             mode=next_mode,
             day_start_equity=day_start,
             session_peak_equity=peak,
-            updated_at=at,
+            updated_at=updated_at,
             halted_at=halted_at,
         )
         self._store.save_risk_state(snapshot)
