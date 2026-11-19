@@ -1,3 +1,4 @@
+import asyncio
 import json
 from pathlib import Path
 from typing import Any
@@ -74,6 +75,21 @@ async def test_refreshed_token_is_reused(store: Path) -> None:
     now[0] += 3600  # an hour into the new token's two hours
     await provider.access_token()
 
+    assert len(seen) == 1
+
+
+async def test_concurrent_rejections_share_refresh(store: Path) -> None:
+    seen: list[dict[str, list[str]]] = []
+    provider = MoomooTokenProvider(
+        store, clock=lambda: OBTAINED_AT + 60, transport=_token_server(_refreshed(), seen)
+    )
+    rejected = await provider.access_token()
+
+    replaced = await asyncio.gather(
+        provider.replace_rejected(rejected), provider.replace_rejected(rejected)
+    )
+
+    assert replaced == ["new-access", "new-access"]
     assert len(seen) == 1
 
 

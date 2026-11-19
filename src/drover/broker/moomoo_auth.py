@@ -62,6 +62,28 @@ class MoomooTokenProvider:
             await self._refresh()
             return self._access_token
 
+    async def replace_rejected(self, rejected: str) -> str:
+        """Refresh early because moomoo rejected `rejected` before its expiry.
+
+        moomoo revokes a login's earlier access tokens a few minutes after any process
+        refreshes it. Callers that saw the same rejection share one refresh: the token is
+        refreshed only while it is still the rejected one.
+
+        Args:
+            rejected: The access token moomoo answered with 401.
+
+        Returns:
+            The current access token.
+
+        Raises:
+            MoomooAuthError: moomoo refused the refresh token.
+            BrokerTransportError: The refresh failed in transit or on moomoo's side.
+        """
+        async with self._lock:
+            if self._access_token == rejected:
+                await self._refresh()
+            return self._access_token
+
     async def _refresh(self) -> None:
         requested_at = self._clock()
         try:
