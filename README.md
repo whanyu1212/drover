@@ -54,7 +54,7 @@ Instead of wiring an LLM directly to an order pipe (`Event → LLM → Order`), 
 | `src/drover/execution` | Urgency-aware limit order convergence, `ref`-idempotent retries, fill reconciliation |
 | `src/drover/screener` | Two-pass US universe filter, quantitative factor ranker, shortlist seeding |
 | `src/drover/diagnostics` | Sanitized read-only Moomoo polling latency, receipt-gap, and quote-age measurement harness |
-| `src/drover/research` | Zero-credit preset backtests, session attribution, and fixed-watchlist fixture replay |
+| `src/drover/research` | Zero-credit preset backtests, session attribution, fixed-watchlist replay, and the recorded-session exporter |
 | `src/drover/dashboard` | Read-only FastAPI backend streaming live `StateStore` updates over Server-Sent Events |
 | `web/` | Drover Live Astro app (`/` Cockpit + `/decisions` Execution & MCP log; Vercel-ready with mock/replay fallback) |
 | `docs/` | Eleven-slide design deck in Paper & Night editions (GitHub Pages-ready) |
@@ -123,7 +123,7 @@ Older runs retain their existing audit entries.
 ### Offline fixed-watchlist replay
 
 ```bash
-uv run python scripts/replay_session.py tests/research/fixtures/fixed_watchlist_replay.json
+uv run python scripts/replay_session.py replay tests/research/fixtures/fixed_watchlist_replay.json
 ```
 
 The replay runs the core against a fresh in-memory SQLite store and prints plan revisions,
@@ -141,12 +141,49 @@ submission. A frame without a quote leaves the previous quote's receipt unchange
 bar cannot become a closed bar until a closing observation arrives. Daily bars provide context.
 
 The fixture supplies starting cash, decision turns, and explicit fill quantities and prices.
-The broker fake derives account state from those fills. The store exposes recorded account
-observations by receipt cutoff. Structured Decision turns can supply replay decisions,
-including timeouts that apply zero plans. The fixture runner consumes each decision
-within a single frame. Replaying a full paper session directly from the database
-still needs an exporter and support for decisions that span frames. A window that
-ends before the close returns a null report.
+The broker fake derives account state from those fills. Structured Decision turns supply
+replay decisions, including timeouts that apply zero plans. Each decision keeps the time its
+turn started and the time its output became available. Replay runs a turn inside one frame
+and refuses a turn that started at or before the frame preceding its output, because the
+recorded turn was already running when that frame arrived. A window that ends before the
+close returns a null report.
+
+### Exporting a recorded session
+
+```bash
+uv run python scripts/replay_session.py export copy-of-drover.db 2026-11-16 --output session.json
+uv run python scripts/replay_session.py replay session.json
+```
+
+`export` reads a state database read-only and writes the replay input for one New York
+session date. Run it on a copy, never on the database a core is writing. Copy the `-wal`
+and `-shm` files with a database that is still open; a file with no `-wal` beside it is
+read as a standalone snapshot. Exporting and replaying the same database twice gives
+byte-identical output.
+
+Every record enters at the time Drover received it: quotes and bar revisions at their
+receipt, fills when their order event was first seen, and decisions when their output
+became available. Records the core received while starting, up to its first quotes, form
+the startup frame, together with the latest revision of each bar an earlier session left
+in the store. Starting cash comes from the account observation of that startup.
+
+A session can be exported when the database is schema v10 or later and holds, for that date:
+
+- exactly one core startup, with a fixed watchlist;
+- an account observation from that startup, with no positions;
+- quotes for every watchlist symbol in the first poll, and only 15-minute and daily bars;
+- orders placed by that session's core, each with its fills recorded;
+- only Decision turns that returned or timed out and finished processing, each starting
+  and ending between the same two frames.
+
+Anything else stops the export with an error that names the record. That covers a core
+running across midnight, a restart, discovery mode and watchlist changes, open positions or
+orders carried into the session, orders first seen through a broker sync, unmapped order
+statuses, failed or interrupted turns, and turns that span frames. A live core takes
+quotes every few seconds while a turn runs, so its turns usually span frames and such a
+session is refused until replay supports them. Plans, risk state and pending triggers
+left by an earlier session are not checked. A replay starts from an empty store, so order
+references only match for a database whose first plans belong to the exported session.
 
 ### Read-only polling measurements
 
