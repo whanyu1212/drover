@@ -148,15 +148,19 @@ async def _finish_in_thread[T](work: Callable[[], T], *, required: bool) -> T:
                 continue
             with start_gate:
                 dropped = not started
-            if dropped:
-                worker.cancel()
+            # A worker that already failed without starting falls through to be reported.
+            if dropped and worker.cancel():
                 raise
+    failure = None if worker.cancelled() else worker.exception()
+    if worker.cancelled() or isinstance(failure, asyncio.CancelledError):
+        # Callers take a cancellation raised from here to mean the work is done, so one that
+        # came from the executor or from the work itself must not look like it.
+        raise RuntimeError(f"{work} was cancelled before it finished") from failure
     if cancellation is None:
+        if failure is not None:
+            raise failure
         return worker.result()
-    if worker.cancelled():
-        # Callers treat a cancellation raised from here as "the work is done".
-        raise RuntimeError(f"{work} was cancelled before it ran") from cancellation
-    if (failure := worker.exception()) is not None:
+    if failure is not None:
         logger.error("%s failed while its caller was being cancelled", work, exc_info=failure)
     raise cancellation
 
