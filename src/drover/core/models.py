@@ -562,6 +562,16 @@ class CashBalance(_Model):
     market_value: float
 
 
+class AccountObservation(_Model):
+    """Cash and positions from one account publication, ordered by receipt and id."""
+
+    observation_id: int
+    received_at: datetime
+    complete: bool  # Whether the order reconciliation was complete.
+    cash: CashBalance
+    positions: tuple[Position, ...]
+
+
 class EquitySnapshot(_Model):
     at: datetime
     total_assets: float

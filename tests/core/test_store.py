@@ -241,6 +241,7 @@ _DROP_V8 = (
     "ALTER TABLE equity_snapshots DROP COLUMN max_position_quote_age_s; "
     "ALTER TABLE equity_snapshots DROP COLUMN missing_position_quotes; "
 )
+_DROP_V9 = "DROP TABLE account_position_history; DROP TABLE account_history; "
 
 
 def test_upgrades_older_schema(db_path: Path) -> None:
@@ -250,7 +251,8 @@ def test_upgrades_older_schema(db_path: Path) -> None:
     store.close()
     raw = sqlite3.connect(db_path)
     raw.executescript(
-        """
+        _DROP_V9
+        + """
         DROP TABLE core_runtime;
         DROP TABLE lane_activity;
         DROP TABLE execution_events;
@@ -308,7 +310,8 @@ def test_upgrades_halt_timestamp(db_path: Path, mode: PortfolioRiskMode) -> None
     store.close()
     with sqlite3.connect(db_path) as raw:
         raw.executescript(
-            "DROP TABLE core_runtime; DROP TABLE lane_activity; DROP TABLE execution_events; "
+            _DROP_V9
+            + "DROP TABLE core_runtime; DROP TABLE lane_activity; DROP TABLE execution_events; "
             "DROP TABLE quote_receipts; ALTER TABLE risk_state DROP COLUMN halted_us; "
             + _DROP_V6_COLUMNS
             + _DROP_V6_RUN_COLUMN
@@ -571,28 +574,47 @@ async def test_concurrent_to_thread_reads_and_writes(store: StateStore) -> None:
     assert store.last_heartbeat() is not None
 
 
-def test_account_publish_rolls_back(store: StateStore, db_path: Path) -> None:
-    initial = CashBalance(cash=1000, buying_power=1000, total_assets=1000, market_value=0)
-    store.publish_account([], [], initial, at=T0, snapshot=True)
+@pytest.mark.parametrize(
+    "trigger_target",
+    ["cash", "account_position_history WHEN NEW.symbol = 'US.MSFT'"],
+    ids=["current-cash", "history-position"],
+)
+def test_account_publish_rolls_back(store: StateStore, db_path: Path, trigger_target: str) -> None:
+    initial = CashBalance(cash=500, buying_power=500, total_assets=1000, market_value=500)
+    initial_position = Position(symbol="US.AAPL", qty=5, avg_cost=100, market_value=500)
+    store.publish_account([], [initial_position], initial, at=T0, snapshot=True)
+    failed_at = T0 + timedelta(seconds=15)
+    prior_history = store.account_history(as_of=failed_at)
     with sqlite3.connect(db_path) as raw:
         raw.execute(
-            "CREATE TRIGGER fail_cash BEFORE INSERT ON cash BEGIN SELECT RAISE(ABORT, 'test'); END"
+            f"CREATE TRIGGER fail_publication BEFORE INSERT ON {trigger_target} "
+            "BEGIN SELECT RAISE(ABORT, 'test'); END"
         )
     filled = _order(status=OrderStatus.FILLED, filled_qty=10, avg_fill_price=100)
     with pytest.raises(sqlite3.IntegrityError, match="test"):
         store.publish_account(
             [filled],
-            [Position(symbol="US.AAPL", qty=10, avg_cost=100, market_value=1000)],
-            initial,
-            at=T0 + timedelta(seconds=15),
+            [
+                Position(symbol="US.AAPL", qty=10, avg_cost=100, market_value=1000),
+                Position(symbol="US.MSFT", qty=1, avg_cost=400, market_value=400),
+            ],
+            CashBalance(cash=0, buying_power=0, total_assets=1400, market_value=1400),
+            at=failed_at,
             snapshot=True,
         )
     state = store.dashboard_state()
     assert state.cash == initial
-    assert state.positions == state.orders == state.fills == ()
+    assert state.positions == (initial_position,)
+    assert state.orders == state.fills == ()
+    assert store.order_events() == []
     assert state.account_updated_at == T0
     assert store.last_order_sync() == T0
     assert len(state.equity) == 1
+    [observation] = prior_history
+    assert observation.positions == (initial_position,)
+    assert store.account_history(as_of=failed_at) == prior_history
+    with sqlite3.connect(db_path) as raw:
+        assert raw.execute("SELECT COUNT(*) FROM account_position_history").fetchone() == (1,)
 
 
 def test_dashboard_snapshot_consistent(
@@ -805,7 +827,8 @@ def test_upgrades_v5_keeping_data(db_path: Path) -> None:
     store.close()
     with sqlite3.connect(db_path) as raw:
         raw.executescript(
-            _DROP_V6_COLUMNS
+            _DROP_V9
+            + _DROP_V6_COLUMNS
             + _DROP_V6_RUN_COLUMN
             + _DROP_V7
             + _DROP_V8
@@ -1010,7 +1033,7 @@ def test_upgrades_v7_keeping_data(db_path: Path) -> None:
     )
     store.close()
     with sqlite3.connect(db_path) as raw:
-        raw.executescript(_DROP_V8 + "PRAGMA user_version = 7;")
+        raw.executescript(_DROP_V9 + _DROP_V8 + "PRAGMA user_version = 7;")
 
     upgraded = StateStore(db_path)
 
@@ -1030,6 +1053,39 @@ def test_upgrades_v7_keeping_data(db_path: Path) -> None:
     upgraded.bind_account("5817449", at=T0)  # an unbound file binds to its first account
 
 
+def test_upgrades_v8_without_backfill(db_path: Path) -> None:
+    store = StateStore(db_path)
+    held = Position(symbol="US.AAPL", qty=10, avg_cost=100, market_value=1000)
+    cash = CashBalance(cash=500, buying_power=500, total_assets=1500, market_value=1000)
+    order = _order(status=OrderStatus.FILLED, filled_qty=10, avg_fill_price=100)
+    fills = store.publish_account([order], [held], cash, at=T0, snapshot=True)
+    store.close()
+    with sqlite3.connect(db_path) as raw:
+        raw.executescript(_DROP_V9 + "PRAGMA user_version = 8;")
+
+    upgraded = StateStore(db_path)
+    assert upgraded.schema_version == STATE_SCHEMA_VERSION
+    assert upgraded.cash() == cash
+    assert upgraded.positions() == [held]
+    assert upgraded.orders() == [order]
+    assert upgraded.fills() == fills
+    assert upgraded.last_account_update() == upgraded.last_order_sync() == T0
+    assert upgraded.equity_points() == [(T0, cash.total_assets)]
+    received_at = T0 + timedelta(seconds=15)
+    assert upgraded.account_history(as_of=received_at) == []
+
+    upgraded.publish_account([order], [held], cash, at=received_at)
+
+    assert upgraded.account_history(as_of=T0) == []
+    [first] = upgraded.account_history(as_of=received_at)
+    assert (first.received_at, first.complete, first.cash, first.positions) == (
+        received_at,
+        True,
+        cash,
+        (held,),
+    )
+
+
 def test_upgrade_records_refetched_bars(db_path: Path) -> None:
     """A bar cached before v8 enters history on its first receipt after the upgrade."""
     end = T0 + timedelta(minutes=15)
@@ -1037,7 +1093,7 @@ def test_upgrade_records_refetched_bars(db_path: Path) -> None:
     store.upsert_bars([_bar(end)], end)
     store.close()
     with sqlite3.connect(db_path) as raw:
-        raw.executescript(_DROP_V8 + "PRAGMA user_version = 7;")
+        raw.executescript(_DROP_V9 + _DROP_V8 + "PRAGMA user_version = 7;")
     upgraded = StateStore(db_path)
     refetched_at = end + timedelta(hours=1)
 
@@ -1147,6 +1203,57 @@ def test_order_seen_by_sync_first_has_no_submitted_event(store: StateStore) -> N
     store.record_submitted_order(_order(), seen_at=T0)
 
     assert [e.source for e in store.order_events()] == ["sync"]
+
+
+def test_account_history_orders_receipts(store: StateStore, db_path: Path) -> None:
+    apple = Position(symbol="US.AAPL", qty=5, avg_cost=100, market_value=500)
+    microsoft = Position(symbol="US.MSFT", qty=2, avg_cost=400, market_value=800)
+    first_cash = CashBalance(cash=200, buying_power=200, total_assets=1500, market_value=1300)
+    partial_cash = CashBalance(cash=700, buying_power=700, total_assets=1500, market_value=800)
+    earlier = T0 - timedelta(microseconds=1)
+    later = T0 + timedelta(microseconds=1)
+    store.publish_account([], [microsoft, apple], first_cash, at=T0)
+    store.publish_account([], [microsoft], partial_cash, at=T0, complete=False)
+    store.publish_account([], [], _cash(), at=earlier)
+    store.publish_account([], [], _cash(1500), at=later)
+
+    reader = StateStore(db_path, read_only=True)
+    try:
+        assert reader.account_history(as_of=earlier - timedelta(microseconds=1)) == []
+        preceding, first, partial = reader.account_history(as_of=T0)
+        assert (preceding.received_at, preceding.positions) == (earlier, ())
+        assert first.observation_id < partial.observation_id
+        assert (first.received_at, first.complete, first.cash, first.positions) == (
+            T0,
+            True,
+            first_cash,
+            (apple, microsoft),
+        )
+        assert (partial.received_at, partial.complete, partial.cash, partial.positions) == (
+            T0,
+            False,
+            partial_cash,
+            (microsoft,),
+        )
+        *through_cutoff, flat = reader.account_history(as_of=later)
+        assert through_cutoff == [preceding, first, partial]
+        assert (flat.received_at, flat.complete, flat.cash, flat.positions) == (
+            later,
+            True,
+            _cash(1500),
+            (),
+        )
+    finally:
+        reader.close()
+
+
+def test_account_cutoff_preserves_microseconds(store: StateStore) -> None:
+    received = datetime(2039, 1, 2, microsecond=3, tzinfo=UTC)
+    store.publish_account([], [], _cash(), at=received)
+
+    assert store.account_history(as_of=received - timedelta(microseconds=1)) == []
+    [observation] = store.account_history(as_of=received)
+    assert observation.received_at == received
 
 
 @pytest.mark.parametrize(("complete", "sync_age"), [(True, 0.0), (False, 30.0)])
