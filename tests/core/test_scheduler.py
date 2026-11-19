@@ -2422,6 +2422,107 @@ async def test_execution_lock_serializes_apply_with_lane0_stop_exit(tmp_path: Pa
     )
 
 
+async def test_cancelled_apply_keeps_later_exit(tmp_path: Path) -> None:
+    """A step cancelled while its risk worker is mid-evaluation keeps the execution lock until
+    the worker has committed, so an EXIT written afterwards is not overwritten by its TARGET."""
+    clock = Clock(T_OPEN_1012)
+
+    async def runner(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]) -> AgentRun:
+        await _submit(
+            tools,
+            {
+                "symbol": "US.NVDA",
+                "stance": "TARGET",
+                "target_weight": 0.05,
+                "urgency": "IMMEDIATE",
+                "stop_price": 135.0,
+                "confidence": 0.8,
+                "thesis": "Breakout.",
+                "invalidation": "Below 135.",
+                "reason": "Enter.",
+            },
+        )
+        return AgentRun(num_turns=1)
+
+    broker = FakeBroker(cash=1_000_000.0, clock=clock)
+    broker.set_quote(_quote("US.SPY", 600.0, clock.now))
+    broker.set_quote(_quote("US.NVDA", 141.0, clock.now))
+    store = StateStore(tmp_path / "cancel.db")
+    ingestor = Ingestor(
+        broker,
+        store,
+        ("US.NVDA",),
+        IngestionConfig(quote_every_s=0.0, account_every_s=0.0),
+        clock=clock,
+        regime_symbols=("US.SPY",),
+    )
+    await ingestor.rebuild()
+    risk = RiskEngine(store, DEFAULT_RISK_CONFIG)
+    risk.update_risk_mode(at=clock.now)
+    lock = asyncio.Lock()
+    scheduler = ThreeLaneScheduler(
+        store,
+        broker,
+        risk,
+        OrderExecutor(broker, store, DEFAULT_RISK_CONFIG, clock=clock),
+        runner,
+        ingestor.tradable_symbols,
+        ingestor.regime_symbols,
+        clock=clock,
+        execution_lock=lock,
+    )
+    store.add_trigger(PendingTrigger(type=TriggerType.PRICE_BREAK, symbol="US.NVDA", ts=clock.now))
+
+    save_started = threading.Event()
+    release_save = threading.Event()
+    save_finished = threading.Event()
+    save_plan = store.save_plan
+
+    def blocked_save(*args: Any, **kwargs: Any) -> Any:
+        save_started.set()
+        release_save.wait(timeout=5.0)
+        try:
+            return save_plan(*args, **kwargs)
+        finally:
+            save_finished.set()
+
+    async def exit_under_lock() -> None:
+        exit_update = PlanUpdate(
+            symbol="US.NVDA",
+            stance=PlanStance.EXIT,
+            confidence=1.0,
+            thesis="Halted.",
+            invalidation="N/A",
+            reason="Flatten.",
+        )
+        async with lock:
+            await asyncio.to_thread(
+                save_plan, exit_update, approved_weight=0.0, updated_at=clock.now
+            )
+
+    store.save_plan = blocked_save  # type: ignore[method-assign]
+    step = asyncio.create_task(scheduler.step_once())
+    try:
+        assert await asyncio.to_thread(save_started.wait, 5.0)
+        step.cancel()
+        exit_task = asyncio.create_task(exit_under_lock())
+        # Room for the EXIT to land first if the cancelled step gave the lock up early.
+        await asyncio.wait({exit_task}, timeout=0.2)
+    finally:
+        release_save.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(step, timeout=5.0)
+    await asyncio.wait_for(exit_task, timeout=5.0)
+    assert await asyncio.to_thread(save_finished.wait, 5.0)
+    active = store.plan("US.NVDA")
+    assert active is not None and active.stance is PlanStance.EXIT
+    assert [p.stance for p in store.plan_history("US.NVDA")] == [
+        PlanStance.EXIT,
+        PlanStance.TARGET,
+    ]
+
+
 async def test_runner_failures_back_off_preserve_triggers_and_preclose_gate(tmp_path: Path) -> None:
     """Runner errors record audit rows, back off retries, and keep pre-close exits active."""
     clock = Clock(datetime(2026, 11, 16, 20, 46, tzinfo=UTC))  # 15:46 ET
@@ -2594,6 +2695,45 @@ async def test_cancelled_auth_audit_still_halts(tmp_path: Path) -> None:
     with pytest.raises(BrokerAuthError, match="invalid token"):
         await asyncio.wait_for(run, timeout=5.0)
     assert await asyncio.to_thread(write_finished.wait, 5.0)
+    state = store.risk_state()
+    assert state is not None and state.mode is PortfolioRiskMode.HALTED
+
+
+class _CancellingClock(Clock):
+    """Cancels `target` the first time that task itself reads the clock."""
+
+    target: asyncio.Task[None] | None = None
+
+    def __call__(self) -> datetime:
+        if self.target is not None and asyncio.current_task() is self.target:
+            self.target.cancel()
+            self.target = None
+        return self.now
+
+
+async def test_pending_cancel_auth_still_halts(tmp_path: Path) -> None:
+    """A cancellation already pending when the auth handler reaches its halt write, as Python
+    3.13's TaskGroup leaves one after an outside cancel, neither skips the write nor replaces
+    the auth error."""
+    clock = _CancellingClock(T_OPEN_1012)
+
+    async def auth_fail_runner(
+        role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]
+    ) -> AgentRun:
+        raise BrokerAuthError("invalid token")
+
+    _, store, core = _make_core(tmp_path, clock, auth_fail_runner)
+    await core.startup()
+    store.add_trigger(
+        PendingTrigger(type=TriggerType.PRICE_BREAK, symbol="US.NVDA", ts=T_OPEN_1012)
+    )
+    run = asyncio.create_task(core.run(asyncio.Event()))
+    # The run task reads the clock only once the auth error has reached its handler.
+    clock.target = run
+
+    with pytest.raises(BrokerAuthError, match="invalid token"):
+        await asyncio.wait_for(run, timeout=5.0)
+    assert clock.target is None
     state = store.risk_state()
     assert state is not None and state.mode is PortfolioRiskMode.HALTED
 

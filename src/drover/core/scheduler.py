@@ -109,6 +109,29 @@ async def _lane_activity(
         await asyncio.to_thread(store.record_lane_activity, lane, operation, status, clock())
 
 
+async def _finish_in_thread[**P, T](
+    func: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs
+) -> T:
+    """Run `func` in a worker thread and wait for it to finish even if this task is cancelled.
+
+    A cancelled `asyncio.to_thread` returns at once while its thread keeps running, so a caller
+    holding a lock around the call would release it before the worker's writes land. Here a
+    cancellation is re-raised only after the worker is done.
+    """
+    worker = asyncio.ensure_future(asyncio.to_thread(func, *args, **kwargs))
+    cancellation: asyncio.CancelledError | None = None
+    while not worker.done():
+        try:
+            await asyncio.wait([worker])
+        except asyncio.CancelledError as err:
+            cancellation = err
+    if cancellation is None:
+        return worker.result()
+    if not worker.cancelled() and (failure := worker.exception()) is not None:
+        logger.error("%s failed while its caller was being cancelled", func, exc_info=failure)
+    raise cancellation
+
+
 def qoder_decision_runner(qoder_token: str) -> DecisionRunner:
     """Wrap `drover.agent.runtime.run_agent` as a `DecisionRunner`."""
 
@@ -1003,7 +1026,8 @@ class ThreeLaneScheduler:
                 f"{update.symbol}: TARGET after {_overnight_gate_label(eval_at)} "
                 "requires hold_overnight=True"
             )
-        evaluation = await asyncio.to_thread(
+        # Runs under the execution lock: a cancelled wait must not release it mid-evaluation.
+        evaluation = await _finish_in_thread(
             self._risk.evaluate_plan,
             update,
             tradable_symbols=tradable,
@@ -1325,7 +1349,13 @@ class DroverCore:
                 if not news_auth_failed.is_set():
                     news_task.cancel()
         except* BrokerAuthError as err_group:
-            await asyncio.to_thread(self._risk.update_risk_mode, at=self._clock(), force_halt=True)
+            # The halt must be persisted before this returns, and the auth error outranks a
+            # shutdown cancellation: from Python 3.13 the TaskGroup re-cancels a parent that was
+            # cancelled from outside, so one can already be pending here.
+            with contextlib.suppress(asyncio.CancelledError):
+                await _finish_in_thread(
+                    self._risk.update_risk_mode, at=self._clock(), force_halt=True
+                )
             raise err_group.exceptions[0] from None
 
     async def _fast_loop(self, stop: asyncio.Event) -> None:
