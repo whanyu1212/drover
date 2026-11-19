@@ -1,4 +1,5 @@
 import json
+from collections.abc import Callable
 from pathlib import Path
 
 import httpx
@@ -15,16 +16,15 @@ REPLY = {"ret_code": 0, "data": {"ok": True}}
 class FakeMcpServer:
     """moomoo's hosted MCP over streamable HTTP, answering with JSON rather than SSE."""
 
-    def __init__(self, *, rejected: set[str], status: int = 401) -> None:
+    def __init__(self, *, rejected: set[str]) -> None:
         self.rejected = rejected
-        self.status = status
         self.bearers: list[str] = []
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         bearer = request.headers["authorization"].removeprefix("Bearer ")
         self.bearers.append(bearer)
         if bearer in self.rejected:
-            return httpx.Response(self.status, json={"error": "rejected"})
+            return httpx.Response(401, json={"error": "rejected"})
         if request.method != "POST":
             return httpx.Response(405)
         message = json.loads(request.content)
@@ -117,12 +117,21 @@ async def test_rejected_order_is_not_resent(
     assert len(refreshes) == 1
 
 
-async def test_other_http_errors_do_not_refresh(
+def _unavailable(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(503, json={"error": "unavailable"})
+
+
+def _unreachable(request: httpx.Request) -> httpx.Response:
+    raise httpx.ConnectError("connection refused", request=request)
+
+
+@pytest.mark.parametrize("handle", [_unavailable, _unreachable])
+async def test_other_failures_do_not_refresh(
     tokens: tuple[MoomooTokenProvider, list[httpx.Request]],
+    handle: Callable[[httpx.Request], httpx.Response],
 ) -> None:
     provider, refreshes = tokens
-    server = FakeMcpServer(rejected={"old-access"}, status=503)
-    caller = HostedMcpCaller(provider, transport=httpx.MockTransport(server.handle))
+    caller = HostedMcpCaller(provider, transport=httpx.MockTransport(handle))
 
     with pytest.raises(BrokerTransportError) as caught:
         await caller.call("quote_stock_quote", {})
