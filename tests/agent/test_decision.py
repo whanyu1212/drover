@@ -67,7 +67,7 @@ def test_lane_budgets_match_spec() -> None:
     lane2 = decision_role({"US.AAPL"}, lane=2)
 
     assert (lane1.max_turns, lane1.timeout_s) == (12, 75.0)
-    assert (lane2.max_turns, lane2.timeout_s) == (6, 30.0)
+    assert (lane2.max_turns, lane2.timeout_s) == (6, 60.0)
 
 
 @pytest.mark.parametrize(
