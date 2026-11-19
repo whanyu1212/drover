@@ -1,3 +1,4 @@
+import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,7 @@ from drover.core.models import (
     PortfolioRiskMode,
     Position,
     Quote,
+    RiskStateSnapshot,
     TriggerType,
     Urgency,
 )
@@ -158,6 +160,50 @@ def test_risk_mode_transitions_and_next_session_reset(store: StateStore, tmp_pat
     assert s_next.mode is PortfolioRiskMode.NORMAL
     assert s_next.day_start_equity == 1_005_000
     assert s_next.halted_at is None
+
+
+def test_stale_step_keeps_forced_halt(store: StateStore) -> None:
+    """A step caught between reading NORMAL and writing it back cannot land after a forced
+    halt and undo it."""
+    engine = RiskEngine(store)
+    engine.update_risk_mode(at=T0)
+    stale_read = threading.Event()
+    halt_committed = threading.Event()
+    risk_state = store.risk_state
+    save_risk_state = store.save_risk_state
+
+    def paused_read() -> RiskStateSnapshot | None:
+        state = risk_state()
+        if threading.current_thread() is stale:
+            stale_read.set()
+            # A halt that does not wait for this step commits and ends the pause; one that
+            # does wait can only be told apart by letting the pause run out.
+            halt_committed.wait(timeout=0.5)
+        return state
+
+    def observed_save(state: RiskStateSnapshot) -> None:
+        save_risk_state(state)
+        if state.mode is PortfolioRiskMode.HALTED:
+            halt_committed.set()
+
+    store.risk_state = paused_read  # type: ignore[method-assign]
+    store.save_risk_state = observed_save  # type: ignore[method-assign]
+    stale = threading.Thread(
+        target=lambda: engine.update_risk_mode(at=T0 + timedelta(minutes=1)), daemon=True
+    )
+    halt = threading.Thread(
+        target=lambda: engine.update_risk_mode(at=T0 + timedelta(minutes=2), force_halt=True),
+        daemon=True,
+    )
+    stale.start()
+    assert stale_read.wait(timeout=5.0)
+    halt.start()
+    stale.join(timeout=5.0)
+    halt.join(timeout=5.0)
+
+    assert halt_committed.is_set()
+    state = risk_state()
+    assert state is not None and state.mode is PortfolioRiskMode.HALTED
 
 
 def test_clamps_symbol_and_gross_weights_across_pending_plans(store: StateStore) -> None:

@@ -2,7 +2,9 @@
 
 import asyncio
 import contextlib
+import contextvars
 import logging
+import threading
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
@@ -107,6 +109,60 @@ async def _lane_activity(
         raise
     finally:
         await asyncio.to_thread(store.record_lane_activity, lane, operation, status, clock())
+
+
+async def _finish_in_thread[T](work: Callable[[], T], *, required: bool) -> T:
+    """Run `work` in a worker thread and, once it has started, wait for it even if cancelled.
+
+    A cancelled `asyncio.to_thread` returns at once while its thread keeps running, so a caller
+    holding a lock around the call would release it before the worker's writes land. Here a
+    cancellation is re-raised only after a started worker is done. A worker still queued behind
+    a busy executor is dropped on cancellation, unless `required`, when it is waited for too.
+    """
+    start_gate = threading.Lock()
+    started = False
+    dropped = False
+
+    def gated_work() -> T:
+        nonlocal started
+        with start_gate:
+            if dropped:
+                # Nobody sees this: the dropped worker's future is already cancelled.
+                raise RuntimeError("worker dropped before it started")
+            started = True
+        return work()
+
+    # An executor future rather than a task: loop shutdown cancels every task, and a required
+    # write has to outlive that too.
+    worker = asyncio.get_running_loop().run_in_executor(
+        None, contextvars.copy_context().run, gated_work
+    )
+    cancellation: asyncio.CancelledError | None = None
+    while not worker.done():
+        try:
+            # Unlike awaiting the worker, `wait` leaves it running when this task is cancelled.
+            await asyncio.wait([worker])
+        except asyncio.CancelledError as err:
+            cancellation = err
+            if required:
+                continue
+            with start_gate:
+                dropped = not started
+            # A worker that already failed without starting falls through to be reported.
+            if dropped and worker.cancel():
+                raise
+    failure = None if worker.cancelled() else worker.exception()
+    if worker.cancelled() or isinstance(failure, asyncio.CancelledError):
+        # Callers take a cancellation raised from here to mean the work is done, so one that
+        # came from the executor or from the work itself must not look like it.
+        raise RuntimeError(f"{work} was cancelled before it finished") from failure
+    if cancellation is None:
+        if failure is not None:
+            raise failure
+        return worker.result()
+    if failure is not None:
+        logger.error("%s failed while its caller was being cancelled", work, exc_info=failure)
+    raise cancellation
 
 
 def qoder_decision_runner(qoder_token: str) -> DecisionRunner:
@@ -1003,13 +1059,16 @@ class ThreeLaneScheduler:
                 f"{update.symbol}: TARGET after {_overnight_gate_label(eval_at)} "
                 "requires hold_overnight=True"
             )
-        evaluation = await asyncio.to_thread(
-            self._risk.evaluate_plan,
-            update,
-            tradable_symbols=tradable,
-            at=eval_at,
-            bypass_min_hold=bypass_min_hold,
-            originating_run_id=run_id,
+        # Runs under the execution lock: a cancelled wait must not release it mid-evaluation.
+        evaluation = await _finish_in_thread(
+            lambda: self._risk.evaluate_plan(
+                update,
+                tradable_symbols=tradable,
+                at=eval_at,
+                bypass_min_hold=bypass_min_hold,
+                originating_run_id=run_id,
+            ),
+            required=False,
         )
         if evaluation.verdict is PlanVerdict.REJECTED:
             return f"{update.symbol}: {evaluation.rejection_reason}"
@@ -1325,8 +1384,21 @@ class DroverCore:
                 if not news_auth_failed.is_set():
                     news_task.cancel()
         except* BrokerAuthError as err_group:
-            await asyncio.to_thread(self._risk.update_risk_mode, at=self._clock(), force_halt=True)
-            raise err_group.exceptions[0] from None
+            auth_error = err_group.exceptions[0]
+            halted_at = self._clock()
+            try:
+                await _finish_in_thread(
+                    lambda: self._risk.update_risk_mode(at=halted_at, force_halt=True),
+                    required=True,
+                )
+            except asyncio.CancelledError:
+                # The halt is persisted and the auth error outranks the shutdown. From Python
+                # 3.13 the TaskGroup re-cancels a parent that was cancelled from outside, so a
+                # cancellation can already be pending when this handler starts.
+                pass
+            except Exception as halt_failure:
+                raise auth_error from halt_failure
+            raise auth_error from None
 
     async def _fast_loop(self, stop: asyncio.Event) -> None:
         try:
