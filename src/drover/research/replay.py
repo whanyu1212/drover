@@ -61,6 +61,7 @@ class ReplayDecision(_ReplayModel):
     symbols: tuple[UsSymbol, ...] = Field(min_length=1)
     plans: tuple[PlanUpdate, ...] = ()
     credits: FiniteFloat = Field(default=0.0, ge=0)
+    started_at: AwareDatetime | None = None
     available_at: AwareDatetime | None = None
     timed_out: bool = False
 
@@ -79,9 +80,20 @@ class ReplayDecision(_ReplayModel):
             symbols=run.symbols,
             plans=turn.submissions,
             credits=run.credits or 0.0,
+            started_at=run.started_at,
             available_at=turn.available_at,
             timed_out=turn.outcome == "timed_out",
         )
+
+    @model_validator(mode="after")
+    def _starts_before_output(self) -> Self:
+        if (
+            self.started_at is not None
+            and self.available_at is not None
+            and self.started_at > self.available_at
+        ):
+            raise ValueError(f"decision {self.label} starts after its output is available")
+        return self
 
     @model_validator(mode="after")
     def _finite_prices(self) -> Self:
@@ -160,6 +172,27 @@ class ReplaySession(_ReplayModel):
         if untracked := observed - tracked:
             raise ValueError(f"market data has untracked symbols: {', '.join(sorted(untracked))}")
         return self
+
+
+def require_single_frame_turns(frames: Sequence[ReplayFrame]) -> None:
+    """Refuse a recorded turn that began at or before the frame preceding its output.
+
+    Replay runs a whole turn inside the core step of its output frame. A turn that was
+    already running when an earlier frame arrived would be replayed as if it started later,
+    with inputs the recorded turn never saw.
+
+    Raises:
+        ReplayError: a turn's start and output fall in different frame intervals.
+    """
+    for previous, frame in pairwise(frames):
+        for decision in frame.decisions:
+            if decision.started_at is not None and decision.started_at <= previous.at:
+                raise ReplayError(
+                    f"decision {decision.label} for {', '.join(decision.symbols)} started at "
+                    f"{decision.started_at.isoformat()}, at or before the frame at "
+                    f"{previous.at.isoformat()}, but its output enters the frame at "
+                    f"{frame.at.isoformat()}; turns that span frames are not supported"
+                )
 
 
 class ReplayResult(_ReplayModel):
@@ -330,6 +363,7 @@ class _RecordedDecisions:
 
 async def run_replay(session: ReplaySession) -> ReplayResult:
     """Drive the real core offline with a fresh SQLite store and a virtual clock."""
+    require_single_frame_turns(session.frames)
     market_session = market_calendar.session_for(session.session_date)
     assert market_session is not None  # ReplaySession validates the exchange date.
     initial = session.frames[0]

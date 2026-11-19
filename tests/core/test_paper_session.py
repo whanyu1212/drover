@@ -1,128 +1,32 @@
 """Offline acceptance checks for a fixed-watchlist paper session and restart."""
 
-from collections.abc import Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from functools import partial
 from pathlib import Path
-from typing import Any
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from qoder_agent_sdk import SdkMcpTool
 
-from drover.agent.decision import SUBMIT_PLAN
-from drover.agent.runtime import AgentRole, AgentRun
 from drover.broker.base import OrderOutcomeUnknownError
 from drover.broker.fake import FakeBroker
-from drover.core.ingestion import IngestionConfig, Ingestor
-from drover.core.models import Bar, BarInterval, OrderRequest, OrderSide, OrderStatus, Quote
-from drover.core.scheduler import DecisionRunner, DroverCore
+from drover.core.models import BarInterval, OrderRequest, OrderSide, OrderStatus
 from drover.core.store import StateStore
 from drover.dashboard import app as dashboard_app
 from drover.dashboard.models import TerminalSnapshot
 from drover.research.replay import ReplayDecision, ReplayFrame, ReplaySession, run_replay
-
-SYMBOL = "US.NVDA"
-STARTING_CASH = 1_000_000.0
-SESSION_OPEN = datetime(2026, 11, 16, 14, 30, tzinfo=UTC)  # 09:30 ET
-FIRST_BAR_CLOSE = SESSION_OPEN + timedelta(minutes=15)
-PRE_CLOSE = SESSION_OPEN + timedelta(hours=6, minutes=15)
-SESSION_CLOSE = SESSION_OPEN + timedelta(hours=6, minutes=30)
-
-
-class Clock:
-    def __init__(self, now: datetime) -> None:
-        self.now = now
-
-    def __call__(self) -> datetime:
-        return self.now
-
-
-def _fixed_core(
-    store: StateStore, broker: FakeBroker, clock: Clock, runner: DecisionRunner
-) -> DroverCore:
-    return DroverCore.build(
-        store=store,
-        broker=broker,
-        ingestor=Ingestor(
-            broker,
-            store,
-            (SYMBOL,),
-            IngestionConfig(quote_every_s=0, account_every_s=0, daily_backfill_bars=0),
-            clock=clock,
-            regime_symbols=("US.SPY",),
-        ),
-        decision_runner=runner,
-        clock=clock,
-        enable_discovery=False,
-    )
-
-
-def _set_price(broker: FakeBroker, at: datetime, price: float) -> None:
-    broker.set_quote(
-        Quote(
-            symbol=SYMBOL,
-            last_price=price,
-            prev_close=141,
-            open=141,
-            high=max(141, price),
-            low=min(141, price),
-            volume=100_000,
-            ts=at,
-        )
-    )
-
-
-def _publish_first_bar(broker: FakeBroker, at: datetime) -> None:
-    _set_price(broker, at, 142.20)
-    broker.set_bars(
-        SYMBOL,
-        BarInterval.M15,
-        [
-            Bar(
-                symbol=SYMBOL,
-                interval=BarInterval.M15,
-                end=FIRST_BAR_CLOSE,
-                open=141,
-                high=142.20,
-                low=141,
-                close=142.20,
-                volume=100_000,
-            )
-        ],
-    )
-
-
-async def _decision(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]) -> AgentRun:
-    proposal: dict[str, object]
-    if "BAR_CLOSE" in prompt:
-        proposal = {
-            "symbol": SYMBOL,
-            "stance": "TARGET",
-            "target_weight": 0.12,
-            "urgency": "IMMEDIATE",
-            "limit_band": [141.5, 143.0],
-            "stop_price": 140.0,
-            "confidence": 0.85,
-            "thesis": "Strong opening bar.",
-            "invalidation": "Below 140.",
-            "reason": "Enter on opening strength.",
-        }
-    elif "STOP_EXIT" in prompt or "Run: PORTFOLIO_REVIEW:PRE_CLOSE" in prompt:
-        proposal = {
-            "symbol": SYMBOL,
-            "stance": "EXIT",
-            "urgency": "IMMEDIATE",
-            "confidence": 1.0,
-            "thesis": "The opening move failed.",
-            "invalidation": "The stop has already been breached.",
-            "reason": "Maintain the outstanding stop exit.",
-        }
-    else:
-        return AgentRun(num_turns=1, credits=0.04)
-    submit = next(tool for tool in tools if tool.name == SUBMIT_PLAN)
-    await submit.handler(proposal)
-    return AgentRun(num_turns=1, credits=0.04)
+from tests.core.fixed_session import (
+    FIRST_BAR_CLOSE,
+    PRE_CLOSE,
+    SESSION_CLOSE,
+    SESSION_OPEN,
+    STARTING_CASH,
+    SYMBOL,
+    Clock,
+    decision,
+    fixed_core,
+    publish_first_bar,
+    set_price,
+)
 
 
 async def test_fixed_watchlist_session_reconciles(
@@ -130,10 +34,10 @@ async def test_fixed_watchlist_session_reconciles(
 ) -> None:
     clock = Clock(SESSION_OPEN - timedelta(minutes=30))
     broker = FakeBroker(cash=STARTING_CASH, clock=clock)
-    _set_price(broker, clock.now, 141.0)
+    set_price(broker, clock.now, 141.0)
     path = tmp_path / "paper.db"
     store = StateStore(path)
-    core = _fixed_core(store, broker, clock, _decision)
+    core = fixed_core(store, broker, clock, decision)
     await core.startup()
     [startup] = store.account_history(as_of=clock.now)
     assert (startup.received_at, startup.complete, startup.cash.cash, startup.positions) == (
@@ -150,7 +54,7 @@ async def test_fixed_watchlist_session_reconciles(
     clock.now = SESSION_OPEN
     await core.step()
     clock.now = FIRST_BAR_CLOSE + timedelta(seconds=6)
-    _publish_first_bar(broker, clock.now)
+    publish_first_bar(broker, clock.now)
     await core.step()
 
     [entry] = store.orders(open_only=True)
@@ -172,7 +76,7 @@ async def test_fixed_watchlist_session_reconciles(
 
     stop_at = PRE_CLOSE - timedelta(seconds=5)
     clock.now = stop_at
-    _set_price(broker, clock.now, 139.50)
+    set_price(broker, clock.now, 139.50)
     await core.step()
     [exit_order] = store.orders(open_only=True)
     assert (exit_order.side, exit_order.qty) == (OrderSide.SELL, 100)
@@ -263,15 +167,15 @@ async def test_recorded_decision_replays(tmp_path: Path) -> None:
     entry_at = FIRST_BAR_CLOSE + timedelta(seconds=6)
     clock = Clock(started)
     broker = FakeBroker(cash=STARTING_CASH, clock=clock)
-    _set_price(broker, started, 141)
+    set_price(broker, started, 141)
     store = StateStore(tmp_path / "capture.db")
     try:
-        core = _fixed_core(store, broker, clock, _decision)
+        core = fixed_core(store, broker, clock, decision)
         await core.startup()
         clock.now = SESSION_OPEN
         await core.step()
         clock.now = entry_at
-        _publish_first_bar(broker, entry_at)
+        publish_first_bar(broker, entry_at)
         await core.step()
         [recorded] = store.agent_runs()
         [expected_plan] = store.plan_history()
@@ -326,10 +230,10 @@ async def test_restart_reconciles_unacknowledged_order(tmp_path: Path) -> None:
     broker = LostAcknowledgementBroker(clock)
     path = tmp_path / "restart.db"
     store = StateStore(path)
-    core = _fixed_core(store, broker, clock, _decision)
+    core = fixed_core(store, broker, clock, decision)
     await core.startup()
     clock.now = FIRST_BAR_CLOSE + timedelta(seconds=6)
-    _publish_first_bar(broker, clock.now)
+    publish_first_bar(broker, clock.now)
     await core.step()
 
     [request] = broker.submissions
@@ -350,20 +254,20 @@ async def test_restart_reconciles_unacknowledged_order(tmp_path: Path) -> None:
 
     clock.now += timedelta(seconds=5)
     reopened = StateStore(path)
-    restarted = _fixed_core(reopened, broker, clock, _decision)
+    restarted = fixed_core(reopened, broker, clock, decision)
     await restarted.startup()
     assert reopened.orders(open_only=True) == [accepted]
     [recovered] = reopened.order_events(accepted.order_id)
     assert recovered.source == "sync"
 
     clock.now += timedelta(seconds=5)
-    _set_price(broker, clock.now, 142.20)
+    set_price(broker, clock.now, 142.20)
     await restarted.step()
     assert reopened.orders(open_only=True) == [accepted]
     assert len(broker.submissions) == 1
 
     clock.now += timedelta(seconds=5)
-    _set_price(broker, clock.now, 142.20)
+    set_price(broker, clock.now, 142.20)
     broker.fill(accepted.order_id, accepted.qty, 142.20)
     await restarted.step()
     assert reopened.last_order_sync() == clock.now

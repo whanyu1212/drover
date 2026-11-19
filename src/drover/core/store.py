@@ -404,12 +404,27 @@ def _account_receipt_us(moment: datetime) -> int:
 class StateStore:
     """Market data, account state, active SymbolPlans and audit history in one SQLite file."""
 
-    def __init__(self, path: Path, *, read_only: bool = False) -> None:
+    def __init__(self, path: Path, *, read_only: bool = False, immutable: bool = False) -> None:
+        """Open the state database.
+
+        Args:
+            path: the SQLite file.
+            read_only: open with `?mode=ro`, without migrating.
+            immutable: with `read_only`, read a standalone copy that no process is writing.
+                A copied WAL database has no `-wal` or `-shm` file and a read-only
+                connection cannot create them, so SQLite must be told to skip them.
+
+        Raises:
+            ValueError: `immutable` is set without `read_only`.
+        """
+        if immutable and not read_only:
+            raise ValueError("an immutable state database must be opened read-only")
         self._path = path
         self._read_only = read_only
         self._lock = threading.RLock()
         if read_only:
-            self._db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, check_same_thread=False)
+            mode = "mode=ro&immutable=1" if immutable else "mode=ro"
+            self._db = sqlite3.connect(f"file:{path}?{mode}", uri=True, check_same_thread=False)
             self._db.row_factory = sqlite3.Row
             return
 

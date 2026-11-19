@@ -190,6 +190,7 @@ async def test_captured_timeout_skips_plans(session: ReplaySession) -> None:
         ),
     )
     timed_out = ReplayDecision.from_run(recorded)
+    assert timed_out.started_at == recorded.started_at
     with pytest.raises(ValidationError, match="unavailable"):
         ReplayFrame(at=entry.at - timedelta(microseconds=1), decisions=(timed_out,))
     replayed_entry = entry.model_copy(update={"decisions": (timed_out,)})
@@ -199,6 +200,27 @@ async def test_captured_timeout_skips_plans(session: ReplaySession) -> None:
 
     assert timed_out.plans == proposal.plans and timed_out.plans
     assert result.plan_revisions == result.order_intents == ()
+
+
+async def test_refuses_turn_spanning_frames(session: ReplaySession) -> None:
+    """The turn started before the open frame but its output is in the entry frame."""
+    start, opened, entry, *rest = session.frames
+    [decision] = entry.decisions
+    early_start = decision.model_copy(update={"started_at": opened.at})
+    spanning = entry.model_copy(update={"decisions": (early_start,)})
+
+    with pytest.raises(ReplayError, match=r"SYMBOL_EVAL for US\.NVDA started at .* span frames"):
+        await run_replay(session.model_copy(update={"frames": (start, opened, spanning, *rest)}))
+
+
+def test_rejects_start_after_output() -> None:
+    with pytest.raises(ValidationError, match="starts after its output is available"):
+        ReplayDecision(
+            label="SYMBOL_EVAL",
+            symbols=(SYMBOL,),
+            started_at=SESSION_OPEN + timedelta(seconds=1),
+            available_at=SESSION_OPEN,
+        )
 
 
 async def test_unused_decision_fails(session: ReplaySession) -> None:
