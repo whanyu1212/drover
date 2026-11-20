@@ -8,7 +8,7 @@ import threading
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
-from typing import Any, Literal
+from typing import Any, Literal, Never
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -157,11 +157,10 @@ async def _finish_in_thread[T](work: Callable[[], T], *, required: bool) -> T:
         # came from the executor or from the work itself must not look like it.
         raise RuntimeError(f"{work} was cancelled before it finished") from failure
     if cancellation is None:
-        if failure is not None:
-            raise failure
         return worker.result()
     if failure is not None:
         logger.error("%s failed while its caller was being cancelled", work, exc_info=failure)
+        raise cancellation from failure
     raise cancellation
 
 
@@ -1397,21 +1396,32 @@ class DroverCore:
                 if not news_auth_failed.is_set():
                     news_task.cancel()
         except* BrokerAuthError as err_group:
-            auth_error = err_group.exceptions[0]
-            halted_at = self._clock()
+            await self._halt_after_auth_error(err_group.exceptions[0])
+
+    async def _halt_after_auth_error(self, error: BaseException) -> Never:
+        # A shutdown may arrive while waiting for in-flight execution or during the write.
+        # Once authentication has failed neither cancellation point may skip the halt.
+        while True:
             try:
-                await _finish_in_thread(
-                    lambda: self._risk.update_risk_mode(at=halted_at, force_halt=True),
-                    required=True,
-                )
+                await self._execution_lock.acquire()
+                break
             except asyncio.CancelledError:
-                # The halt is persisted and the auth error outranks the shutdown. From Python
-                # 3.13 the TaskGroup re-cancels a parent that was cancelled from outside, so a
-                # cancellation can already be pending when this handler starts.
-                pass
-            except Exception as halt_failure:
-                raise auth_error from halt_failure
-            raise auth_error from None
+                continue
+        try:
+            halted_at = self._clock()
+            await _finish_in_thread(
+                lambda: self._risk.update_risk_mode(at=halted_at, force_halt=True),
+                required=True,
+            )
+        except asyncio.CancelledError as cancelled:
+            # A required worker has finished. Retain its failure if shutdown overlapped it.
+            if cancelled.__cause__ is not None:
+                raise error from cancelled.__cause__
+        except Exception as halt_failure:
+            raise error from halt_failure
+        finally:
+            self._execution_lock.release()
+        raise error from error.__cause__
 
     async def _fast_loop(self, stop: asyncio.Event) -> None:
         try:
@@ -1431,16 +1441,9 @@ class DroverCore:
             while True:
                 await self._news_wake.wait()
                 await self._process_news()
-        except BrokerAuthError:
-            # Once detected, normal shutdown must let the halt finish rather than cancel it.
+        except BrokerAuthError as error:
             auth_failed.set()
-            # Let in-flight execution and its risk write finish before TaskGroup cancellation.
-            # Persist the halt while holding the lock so another tick cannot start in NORMAL.
-            async with self._execution_lock:
-                await asyncio.to_thread(
-                    self._risk.update_risk_mode, at=self._clock(), force_halt=True
-                )
-            raise
+            await self._halt_after_auth_error(error)
 
     async def _process_news(self) -> None:
         # Clear before polling so ticks arriving during the batch can coalesce into a new wake.
