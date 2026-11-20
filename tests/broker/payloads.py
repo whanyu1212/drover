@@ -134,6 +134,67 @@ BUSINESS_ERROR: dict[str, Any] = {
 
 EMPTY_POSITIONS: dict[str, Any] = {"ret_code": 0, "ret_msg": "success", "data": {"positions": []}}
 
+# Captured after the close on 19 Nov 2026, all fields kept: one held position and one closed
+# during the session. moomoo keeps listing a closed position with zero quantity, cost and value.
+POSITIONS: dict[str, Any] = {
+    "ret_code": 0,
+    "ret_msg": "success",
+    "data": {
+        "positions": [
+            {
+                "buy_avg_price": "0",
+                "cost_price": "0",
+                "cur_price": "1295.86",
+                "market": 100,
+                "mv": "0",
+                "profit": "-201.275",
+                "profit_ratio": "0",
+                "pstn_id": "724076",
+                "pstn_type": 0,
+                "qty": "0",
+                "qty_avbl": "0",
+                "realized_profit": None,
+                "stock_name": "Monolithic Power Systems",
+                "symbol": "MPWR",
+                "today_buy_avg_price": None,
+                "today_buy_qty": None,
+                "today_buy_turnover": None,
+                "today_profit": None,
+                "today_sell_avg_price": None,
+                "today_sell_qty": None,
+                "today_sell_turnover": None,
+                "today_turnover": "-201.275",
+                "unrealized_profit": None,
+            },
+            {
+                "buy_avg_price": "86.36",
+                "cost_price": "86.36",
+                "cur_price": "86",
+                "market": 100,
+                "mv": "19780",
+                "profit": "-82.8",
+                "profit_ratio": "-0.41685965724872626",
+                "pstn_id": "724239",
+                "pstn_type": 0,
+                "qty": "230",
+                "qty_avbl": "230",
+                "realized_profit": None,
+                "stock_name": "PDD Holdings",
+                "symbol": "PDD",
+                "today_buy_avg_price": None,
+                "today_buy_qty": None,
+                "today_buy_turnover": None,
+                "today_profit": None,
+                "today_sell_avg_price": None,
+                "today_sell_qty": None,
+                "today_sell_turnover": None,
+                "today_turnover": "-473.19",
+                "unrealized_profit": None,
+            },
+        ]
+    },
+}
+
 ORDER_BOOK: dict[str, Any] = {
     "ret_code": 0,
     "ret_msg": "success",
