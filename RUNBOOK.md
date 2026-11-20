@@ -185,8 +185,12 @@ Watch for:
   arrive every 5s, and a slow broker call can stretch one gap to about 12s. Stops are checked
   only when a quote arrives, so stale quotes that persist mean the stops are not being
   checked; look at the log for broker errors. New buys also pause when broker market value
-  exceeds the reported position values beyond the allowance for price drift (5 basis points of
-  broker market value, with a $1 minimum). Buys can resume on a reconciled refresh.
+  differs from the reported position values beyond the allowance for price drift (5 basis
+  points of broker market value, with a $1 minimum). The risk meter uses broker total assets
+  while the values disagree. If
+  the first refresh is mismatched, the day-start baseline stays provisional until the
+  account reconciles. The core applies the normal risk limits to the recomputed baseline
+  before allowing buys again.
 - **Risk mode:** `DEFENSIVE` (day loss 2%, or drawdown 2.5%) blocks new risk; `HALTED` (day
   loss 3.5%, or the kill switch) cancels working orders and sells the long positions.
 - **Execution issues:** the dashboard's unresolved issues, such as `EXIT_BLOCKED`,

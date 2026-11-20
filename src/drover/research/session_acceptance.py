@@ -121,13 +121,14 @@ def _risk_lines(transitions: Sequence[RiskTransition] | None, config: RiskConfig
         equity = transition.equity
         day_start = transition.day_start_equity
         peak = transition.session_peak_equity
+        baseline = " (provisional)" if transition.day_start_provisional else ""
         day_loss = (day_start - equity) / day_start if day_start > 0 else 0.0
         drawdown = (peak - equity) / peak if peak > 0 else 0.0
         lines += [
             f"  Risk tick {_et(transition.at)} ET: {previous} -> {transition.mode} "
             f"({transition.reason}).",
-            f"    Risk equity {equity:,.2f}, day start {day_start:,.2f}, session peak {peak:,.2f}, "
-            f"day loss {day_loss:.2%}, drawdown {drawdown:.2%}.",
+            f"    Risk equity {equity:,.2f}, day start {day_start:,.2f}{baseline}, "
+            f"session peak {peak:,.2f}, day loss {day_loss:.2%}, drawdown {drawdown:.2%}.",
             f"    Broker equity {transition.broker_equity:,.2f}, broker market value "
             f"{transition.broker_market_value:,.2f}, position market value "
             f"{transition.position_market_value:,.2f}.",

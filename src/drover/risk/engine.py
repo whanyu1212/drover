@@ -29,7 +29,7 @@ from drover.core.models import (
 )
 from drover.core.store import StateStore
 from drover.risk.config import DEFAULT_RISK_CONFIG, RiskConfig
-from drover.risk.freshness import InputFreshness
+from drover.risk.freshness import InputFreshness, unreconciled_market_value
 
 logger = logging.getLogger(__name__)
 
@@ -60,16 +60,19 @@ def mark_equity(
     positions: Sequence[Position],
     quotes: Mapping[str, Quote],
 ) -> float:
-    """Adjust broker equity for price changes on positions we can independently mark.
+    """Reprice reconciled holdings, or keep broker equity when broker views disagree.
 
-    Balance and position replies can straddle a fill. Replace only the broker marks for
-    positions actually returned, so an unobserved quantity cannot disappear from equity.
+    Replace the market value embedded in broker equity to avoid counting any price
+    move already in that balance a second time. Balance and positions can straddle
+    a fill; never replace the broker's market value with a materially different basket.
     """
-    return cash.total_assets + sum(
-        p.qty * quotes[p.symbol].last_price - p.market_value
+    if unreconciled_market_value(cash, positions):
+        return cash.total_assets
+    live_mv = sum(
+        p.qty * quotes[p.symbol].last_price if p.symbol in quotes else p.market_value
         for p in positions
-        if p.symbol in quotes
     )
+    return cash.total_assets + (live_mv - cash.market_value)
 
 
 class RiskEngine:
@@ -114,14 +117,23 @@ class RiskEngine:
         prior = self._store.risk_state()
         rollover = prior is not None and _new_ny_session(prior.updated_at, at)
 
+        gap = bool(unreconciled_market_value(cash, positions))
+        baseline_reconciled = False
         if prior is None or rollover:
             day_start = _day_start_equity(cash, positions, quotes, equity, at)
             peak = max(day_start, equity)
             base_mode = PortfolioRiskMode.NORMAL
+            provisional = gap
         else:
-            day_start = prior.day_start_equity
-            peak = max(prior.session_peak_equity, equity)
+            baseline_reconciled = prior.day_start_provisional and not gap
+            day_start = (
+                _day_start_equity(cash, positions, quotes, equity, at)
+                if baseline_reconciled
+                else prior.day_start_equity
+            )
+            peak = max(prior.session_peak_equity, day_start, equity)
             base_mode = prior.mode
+            provisional = prior.day_start_provisional and gap
 
         computed, cause = self._target_mode(
             equity, day_start=day_start, peak=peak, forced_reason=forced_reason
@@ -144,6 +156,7 @@ class RiskEngine:
             session_peak_equity=peak,
             updated_at=updated_at,
             halted_at=halted_at,
+            day_start_provisional=provisional,
         )
         reason = cause if next_mode is not base_mode else None
         if reason is None:
@@ -151,6 +164,8 @@ class RiskEngine:
                 reason = "initial"
             elif rollover:
                 reason = "session_rollover"
+            elif baseline_reconciled:
+                reason = "baseline_reconciled"
         self._save_mode(snapshot, inputs, equity, prior, reason)
 
         trigger: PendingTrigger | None = None
@@ -200,6 +215,7 @@ class RiskEngine:
             cash_received_at=inputs.cash_received_at,
             oldest_held_quote_at=min((t for t in held_receipts if t is not None), default=None),
             missing_held_quotes=held_receipts.count(None),
+            day_start_provisional=state.day_start_provisional,
         )
         self._store.save_risk_state(state, transition=transition)
 
@@ -522,9 +538,10 @@ def _day_start_equity(
     session = market_calendar.session_at(at)
     if session is None or not session.open <= at < session.close:
         return equity
-    return cash.total_assets + sum(
-        _prior_close_value(p, quotes.get(p.symbol), session.day) - p.market_value for p in positions
-    )
+    if unreconciled_market_value(cash, positions):
+        return equity
+    prior_mv = sum(_prior_close_value(p, quotes.get(p.symbol), session.day) for p in positions)
+    return cash.total_assets + (prior_mv - cash.market_value)
 
 
 def _prior_close_value(position: Position, quote: Quote | None, day: date) -> float:

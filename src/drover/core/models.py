@@ -200,11 +200,13 @@ class RiskStateSnapshot(_Model):
     session_peak_equity: float = Field(gt=0)
     updated_at: datetime
     halted_at: datetime | None = None
+    day_start_provisional: bool = False
 
 
 type RiskTransitionReason = Literal[
     "initial",
     "session_rollover",
+    "baseline_reconciled",
     "owner_reset",
     "kill_switch",
     "day_loss_limit",
@@ -231,6 +233,7 @@ class RiskTransition(_Model):
     cash_received_at: AwareDatetime | None
     oldest_held_quote_at: AwareDatetime | None
     missing_held_quotes: int = Field(ge=0)
+    day_start_provisional: bool = False
 
 
 class DecisionTurn(_Model):
@@ -620,7 +623,7 @@ class CashBalance(_Model):
 
 
 class RiskInputs(_Model):
-    """Cash, positions, quotes and receipt times from one database snapshot."""
+    """Account, market and risk inputs from one database snapshot."""
 
     cash: CashBalance | None
     positions: tuple[Position, ...]
@@ -628,6 +631,7 @@ class RiskInputs(_Model):
     quote_receipts: dict[str, datetime]
     account_received_at: datetime | None
     cash_received_at: datetime | None
+    day_start_provisional: bool = False
 
 
 class AccountObservation(_Model):

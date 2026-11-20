@@ -356,6 +356,7 @@ _MIGRATIONS: list[str] = [
     "ALTER TABLE agent_runs ADD COLUMN decision_turn_json TEXT;",
     # v11: record portfolio risk transitions and their inputs from this migration onward.
     """
+    ALTER TABLE risk_state ADD COLUMN day_start_provisional INTEGER NOT NULL DEFAULT 0;
     CREATE TABLE risk_transitions (
         transition_id INTEGER PRIMARY KEY,
         at_us INTEGER NOT NULL,
@@ -371,7 +372,8 @@ _MIGRATIONS: list[str] = [
         account_received_us INTEGER,
         cash_received_us INTEGER,
         oldest_held_quote_us INTEGER,
-        missing_held_quotes INTEGER NOT NULL
+        missing_held_quotes INTEGER NOT NULL,
+        day_start_provisional INTEGER NOT NULL DEFAULT 0
     );
     CREATE INDEX risk_transitions_by_time ON risk_transitions (at_us, transition_id);
     """,
@@ -1358,6 +1360,7 @@ class StateStore:
         """Read the complete valuation inputs from the same SQLite snapshot."""
         with self._transaction() as db:
             cash = db.execute("SELECT * FROM cash WHERE id=1").fetchone()
+            risk = self.risk_state()
             return RiskInputs(
                 cash=_row_to_cash(cash) if cash is not None else None,
                 cash_received_at=_dt(cash["ts_us"]) if cash is not None else None,
@@ -1365,6 +1368,7 @@ class StateStore:
                 quotes=tuple(self.quotes()),
                 quote_receipts=self.quote_receipts(),
                 account_received_at=self.last_account_update(),
+                day_start_provisional=risk is not None and risk.day_start_provisional,
             )
 
     def save_risk_state(
@@ -1373,13 +1377,14 @@ class StateStore:
         """Persist the current state and, when provided, its transition atomically."""
         with self._transaction() as db:
             db.execute(
-                "INSERT OR REPLACE INTO risk_state VALUES (1,?,?,?,?,?)",
+                "INSERT OR REPLACE INTO risk_state VALUES (1,?,?,?,?,?,?)",
                 (
                     state.mode.value,
                     state.day_start_equity,
                     state.session_peak_equity,
                     _us(state.updated_at),
                     _us(state.halted_at) if state.halted_at is not None else None,
+                    state.day_start_provisional,
                 ),
             )
             if transition is not None:
@@ -1388,8 +1393,8 @@ class StateStore:
                         at_us, previous_mode, mode, reason, equity, day_start_equity,
                         session_peak_equity, broker_equity, broker_market_value,
                         position_market_value, account_received_us, cash_received_us,
-                        oldest_held_quote_us, missing_held_quotes
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        oldest_held_quote_us, missing_held_quotes, day_start_provisional
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         _exact_us(transition.at),
                         transition.previous_mode,
@@ -1405,6 +1410,7 @@ class StateStore:
                         _optional_us(transition.cash_received_at),
                         _optional_us(transition.oldest_held_quote_at),
                         transition.missing_held_quotes,
+                        transition.day_start_provisional,
                     ),
                 )
 
@@ -1425,12 +1431,16 @@ class StateStore:
             row = self._db.execute("SELECT * FROM risk_state WHERE id=1").fetchone()
         if row is None:
             return None
+        columns = row.keys()
         return RiskStateSnapshot(
             mode=PortfolioRiskMode(row["mode"]),
             day_start_equity=row["day_start_equity"],
             session_peak_equity=row["session_peak_equity"],
             updated_at=_dt(row["updated_us"]),
             halted_at=_dt(row["halted_us"]) if row["halted_us"] is not None else None,
+            day_start_provisional=(
+                "day_start_provisional" in columns and bool(row["day_start_provisional"])
+            ),
         )
 
     # Triggers and agent run audit log
@@ -1914,6 +1924,7 @@ def _row_to_risk_transition(row: sqlite3.Row) -> RiskTransition:
         cash_received_at=_optional_dt(row["cash_received_us"]),
         oldest_held_quote_at=_optional_dt(row["oldest_held_quote_us"]),
         missing_held_quotes=row["missing_held_quotes"],
+        day_start_provisional=bool(row["day_start_provisional"]),
     )
 
 

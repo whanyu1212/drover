@@ -246,7 +246,9 @@ _DROP_V8 = (
     "ALTER TABLE equity_snapshots DROP COLUMN missing_position_quotes; "
 )
 _DROP_V9 = "DROP TABLE account_position_history; DROP TABLE account_history; "
-_DROP_V11 = "DROP TABLE risk_transitions; "
+_DROP_V11 = (
+    "DROP TABLE risk_transitions; ALTER TABLE risk_state DROP COLUMN day_start_provisional; "
+)
 _DOWN_TO_V9 = _DROP_V11 + "ALTER TABLE agent_runs DROP COLUMN decision_turn_json; "
 
 
@@ -493,6 +495,7 @@ def _save_transition(store: StateStore, transition: RiskTransition) -> None:
             mode=transition.mode,
             day_start_equity=transition.day_start_equity,
             session_peak_equity=transition.session_peak_equity,
+            day_start_provisional=transition.day_start_provisional,
             updated_at=transition.at,
         ),
         transition=transition,
@@ -552,14 +555,20 @@ def test_upgrade_preserves_legacy_risk(db_path: Path) -> None:
         raw.executescript(_DROP_V11 + "PRAGMA user_version = 10;")
     with closing(StateStore(db_path, read_only=True)) as reader:
         assert reader.risk_transitions(T0, until) == []
+        assert reader.risk_state() == snapshot
+        assert not reader.risk_inputs().day_start_provisional
         assert reader.schema_version == 10
     with closing(StateStore(db_path)) as upgraded:
         assert upgraded.schema_version == STATE_SCHEMA_VERSION
         assert upgraded.risk_state() == snapshot
         assert upgraded.risk_transitions(T0, until) == []
-        event = _transition(T0 + timedelta(seconds=2))
+        event = _transition(T0 + timedelta(seconds=2)).model_copy(
+            update={"day_start_provisional": True}
+        )
         _save_transition(upgraded, event)
     with closing(StateStore(db_path, read_only=True)) as reader:
+        current = reader.risk_state()
+        assert current is not None and current.day_start_provisional
         assert reader.risk_transitions(T0, until) == [event]
 
 
@@ -583,14 +592,17 @@ def test_risk_inputs_pin_snapshot(
     later = T0 + timedelta(seconds=10)
     new_quote = _quote(held.symbol, 99, later)
     with closing(StateStore(db_path, read_only=read_only)) as reader:
-        original_positions = reader.positions
+        original_risk_state = reader.risk_state
 
-        def publish_during_read() -> list[Position]:
+        def publish_during_read() -> RiskStateSnapshot | None:
             store.publish_account([], [], _cash(1005), at=later, complete=False)
             store.upsert_quotes([new_quote], received_at=later)
-            return original_positions()
+            _save_transition(
+                store, _transition(later).model_copy(update={"day_start_provisional": True})
+            )
+            return original_risk_state()
 
-        monkeypatch.setattr(reader, "positions", publish_during_read)
+        monkeypatch.setattr(reader, "risk_state", publish_during_read)
         snapshot = reader.risk_inputs()
 
     assert snapshot == RiskInputs(
@@ -608,6 +620,7 @@ def test_risk_inputs_pin_snapshot(
         quote_receipts={held.symbol: later},
         account_received_at=T0,
         cash_received_at=later,
+        day_start_provisional=True,
     )
 
 
