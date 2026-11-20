@@ -99,9 +99,12 @@ if __name__ == "__main__":
         "current equity",
     )
     args = parser.parse_args()
+    # An import that logs before this point (hashlib does, when a hash library is missing)
+    # installs a default WARNING handler, and without `force` this call is then ignored.
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        force=True,
     )
     for noisy in ("httpx", "mcp", "qoder_agent_sdk"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
