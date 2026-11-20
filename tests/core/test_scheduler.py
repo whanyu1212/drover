@@ -1410,6 +1410,141 @@ async def test_news_auth_failure_waits_for_lane0_risk_write(
     assert state is not None and state.mode is PortfolioRiskMode.HALTED
 
 
+@pytest.mark.parametrize("phase", ["waiting-for-lock", "writing-halt", "failing-halt"])
+async def test_cancelled_news_auth_still_halts(
+    tmp_path: Path, phase: Literal["waiting-for-lock", "writing-halt", "failing-halt"]
+) -> None:
+    clock = Clock(T_OPEN_1012)
+    news_started = asyncio.Event()
+    release_news = asyncio.Event()
+    news_failed = asyncio.Event()
+    halt_started = asyncio.Event()
+    release_halt = threading.Event()
+    auth_error = BrokerAuthError("news login revoked")
+    halt_error = sqlite3.OperationalError("database is locked")
+    loop = asyncio.get_running_loop()
+
+    async def runner(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]) -> AgentRun:
+        return AgentRun()
+
+    broker = FakeBroker(cash=1_000_000.0, clock=clock)
+    broker.set_quote(_quote("US.NVDA", 141.0, clock.now))
+    store = StateStore(tmp_path / "drover.db")
+    ingestor = Ingestor(broker, store, ("US.NVDA",), clock=clock, regime_symbols=())
+    risk = RiskEngine(store, DEFAULT_RISK_CONFIG)
+    executor = OrderExecutor(broker, store, DEFAULT_RISK_CONFIG, clock=clock)
+    execution_lock = asyncio.Lock()
+    scheduler = ThreeLaneScheduler(
+        store,
+        broker,
+        risk,
+        executor,
+        runner,
+        ingestor.tradable_symbols,
+        clock=clock,
+        execution_lock=execution_lock,
+    )
+    core = DroverCore(
+        store=store,
+        broker=broker,
+        ingestor=ingestor,
+        risk=risk,
+        executor=executor,
+        lane0=Lane0Runner(store, risk, executor),
+        detector=TriggerDetector(store, broker, DEFAULT_TRIGGER_CONFIG),
+        scheduler=scheduler,
+        execution_lock=execution_lock,
+        clock=clock,
+    )
+    await core.startup()
+    save_risk_state = store.save_risk_state
+
+    async def fail_news(symbol: str, limit: int = 5) -> list[NewsDigestItem]:
+        news_started.set()
+        await release_news.wait()
+        news_failed.set()
+        raise auth_error
+
+    def hold_halt(state: RiskStateSnapshot) -> None:
+        if state.mode is PortfolioRiskMode.HALTED:
+            fail_first_write = phase == "failing-halt" and not release_halt.is_set()
+            loop.call_soon_threadsafe(halt_started.set)
+            assert release_halt.wait(timeout=5.0)
+            if fail_first_write:
+                raise halt_error
+        save_risk_state(state)
+
+    broker.get_news = fail_news  # type: ignore[method-assign]
+    store.save_risk_state = hold_halt  # type: ignore[method-assign]
+    clock.now += timedelta(seconds=DEFAULT_TRIGGER_CONFIG.news_poll_every_s)
+    run = asyncio.create_task(core.run(asyncio.Event()))
+
+    async def cancel_run() -> None:
+        assert run.cancel()
+        # Let the parent and its TaskGroup children receive cancellation while the phase is held.
+        for _ in range(3):
+            await asyncio.sleep(0)
+
+    try:
+        await asyncio.wait_for(news_started.wait(), timeout=2.0)
+        if phase == "waiting-for-lock":
+            async with execution_lock:
+                release_news.set()
+                await asyncio.wait_for(news_failed.wait(), timeout=2.0)
+                await cancel_run()
+                assert not halt_started.is_set()
+        else:
+            release_news.set()
+            await asyncio.wait_for(halt_started.wait(), timeout=2.0)
+            await cancel_run()
+            assert execution_lock.locked()
+    finally:
+        release_news.set()
+        release_halt.set()
+        with pytest.raises(BrokerAuthError, match="news login revoked") as raised:
+            await asyncio.wait_for(run, timeout=5.0)
+
+    assert raised.value is auth_error
+    if phase == "failing-halt":
+        assert raised.value.__cause__ is halt_error
+    assert not execution_lock.locked()
+    state = store.risk_state()
+    assert state is not None and state.mode is PortfolioRiskMode.HALTED
+    runtime = store.dashboard_state().runtime
+    assert runtime is not None and runtime.status == "failed"
+
+
+async def test_failed_news_halt_keeps_auth_error(tmp_path: Path) -> None:
+    clock = Clock(T_OPEN_1012)
+    auth_error = BrokerAuthError("news login revoked")
+    halt_error = sqlite3.OperationalError("database is locked")
+
+    async def runner(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]) -> AgentRun:
+        return AgentRun()
+
+    broker, store, core = _make_core(tmp_path, clock, runner)
+    await core.startup()
+    save_risk_state = store.save_risk_state
+
+    async def fail_news(symbol: str, limit: int = 5) -> list[NewsDigestItem]:
+        raise auth_error
+
+    def fail_halt(state: RiskStateSnapshot) -> None:
+        if state.mode is PortfolioRiskMode.HALTED:
+            raise halt_error
+        save_risk_state(state)
+
+    broker.get_news = fail_news  # type: ignore[method-assign]
+    store.save_risk_state = fail_halt  # type: ignore[method-assign]
+    clock.now += timedelta(seconds=DEFAULT_TRIGGER_CONFIG.news_poll_every_s)
+
+    with pytest.raises(BrokerAuthError, match="news login revoked") as raised:
+        await asyncio.wait_for(core.run(asyncio.Event()), timeout=5.0)
+
+    assert raised.value is auth_error
+    assert raised.value.__cause__ is halt_error
+
+
 async def test_core_run_persists_halt_on_auth_error(tmp_path: Path) -> None:
     clock = Clock(T_OPEN_1012)
 
@@ -2817,6 +2952,7 @@ class _CancellingClock(Clock):
 
     target: asyncio.Task[None] | None = None
     probe: Callable[[], bool] = bool
+    before_cancel: Callable[[], None] | None = None
     cancelled = False
 
     def __init__(self, now: datetime) -> None:
@@ -2829,16 +2965,20 @@ class _CancellingClock(Clock):
             if self.cancelled:
                 self.later_reads.append(self.probe())
             else:
+                if self.before_cancel is not None:
+                    self.before_cancel()
                 self.cancelled = True
                 self.target.cancel()
         return self.now
 
 
-async def test_pending_cancel_auth_still_halts(tmp_path: Path) -> None:
-    """A cancellation already pending when the auth handler reaches its halt write, as Python
-    3.13's TaskGroup leaves one after an outside cancel, neither skips the write nor replaces
-    the auth error, and the run does not move on before the halt is committed."""
+@pytest.mark.parametrize("queued", [False, True], ids=["started", "queued"])
+async def test_pending_cancel_auth_still_halts(tmp_path: Path, queued: bool) -> None:
+    """Pending cancellation cannot drop the halt or advance final status before it commits."""
     clock = _CancellingClock(T_OPEN_1012)
+    loop = asyncio.get_running_loop()
+    executor = ThreadPoolExecutor(max_workers=1)
+    loop.set_default_executor(executor)
 
     async def auth_fail_runner(
         role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]
@@ -2850,17 +2990,25 @@ async def test_pending_cancel_auth_still_halts(tmp_path: Path) -> None:
     store.add_trigger(
         PendingTrigger(type=TriggerType.PRICE_BREAK, symbol="US.NVDA", ts=T_OPEN_1012)
     )
-    halt_started = threading.Event()
-    release_halt = threading.Event()
+    worker_held = asyncio.Event()
+    release_worker = threading.Event()
     halt_committed = threading.Event()
     save_risk_state = store.save_risk_state
+
+    def hold_worker() -> None:
+        loop.call_soon_threadsafe(worker_held.set)
+        assert release_worker.wait(timeout=5.0)
+
+    def occupy_executor() -> None:
+        # Queue the blocker before the auth handler submits its halt to the same executor.
+        executor.submit(hold_worker)
 
     def blocked_halt(state: RiskStateSnapshot) -> None:
         if state.mode is not PortfolioRiskMode.HALTED:
             save_risk_state(state)
             return
-        halt_started.set()
-        release_halt.wait(timeout=5.0)
+        if not queued:
+            hold_worker()
         save_risk_state(state)
         halt_committed.set()
 
@@ -2870,14 +3018,16 @@ async def test_pending_cancel_auth_still_halts(tmp_path: Path) -> None:
     # when it starts recording its final status.
     clock.target = run
     clock.probe = halt_committed.is_set
+    if queued:
+        clock.before_cancel = occupy_executor
     try:
-        assert await asyncio.to_thread(halt_started.wait, 5.0)
+        await asyncio.wait_for(worker_held.wait(), timeout=5.0)
         # The cancellation is delivered within these loop turns; a handler that does not wait
-        # for the blocked halt reaches its final status read here.
+        # for a queued or started halt reaches its final status read here.
         for _ in range(10):
             await asyncio.sleep(0)
     finally:
-        release_halt.set()
+        release_worker.set()
 
     with pytest.raises(BrokerAuthError, match="invalid token"):
         await asyncio.wait_for(run, timeout=5.0)
