@@ -5,6 +5,9 @@ Spend is the sum of `agent_runs.credits` since New York midnight, across the Dec
 Shortlist agents. Runs that report no credits (failed or timed out) count as zero, so the cap
 can under-count them. The check runs before each agent call, so the run that crosses the cap
 still completes and spend can end slightly above it.
+
+A slice of the cap is kept for reviews: routine work stops once spend reaches the cap less the
+reserve, and the pre-close and risk reviews may spend the rest.
 """
 
 import logging
@@ -23,20 +26,34 @@ BUDGET_ALERT_KIND = "AGENT_BUDGET_EXHAUSTED"
 class CreditBudget:
     """Answers whether agent work may run now, alerting once per day when it may not."""
 
-    def __init__(self, store: StateStore, daily_limit: float | None) -> None:
+    def __init__(
+        self, store: StateStore, daily_limit: float | None, review_reserve: float = 0.0
+    ) -> None:
         self._store = store
         self._limit = daily_limit
+        self._review_reserve = review_reserve
 
-    def blocked(self, at: datetime) -> str | None:
-        """Why agent calls are refused at `at`, or None when within budget (or uncapped)."""
+    def blocked(self, at: datetime, *, review: bool = False) -> str | None:
+        """Why agent calls are refused at `at`, or None when within budget (or uncapped).
+
+        Args:
+            at: The time of the call.
+            review: Whether the call is a review allowed to spend the reserve.
+        """
         if self._limit is None:
             return None
         day = at.astimezone(NEW_YORK).date()
         self._settle_earlier_alerts(day, at)
         spent = self._store.credits_since(datetime.combine(day, time(0), tzinfo=NEW_YORK))
-        if spent < self._limit:
+        if spent < self._limit - (0.0 if review else self._review_reserve):
             return None
-        detail = f"agent credit budget of {self._limit:g} used up"
+        if spent >= self._limit:
+            detail = f"agent credit budget of {self._limit:g} used up"
+        else:
+            detail = (
+                f"agent credit budget of {self._limit:g} down to the "
+                f"{self._review_reserve:g} kept for reviews"
+            )
         if (day.isoformat(), detail) not in self._store.unresolved_events(BUDGET_ALERT_KIND):
             logger.warning("%s (%.2f spent on %s); agent work paused", detail, spent, day)
             # The alert's symbol is the session date, so each day gets its own alert.

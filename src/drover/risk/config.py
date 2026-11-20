@@ -31,6 +31,10 @@ class RiskConfig(BaseModel):
     # Daily cap on agent credits across the Decision and Shortlist agents; None records spend
     # without capping it. Once used up, agent work pauses while deterministic risk continues.
     max_daily_credits: float | None = Field(default=None, gt=0)
+    # Slice of the daily credits that only the pre-close review and risk reviews may use, so
+    # routine evaluations cannot use up the budget before the overnight decisions. A review
+    # costs well under 0.5 credits.
+    reserved_review_credits: float = Field(default=0.5, ge=0)
     sanity_collar_pct: float = Field(default=0.01, gt=0.0, le=0.10)
     marketable_offset_pct: float = Field(default=0.0015, ge=0.0, le=0.05)
     passive_offset_pct: float = Field(default=0.001, ge=0.0, le=0.05)
@@ -54,6 +58,11 @@ class RiskConfig(BaseModel):
             raise ValueError("reserved_exit_orders_per_min must be smaller than max_orders_per_min")
         if self.reserved_exit_orders_per_day >= self.max_orders_per_day:
             raise ValueError("reserved_exit_orders_per_day must be smaller than max_orders_per_day")
+        if (
+            self.max_daily_credits is not None
+            and self.reserved_review_credits >= self.max_daily_credits
+        ):
+            raise ValueError("reserved_review_credits must be smaller than max_daily_credits")
         return self
 
     def config_hash(self) -> str:

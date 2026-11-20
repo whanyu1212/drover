@@ -77,6 +77,7 @@ def store(tmp_path: Path) -> StateStore:
         {"marketable_offset_pct": 0.02, "sanity_collar_pct": 0.01},
         {"max_orders_per_min": 2, "reserved_exit_orders_per_min": 2},
         {"max_orders_per_day": 10, "reserved_exit_orders_per_day": 10},
+        {"max_daily_credits": 0.5, "reserved_review_credits": 0.5},
     ],
 )
 def test_rejects_inconsistent_risk_config(bad_kwargs: dict[str, Any]) -> None:
