@@ -514,6 +514,48 @@ async def test_spent_budget_skips_symbol_eval(tmp_path: Path) -> None:
     assert len(store.agent_runs()) == 1  # only the seeded spend
 
 
+@pytest.mark.parametrize(
+    ("trigger", "reviewed"),
+    [
+        (TriggerType.PORTFOLIO_REVIEW, True),
+        (TriggerType.PRICE_BREAK, False),
+    ],
+)
+async def test_reserve_keeps_pre_close_review(
+    tmp_path: Path, trigger: TriggerType, reviewed: bool
+) -> None:
+    """With only the reserve left, the pre-close review runs and a symbol evaluation does not."""
+    clock = Clock(datetime(2026, 11, 16, 20, 46, tzinfo=UTC))
+    calls: list[str] = []
+
+    async def runner(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]) -> AgentRun:
+        calls.append(role.name)
+        return AgentRun()
+
+    broker, store, core = _make_core(
+        tmp_path,
+        clock,
+        runner,
+        risk_config=RiskConfig(max_daily_credits=10.0, reserved_review_credits=2.0),
+    )
+    seed = await broker.place_limit_order(
+        OrderRequest(symbol="US.NVDA", side=OrderSide.BUY, qty=100, limit_price=141.0, ref="s1")
+    )
+    broker.fill(seed, 100, 141.0)
+    await core.startup()
+    _seed_spend(store, 8.5, clock.now)
+    if trigger is TriggerType.PORTFOLIO_REVIEW:
+        store.add_trigger(
+            PendingTrigger(type=trigger, ts=clock.now, details={"phase": "pre_close"})
+        )
+    else:
+        store.add_trigger(PendingTrigger(type=trigger, symbol="US.NVDA", ts=clock.now))
+
+    assert await core.scheduler.step_once() is True
+
+    assert (len(calls) == 1) is reviewed
+
+
 @pytest.mark.parametrize(("phase", "flattened"), [("pre_close", True), ("open", False)])
 async def test_spent_budget_skips_review(tmp_path: Path, phase: str, flattened: bool) -> None:
     """Reviews are skipped without the agent; before the close the overnight gate still runs

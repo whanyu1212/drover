@@ -277,10 +277,10 @@ class ThreeLaneScheduler:
         self._retry_not_before: datetime | None = None
         self._credit_budget = credit_budget
 
-    async def _budget_block(self, at: datetime) -> str | None:
+    async def _budget_block(self, at: datetime, *, review: bool = False) -> str | None:
         if self._credit_budget is None:
             return None
-        return await asyncio.to_thread(self._credit_budget.blocked, at)
+        return await asyncio.to_thread(self._credit_budget.blocked, at, review=review)
 
     def _lock_ctx(self) -> contextlib.AbstractAsyncContextManager[Any]:
         return (
@@ -550,7 +550,8 @@ class ThreeLaneScheduler:
             return True
         if self.in_retry_backoff(at):
             return False
-        if (budget_block := await self._budget_block(at)) is not None:
+        reserved = is_pre_close or lead.type is TriggerType.RISK_REVIEW
+        if (budget_block := await self._budget_block(at, review=reserved)) is not None:
             logger.warning("skipping %s review: %s", lead.type.value, budget_block)
             await asyncio.to_thread(self._store.consume_triggers, consumed_ids)
             if is_pre_close:
@@ -1205,7 +1206,9 @@ class DroverCore:
         lane0 = Lane0Runner(store, risk, executor)
         detector = TriggerDetector(store, broker, trigger_config)
         toolbox = ContextToolbox(store, broker, clock=clock)
-        credit_budget = CreditBudget(store, risk_config.max_daily_credits)
+        credit_budget = CreditBudget(
+            store, risk_config.max_daily_credits, risk_config.reserved_review_credits
+        )
         if screen_handler is None and enable_discovery:
             discovery = DiscoveryService(
                 store=store,

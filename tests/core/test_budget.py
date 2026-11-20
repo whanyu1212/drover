@@ -75,3 +75,18 @@ def test_next_day_resumes_and_settles_alert(store: StateStore) -> None:
 
     assert budget.blocked(T0 + timedelta(days=1)) is None
     assert _alerts(store) == [("2026-11-17", False)]
+
+
+def test_reserve_blocks_routine_work_first(store: StateStore) -> None:
+    """Routine work stops at the limit less the reserve; reviews may spend the reserve."""
+    budget = CreditBudget(store, 10.0, review_reserve=2.0)
+    _spend(store, 8.5)
+
+    routine = budget.blocked(T0)
+
+    assert routine == "agent credit budget of 10 down to the 2 kept for reviews (8.50 spent today)"
+    assert budget.blocked(T0, review=True) is None
+    _spend(store, 1.5)
+    assert (
+        budget.blocked(T0, review=True) == "agent credit budget of 10 used up (10.00 spent today)"
+    )
