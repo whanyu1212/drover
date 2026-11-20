@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 import qoder_agent_sdk
@@ -2912,6 +2912,75 @@ async def test_failed_halt_write_keeps_auth_error(tmp_path: Path) -> None:
     with pytest.raises(BrokerAuthError, match="invalid token") as raised:
         await asyncio.wait_for(core.run(asyncio.Event()), timeout=5.0)
     assert isinstance(raised.value.__cause__, sqlite3.OperationalError)
+
+
+async def test_failed_status_write_keeps_auth_error(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    clock = Clock(T_OPEN_1012)
+
+    async def auth_fail_runner(
+        role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]
+    ) -> AgentRun:
+        raise BrokerAuthError("invalid token")
+
+    _, store, core = _make_core(tmp_path, clock, auth_fail_runner)
+    await core.startup()
+    store.add_trigger(
+        PendingTrigger(type=TriggerType.PRICE_BREAK, symbol="US.NVDA", ts=T_OPEN_1012)
+    )
+
+    def failing_status(status: str, at: datetime) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    store.runtime_status = failing_status  # type: ignore[method-assign]
+
+    with pytest.raises(BrokerAuthError, match="invalid token"):
+        await asyncio.wait_for(core.run(asyncio.Event()), timeout=5.0)
+    assert "could not record the core's final status" in caplog.text
+
+
+async def test_cancelled_status_write_keeps_auth_error(tmp_path: Path) -> None:
+    """A shutdown that lands while the failed status is being written neither replaces the
+    auth error nor loses the status."""
+    clock = Clock(T_OPEN_1012)
+
+    async def auth_fail_runner(
+        role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]
+    ) -> AgentRun:
+        raise BrokerAuthError("invalid token")
+
+    _, store, core = _make_core(tmp_path, clock, auth_fail_runner)
+    await core.startup()
+    store.add_trigger(
+        PendingTrigger(type=TriggerType.PRICE_BREAK, symbol="US.NVDA", ts=T_OPEN_1012)
+    )
+    write_started = threading.Event()
+    release_write = threading.Event()
+    runtime_status = store.runtime_status
+
+    def blocked_status(
+        status: Literal["starting", "running", "stopped", "failed"], at: datetime
+    ) -> None:
+        write_started.set()
+        release_write.wait(timeout=5.0)
+        runtime_status(status, at)
+
+    store.runtime_status = blocked_status  # type: ignore[method-assign]
+    run = asyncio.create_task(core.run(asyncio.Event()))
+    try:
+        assert await asyncio.to_thread(write_started.wait, 5.0)
+        run.cancel()
+        # Let the cancellation reach the run task while its write is still blocked.
+        for _ in range(10):
+            await asyncio.sleep(0)
+    finally:
+        release_write.set()
+
+    with pytest.raises(BrokerAuthError, match="invalid token"):
+        await asyncio.wait_for(run, timeout=5.0)
+    runtime = store.dashboard_state().runtime
+    assert runtime is not None and runtime.status == "failed"
 
 
 async def test_core_run_contains_runner_error_while_lane0_keeps_running(tmp_path: Path) -> None:

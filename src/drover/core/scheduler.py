@@ -1363,16 +1363,26 @@ class DroverCore:
             pass
 
     async def run(self, stop: asyncio.Event) -> None:
-        status: Literal["stopped", "failed"] = "stopped"
         try:
             await self._run(stop)
         except asyncio.CancelledError:
+            await self._record_final_status("stopped")
             raise
         except BaseException:
-            status = "failed"
+            # The failure is what the operator has to act on (a lost login, above all), so
+            # neither a failed status write nor a shutdown arriving during it may replace it.
+            try:
+                await self._record_final_status("failed")
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logger.exception("could not record the core's final status as failed")
             raise
-        finally:
-            await asyncio.to_thread(self._store.runtime_status, status, self._clock())
+        await self._record_final_status("stopped")
+
+    async def _record_final_status(self, status: Literal["stopped", "failed"]) -> None:
+        at = self._clock()
+        await _finish_in_thread(lambda: self._store.runtime_status(status, at), required=True)
 
     async def _run(self, stop: asyncio.Event) -> None:
         """Run ingestion/risk, news, session handling, and agent scheduling concurrently."""
