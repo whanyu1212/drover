@@ -424,7 +424,9 @@ class StateStore:
         self._lock = threading.RLock()
         if read_only:
             mode = "mode=ro&immutable=1" if immutable else "mode=ro"
-            self._db = sqlite3.connect(f"file:{path}?{mode}", uri=True, check_same_thread=False)
+            self._db = sqlite3.connect(
+                f"{path.resolve().as_uri()}?{mode}", uri=True, check_same_thread=False
+            )
             self._db.row_factory = sqlite3.Row
             return
 
@@ -508,6 +510,16 @@ class StateStore:
                 with self._db:
                     self._db.execute("BEGIN")
                     yield self._db
+
+    @contextmanager
+    def read_snapshot(self) -> Generator[None]:
+        """Pin one SQLite snapshot for reads made on this read-only store."""
+        if not self._read_only:
+            raise ValueError("read_snapshot requires a read-only state store")
+        with self._transaction() as db:
+            # BEGIN defers snapshot acquisition until the first database read.
+            db.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone()
+            yield
 
     # Bars and quotes
 
@@ -641,13 +653,28 @@ class StateStore:
                 )
                 self._save_sync_time("quotes_received", received_at)
 
-    def quote_history(self, symbol: str | None = None) -> list[ReceivedQuote]:
-        """Every quote stored with a receipt time, in the order received."""
+    def quote_history(
+        self,
+        symbol: str | None = None,
+        *,
+        since: datetime | None = None,
+        until: datetime | None = None,
+    ) -> list[ReceivedQuote]:
+        """Read quotes in insertion order within the half-open receipt window."""
         query = "SELECT * FROM quote_history"
-        params: tuple[str, ...] = ()
+        conditions: list[str] = []
+        params: list[str | int] = []
         if symbol is not None:
-            query += " WHERE symbol=?"
-            params = (symbol,)
+            conditions.append("symbol=?")
+            params.append(symbol)
+        if since is not None:
+            conditions.append("received_us >= ?")
+            params.append(_us(since))
+        if until is not None:
+            conditions.append("received_us < ?")
+            params.append(_us(until))
+        if conditions:
+            query += " WHERE " + " AND ".join(conditions)
         with self._lock:
             rows = self._db.execute(f"{query} ORDER BY quote_id", params).fetchall()
         return [
@@ -718,17 +745,34 @@ class StateStore:
             _append_account_observation(db, received_at=at, complete=complete)
         return fills
 
-    def account_history(self, *, as_of: datetime) -> list[AccountObservation]:
-        """Read observations through an inclusive receipt cutoff in time and publication order."""
+    def account_history(
+        self,
+        *,
+        as_of: datetime,
+        since: datetime | None = None,
+        limit: int = -1,
+    ) -> list[AccountObservation]:
+        """Read the latest observations inside inclusive bounds, oldest first.
+
+        The default limit of -1 includes every observation inside the window.
+        """
         if as_of.utcoffset() is None:
             raise ValueError("account history cutoff must be timezone-aware")
+        lower_bound = ""
+        params = (_account_receipt_us(as_of),)
+        if since is not None:
+            if since.utcoffset() is None:
+                raise ValueError("account history start must be timezone-aware")
+            lower_bound = "AND received_us >= ? "
+            params += (_account_receipt_us(since),)
         with self._lock:
             rows: list[sqlite3.Row] = self._db.execute(
+                "WITH receipts AS (SELECT * FROM account_history WHERE received_us <= ? "
+                f"{lower_bound}ORDER BY received_us DESC, observation_id DESC LIMIT ?) "
                 "SELECT h.*, p.symbol, p.qty, p.avg_cost, p.market_value AS position_market_value "
-                "FROM account_history AS h LEFT JOIN account_position_history AS p "
-                "USING (observation_id) WHERE h.received_us <= ? "
+                "FROM receipts AS h LEFT JOIN account_position_history AS p USING (observation_id) "
                 "ORDER BY h.received_us, h.observation_id, p.symbol",
-                (_account_receipt_us(as_of),),
+                (*params, limit),
             ).fetchall()
         observations: list[AccountObservation] = []
         for observation_id, grouped_rows in groupby(rows, key=lambda row: row["observation_id"]):
@@ -1252,18 +1296,24 @@ class StateStore:
             ).fetchall()
         return [_row_to_plan(row) for row in rows]
 
-    def plan_history(self, symbol: str | None = None, *, limit: int = 50) -> list[SymbolPlan]:
-        """Past plan revisions, newest (`plan_id DESC`) first."""
+    def plan_history(
+        self, symbol: str | None = None, *, limit: int = 50, as_of: datetime | None = None
+    ) -> list[SymbolPlan]:
+        """Past plan revisions, newest (plan_id DESC) first, through an optional cutoff."""
+        conditions: list[str] = []
+        params: list[str | int] = []
+        if symbol is not None:
+            conditions.append("symbol=?")
+            params.append(symbol)
+        if as_of is not None:
+            conditions.append("updated_us <= ?")
+            params.append(_us(as_of))
+        where = " WHERE " + " AND ".join(conditions) if conditions else ""
         with self._lock:
-            if symbol is None:
-                rows = self._db.execute(
-                    "SELECT * FROM plan_history ORDER BY plan_id DESC LIMIT ?", (limit,)
-                ).fetchall()
-            else:
-                rows = self._db.execute(
-                    "SELECT * FROM plan_history WHERE symbol=? ORDER BY plan_id DESC LIMIT ?",
-                    (symbol, limit),
-                ).fetchall()
+            rows = self._db.execute(
+                f"SELECT * FROM plan_history{where} ORDER BY plan_id DESC LIMIT ?",
+                (*params, limit),
+            ).fetchall()
         return [_row_to_plan(row) for row in rows]
 
     def remove_plan(self, symbol: str) -> None:
@@ -1339,6 +1389,58 @@ class StateStore:
                     (symbol,),
                 ).fetchall()
         return [_row_to_trigger(row) for row in rows]
+
+    def execution_alerts_as_of(self, at: datetime) -> list[ExecutionEvent]:
+        """Read execution alerts already open at a historical observation."""
+        stamp = _us(at)
+        with self._lock:
+            rows = self._db.execute(
+                f"SELECT * FROM execution_events WHERE kind IN ({_ALERT_KIND_SQL}) "
+                "AND at_us <= ? AND (resolved_us IS NULL OR resolved_us > ?) "
+                "ORDER BY event_id",
+                (*ALERT_KINDS, stamp, stamp),
+            ).fetchall()
+        return [_row_to_event(row) for row in rows]
+
+    def pre_close_review_history(
+        self, since: datetime, until: datetime
+    ) -> tuple[list[tuple[PendingTrigger, int | None]], list[AgentRunRecord]]:
+        """Read pre-close triggers and their review attempts in a half-open time window.
+
+        Include attempts with the structured pre-close label that never consumed a trigger.
+        A trigger retains its consumed run ID even if the run is outside the window.
+        """
+        window = (_us(since), _us(until))
+        trigger_selection = (
+            "SELECT * FROM triggers WHERE type=? AND ts_us >= ? AND ts_us < ? "
+            "AND json_extract(details_json, '$.phase')='pre_close'"
+        )
+        trigger_params = (TriggerType.PORTFOLIO_REVIEW.value, *window)
+        with self._transaction() as db:
+            version = self.schema_version
+            if version < 3:  # Triggers and runs arrived together in v3.
+                return [], []
+            trigger_rows = db.execute(
+                f"{trigger_selection} ORDER BY ts_us, trigger_id", trigger_params
+            ).fetchall()
+            unlinked_attempts = ""
+            if version >= 10:
+                unlinked_attempts = (
+                    "OR (json_extract(agent_runs.decision_turn_json, '$.label')"
+                    "='PORTFOLIO_REVIEW:PRE_CLOSE' AND NOT EXISTS ("
+                    "SELECT 1 FROM triggers WHERE consumed_by_run_id=agent_runs.run_id))"
+                )
+            run_rows = db.execute(
+                f"WITH reviews AS ({trigger_selection}) "
+                "SELECT * FROM agent_runs WHERE started_us >= ? AND started_us < ? "
+                "AND (run_id IN (SELECT consumed_by_run_id FROM reviews) "
+                f"{unlinked_attempts}) ORDER BY started_us, run_id",
+                (*trigger_params, *window),
+            ).fetchall()
+        return (
+            [(_row_to_trigger(row), row["consumed_by_run_id"]) for row in trigger_rows],
+            [_row_to_agent_run(row) for row in run_rows],
+        )
 
     def consume_triggers(self, trigger_ids: Sequence[int]) -> None:
         """Mark unconsumed triggers handled by core without overwriting an `agent_runs` link."""
@@ -1484,41 +1586,10 @@ class StateStore:
 
     def agent_runs(self, *, limit: int = 50) -> list[AgentRunRecord]:
         with self._lock:
-            cursor = self._db.execute(
+            rows = self._db.execute(
                 "SELECT * FROM agent_runs ORDER BY run_id DESC LIMIT ?", (limit,)
-            )
-            has_decision_turn = any(
-                column[0] == "decision_turn_json" for column in cursor.description or ()
-            )
-            rows = cursor.fetchall()
-        return [
-            AgentRunRecord(
-                run_id=row["run_id"],
-                lane=cast(Literal[1, 2], int(row["lane"])),
-                role=row["role"],
-                symbols=_decode_strings(row["symbols_json"]),
-                prompt=row["prompt"],
-                tool_calls_json=row["tool_calls_json"],
-                accepted_count=row["accepted_count"],
-                rejected_errors=_decode_strings(row["rejected_json"]),
-                num_turns=row["num_turns"],
-                credits=row["credits"],
-                duration_s=row["duration_s"],
-                timed_out=bool(row["timed_out"]),
-                started_at=_dt(row["started_us"]),
-                completed=bool(row["completed"]),
-                model=row["model"],
-                system_prompt_sha256=row["system_prompt_sha256"],
-                tools_sha256=row["tools_sha256"],
-                sdk_version=row["sdk_version"],
-                decision_turn=(
-                    DecisionTurn.model_validate_json(row["decision_turn_json"])
-                    if has_decision_turn and row["decision_turn_json"] is not None
-                    else None
-                ),
-            )
-            for row in rows
-        ]
+            ).fetchall()
+        return [_row_to_agent_run(row) for row in rows]
 
     def start_runtime(self, instance_id: str, at: datetime) -> None:
         with self._transaction() as db:
@@ -1850,6 +1921,34 @@ def _row_to_trigger(row: sqlite3.Row) -> PendingTrigger:
         symbol=row["symbol"],
         ts=_dt(row["ts_us"]),
         details=details,
+    )
+
+
+def _row_to_agent_run(row: sqlite3.Row) -> AgentRunRecord:
+    columns = row.keys()
+    decision = row["decision_turn_json"] if "decision_turn_json" in columns else None
+    return AgentRunRecord(
+        run_id=row["run_id"],
+        lane=cast(Literal[1, 2], int(row["lane"])),
+        role=row["role"],
+        symbols=_decode_strings(row["symbols_json"]),
+        prompt=row["prompt"],
+        tool_calls_json=row["tool_calls_json"],
+        accepted_count=row["accepted_count"],
+        rejected_errors=_decode_strings(row["rejected_json"]),
+        num_turns=row["num_turns"],
+        credits=row["credits"],
+        duration_s=row["duration_s"],
+        timed_out=bool(row["timed_out"]),
+        started_at=_dt(row["started_us"]),
+        completed=bool(row["completed"]) if "completed" in columns else True,
+        model=row["model"] if "model" in columns else None,
+        system_prompt_sha256=row["system_prompt_sha256"]
+        if "system_prompt_sha256" in columns
+        else None,
+        tools_sha256=row["tools_sha256"] if "tools_sha256" in columns else None,
+        sdk_version=row["sdk_version"] if "sdk_version" in columns else None,
+        decision_turn=DecisionTurn.model_validate_json(decision) if decision is not None else None,
     )
 
 

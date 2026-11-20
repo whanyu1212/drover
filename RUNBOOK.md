@@ -164,14 +164,20 @@ restarts, or it would also clear a new halt.
 1. **Wait for the close to be processed:** the log shows `completed session_close housekeeping`.
 2. **Compare with the broker.** Check that the positions and cash in the moomoo app match the
    dashboard, and that no orders are still working.
-3. **Read the session report.** It includes net return against SPY, drawdown, fills,
-   slippage, alerts and agent credits.
+3. **Read the session acceptance report.** Pass the New York trading date explicitly.
+   The report shows account and quote receipt gaps, plan buys near stale data, restarts,
+   pre-close review and closing state. It includes the day's return against SPY when a
+   closing attribution report was saved.
 
    ```bash
-   sqlite3 -readonly data/drover.db \
-     "SELECT report_json FROM session_reports ORDER BY session_date DESC LIMIT 1" \
-     | python3 -m json.tool
+   uv run python scripts/session_acceptance.py --db data/drover.db \
+     --session-date YYYY-MM-DD --config data/session.json
    ```
+
+   Use the configuration from the session under review. Without `--config`, the report
+   uses the default freshness limits and leaves remaining credits unspecified. Recorded
+   order creation times provide an estimate for checking freshness at submission.
+   Keep the broker comparison and drill results with the report.
 
 4. **Stop the core** with Ctrl-C, then stop the dashboard.
 5. **Back up the database** again, as in step 3 of the pre-session checks.
