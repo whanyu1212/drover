@@ -87,47 +87,16 @@ async def test_parses_cash() -> None:
     assert (cash.cash, cash.buying_power, cash.total_assets) == (1e6, 2e6, 1e6)
 
 
-async def test_parses_live_position_fields() -> None:
-    """Field names are the ones moomoo returned for the first held position (19 Nov 2026).
+async def test_parses_live_positions() -> None:
+    """A closed position stays in the reply with zero quantity, cost and value."""
+    broker, _ = await _verified_broker({"sim_trade_position_list": [payloads.POSITIONS]})
 
-    Only the names were captured; the values here are illustrative.
-    """
-    item = {
-        "buy_avg_price": "541.64",
-        "cost_price": "541.64",
-        "cur_price": "542.10",
-        "market": 100,
-        "mv": "39573.3",
-        "profit": "33.58",
-        "profit_ratio": "0.0008",
-        "pstn_id": "1",
-        "pstn_type": 0,
-        "qty": "73",
-        "qty_avbl": "73",
-        "realized_profit": "0",
-        "stock_name": "Advanced Micro Devices",
-        "symbol": "AMD",
-        "today_buy_avg_price": "541.64",
-        "today_buy_qty": "73",
-        "today_buy_turnover": "39539.72",
-        "today_profit": "33.58",
-        "today_sell_avg_price": "0",
-        "today_sell_qty": "0",
-        "today_sell_turnover": "0",
-        "today_turnover": "39539.72",
-        "unrealized_profit": "33.58",
-    }
-    reply = {"ret_code": 0, "data": {"positions": [item]}}
-    broker, _ = await _verified_broker({"sim_trade_position_list": [reply]})
+    positions = await broker.get_positions()
 
-    [position] = await broker.get_positions()
-
-    assert (position.symbol, position.qty, position.avg_cost, position.market_value) == (
-        "US.AMD",
-        73,
-        541.64,
-        39573.3,
-    )
+    assert [(p.symbol, p.qty, p.avg_cost, p.market_value) for p in positions] == [
+        ("US.MPWR", 0, 0.0, 0.0),
+        ("US.PDD", 230, 86.36, 19780.0),
+    ]
 
 
 async def test_unobserved_position_shape_names_keys() -> None:
