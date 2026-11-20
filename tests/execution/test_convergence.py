@@ -915,9 +915,11 @@ async def test_freshness_uses_current_clock(
     assert store.orders(open_only=True) == []
 
 
-async def test_stale_inputs_still_place_exits(
+@pytest.mark.parametrize("account_issue", ["stale", "position_gap"])
+async def test_degraded_account_allows_exits(
     env: tuple[FakeBroker, StateStore, RiskEngine, OrderExecutor, Lane0Runner],
     clock: Clock,
+    account_issue: str,
 ) -> None:
     broker, store, risk, executor, _ = env
     risk.evaluate_plan(_target("US.NVDA"), tradable_symbols={"US.NVDA"}, at=clock.now)
@@ -925,7 +927,16 @@ async def test_stale_inputs_still_place_exits(
     assert placed.order_id is not None
     broker.fill(placed.order_id, 1000, 100.0)
     await _poller(broker, store, clock).poll_account()
-    clock.now += timedelta(minutes=5)
+    if account_issue == "stale":
+        clock.now += timedelta(minutes=5)
+    else:
+        cash = await broker.get_cash()
+        store.publish_account(
+            [],
+            await broker.get_positions(),
+            cash.model_copy(update={"market_value": cash.market_value + 30_400}),
+            at=clock.now,
+        )
     risk.evaluate_plan(
         PlanUpdate(
             symbol="US.NVDA",
@@ -1808,3 +1819,40 @@ async def test_arrival_backfill_waits_for_order(tmp_path: Path, clock: Clock) ->
 
     [order] = [o for o in store.orders() if o.ref == "plan-1:1"]
     assert order.arrival_price == 100.0
+
+
+async def test_lagging_positions_pause_buys(
+    env: tuple[FakeBroker, StateStore, RiskEngine, OrderExecutor, Lane0Runner],
+    clock: Clock,
+) -> None:
+    broker, store, risk, executor, _ = env
+    risk.evaluate_plan(_target(weight=0.0304), tradable_symbols={"US.NVDA"}, at=clock.now)
+    [placed], _ = await executor.converge(at=clock.now)
+    assert placed.order_id is not None
+    broker.fill(placed.order_id, 304, 100)
+
+    clock.now += timedelta(seconds=1)
+    orders = await broker.list_orders(clock.now - timedelta(minutes=1))
+    store.publish_account(orders, [], await broker.get_cash(), at=clock.now)
+    state, _ = risk.update_risk_mode(at=clock.now)
+    assert state.mode is PortfolioRiskMode.NORMAL
+
+    actions, _ = await executor.converge(at=clock.now, risk_mode=state.mode)
+    assert not actions
+    decision = risk.evaluate_plan(
+        _target("US.AAPL", stop_price=196.0), tradable_symbols={"US.AAPL"}, at=clock.now
+    )
+    assert decision.rejection_reason is not None
+    assert "broker market value exceeds reported positions" in decision.rejection_reason
+
+    await _poller(broker, store, clock).poll_account()
+    actions, _ = await executor.converge(at=clock.now, risk_mode=state.mode)
+    assert not actions
+    assert len(await broker.list_orders(clock.now - timedelta(minutes=1))) == 1
+
+    decision = risk.evaluate_plan(
+        _target("US.AAPL", stop_price=196.0), tradable_symbols={"US.AAPL"}, at=clock.now
+    )
+    assert decision.plan is not None
+    [new_buy], _ = await executor.converge(at=clock.now, risk_mode=state.mode)
+    assert new_buy.kind is ActionKind.PLACED and new_buy.symbol == "US.AAPL"

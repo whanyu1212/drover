@@ -1410,7 +1410,9 @@ class DroverCore:
         try:
             halted_at = self._clock()
             await _finish_in_thread(
-                lambda: self._risk.update_risk_mode(at=halted_at, force_halt=True),
+                lambda: self._risk.update_risk_mode(
+                    at=halted_at, force_halt=True, forced_reason="broker_auth_failure"
+                ),
                 required=True,
             )
         except asyncio.CancelledError as cancelled:

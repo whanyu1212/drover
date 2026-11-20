@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Self
 
+from drover.core.models import RiskInputs
 from drover.core.store import StateStore
 from drover.risk.config import RiskConfig
 
@@ -33,6 +34,24 @@ class InputFreshness:
     account_updated_at: datetime | None
     max_quote_age_s: float
     max_account_age_s: float
+    unreported_market_value: float = 0.0
+
+    @classmethod
+    def from_inputs(cls, inputs: RiskInputs, config: RiskConfig, *, at: datetime) -> Self:
+        """Assess ages and missing exposure from the same snapshot used to size risk."""
+        broker_mv = inputs.cash.market_value if inputs.cash is not None else 0.0
+        gap = broker_mv - sum(position.market_value for position in inputs.positions)
+        # Broker marks from separate calls can differ slightly. Allow 5 bps of broker
+        # market value (at least $1) for that drift before treating exposure as unreported.
+        unreported = gap if gap > max(1.0, broker_mv * 0.0005) else 0.0
+        return cls(
+            at=at,
+            quote_received_at=inputs.quote_receipts,
+            account_updated_at=inputs.account_received_at,
+            max_quote_age_s=config.max_quote_age_s,
+            max_account_age_s=config.max_account_age_s,
+            unreported_market_value=unreported,
+        )
 
     @classmethod
     def from_store(cls, store: StateStore, config: RiskConfig, *, at: datetime) -> Self:
@@ -49,7 +68,13 @@ class InputFreshness:
         """Why the whole portfolio is degraded, or None when the account is fresh."""
         if self.account_updated_at is None:
             return "account has not been refreshed"
-        return _age_problem("account", self.at, self.account_updated_at, self.max_account_age_s)
+        age = _age_problem("account", self.at, self.account_updated_at, self.max_account_age_s)
+        if age is None and self.unreported_market_value > 0:
+            return (
+                "broker market value exceeds reported positions by "
+                f"{self.unreported_market_value:,.2f}; waiting for reconciliation"
+            )
+        return age
 
     def quote_stale_reason(self, symbol: str) -> str | None:
         received = self.quote_received_at.get(symbol)

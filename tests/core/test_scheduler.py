@@ -36,6 +36,7 @@ from drover.core.models import (
     PortfolioRiskMode,
     Quote,
     RiskStateSnapshot,
+    RiskTransition,
     ScreenedStock,
     SectorMover,
     TriggerType,
@@ -1375,12 +1376,14 @@ async def test_news_auth_failure_waits_for_lane0_risk_write(
     await core.startup()
     save_risk_state = store.save_risk_state
 
-    def hold_risk_write(state: RiskStateSnapshot) -> None:
+    def hold_risk_write(
+        state: RiskStateSnapshot, *, transition: RiskTransition | None = None
+    ) -> None:
         if state.mode is PortfolioRiskMode.NORMAL and not release_risk_write.is_set():
             # The worker has already read the old mode and calculated its next snapshot.
             loop.call_soon_threadsafe(risk_write_started.set)
             assert release_risk_write.wait(timeout=5.0)
-        save_risk_state(state)
+        save_risk_state(state, transition=transition)
 
     async def fail_news(symbol: str, limit: int = 5) -> list[NewsDigestItem]:
         news_started.set()
@@ -1465,14 +1468,14 @@ async def test_cancelled_news_auth_still_halts(
         news_failed.set()
         raise auth_error
 
-    def hold_halt(state: RiskStateSnapshot) -> None:
+    def hold_halt(state: RiskStateSnapshot, *, transition: RiskTransition | None = None) -> None:
         if state.mode is PortfolioRiskMode.HALTED:
             fail_first_write = phase == "failing-halt" and not release_halt.is_set()
             loop.call_soon_threadsafe(halt_started.set)
             assert release_halt.wait(timeout=5.0)
             if fail_first_write:
                 raise halt_error
-        save_risk_state(state)
+        save_risk_state(state, transition=transition)
 
     broker.get_news = fail_news  # type: ignore[method-assign]
     store.save_risk_state = hold_halt  # type: ignore[method-assign]
@@ -1529,10 +1532,10 @@ async def test_failed_news_halt_keeps_auth_error(tmp_path: Path) -> None:
     async def fail_news(symbol: str, limit: int = 5) -> list[NewsDigestItem]:
         raise auth_error
 
-    def fail_halt(state: RiskStateSnapshot) -> None:
+    def fail_halt(state: RiskStateSnapshot, *, transition: RiskTransition | None = None) -> None:
         if state.mode is PortfolioRiskMode.HALTED:
             raise halt_error
-        save_risk_state(state)
+        save_risk_state(state, transition=transition)
 
     broker.get_news = fail_news  # type: ignore[method-assign]
     store.save_risk_state = fail_halt  # type: ignore[method-assign]
@@ -1566,6 +1569,10 @@ async def test_core_run_persists_halt_on_auth_error(tmp_path: Path) -> None:
 
     state = store.risk_state()
     assert state is not None and state.mode is PortfolioRiskMode.HALTED
+    transitions = store.risk_transitions(clock.now, clock.now + timedelta(seconds=1))
+    assert [t.reason for t in transitions if t.mode is PortfolioRiskMode.HALTED] == [
+        "broker_auth_failure",
+    ]
 
 
 async def test_retires_off_watchlist_and_drops_preclose_flat_routine_without_llm(
@@ -3003,13 +3010,13 @@ async def test_pending_cancel_auth_still_halts(tmp_path: Path, queued: bool) -> 
         # Queue the blocker before the auth handler submits its halt to the same executor.
         executor.submit(hold_worker)
 
-    def blocked_halt(state: RiskStateSnapshot) -> None:
+    def blocked_halt(state: RiskStateSnapshot, *, transition: RiskTransition | None = None) -> None:
         if state.mode is not PortfolioRiskMode.HALTED:
-            save_risk_state(state)
+            save_risk_state(state, transition=transition)
             return
         if not queued:
             hold_worker()
-        save_risk_state(state)
+        save_risk_state(state, transition=transition)
         halt_committed.set()
 
     store.save_risk_state = blocked_halt  # type: ignore[method-assign]
@@ -3052,10 +3059,10 @@ async def test_failed_halt_write_keeps_auth_error(tmp_path: Path) -> None:
     )
     save_risk_state = store.save_risk_state
 
-    def failing_halt(state: RiskStateSnapshot) -> None:
+    def failing_halt(state: RiskStateSnapshot, *, transition: RiskTransition | None = None) -> None:
         if state.mode is PortfolioRiskMode.HALTED:
             raise sqlite3.OperationalError("database is locked")
-        save_risk_state(state)
+        save_risk_state(state, transition=transition)
 
     store.save_risk_state = failing_halt  # type: ignore[method-assign]
 

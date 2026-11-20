@@ -6,6 +6,7 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from enum import StrEnum
+from typing import Literal
 from zoneinfo import ZoneInfo
 
 from drover.core import market_calendar
@@ -18,7 +19,10 @@ from drover.core.models import (
     PortfolioRiskMode,
     Position,
     Quote,
+    RiskInputs,
     RiskStateSnapshot,
+    RiskTransition,
+    RiskTransitionReason,
     SymbolPlan,
     TriggerType,
     Urgency,
@@ -56,12 +60,16 @@ def mark_equity(
     positions: Sequence[Position],
     quotes: Mapping[str, Quote],
 ) -> float:
-    """Mark positions to live quotes while preserving broker cash/margin balances."""
-    live_mv = sum(
-        p.qty * quotes[p.symbol].last_price if p.symbol in quotes else p.market_value
+    """Adjust broker equity for price changes on positions we can independently mark.
+
+    Balance and position replies can straddle a fill. Replace only the broker marks for
+    positions actually returned, so an unobserved quantity cannot disappear from equity.
+    """
+    return cash.total_assets + sum(
+        p.qty * quotes[p.symbol].last_price - p.market_value
         for p in positions
+        if p.symbol in quotes
     )
-    return cash.total_assets - cash.market_value + live_mv
 
 
 class RiskEngine:
@@ -83,24 +91,30 @@ class RiskEngine:
         return path is not None and path.exists()
 
     def update_risk_mode(
-        self, *, at: datetime, force_halt: bool = False
+        self,
+        *,
+        at: datetime,
+        force_halt: bool = False,
+        forced_reason: Literal["forced_halt", "broker_auth_failure"] = "forced_halt",
     ) -> tuple[RiskStateSnapshot, PendingTrigger | None]:
-        """Step the `NORMAL -> DEFENSIVE -> HALTED` state machine and persist it."""
+        """Step the NORMAL, DEFENSIVE and HALTED state machine and persist it."""
         with self._mode_lock:
-            return self._step_risk_mode(at=at, force_halt=force_halt)
+            return self._step_risk_mode(at=at, forced_reason=forced_reason if force_halt else None)
 
     def _step_risk_mode(
-        self, *, at: datetime, force_halt: bool
+        self, *, at: datetime, forced_reason: RiskTransitionReason | None
     ) -> tuple[RiskStateSnapshot, PendingTrigger | None]:
-        cash = self._store.cash()
+        inputs = self._store.risk_inputs()
+        cash = inputs.cash
         if cash is None:
             raise RuntimeError("cannot evaluate risk mode before cash is loaded into StateStore")
-        quotes = {q.symbol: q for q in self._store.quotes()}
-        positions = self._store.positions()
+        quotes = {q.symbol: q for q in inputs.quotes}
+        positions = inputs.positions
         equity = mark_equity(cash, positions, quotes)
         prior = self._store.risk_state()
+        rollover = prior is not None and _new_ny_session(prior.updated_at, at)
 
-        if prior is None or _new_ny_session(prior.updated_at, at):
+        if prior is None or rollover:
             day_start = _day_start_equity(cash, positions, quotes, equity, at)
             peak = max(day_start, equity)
             base_mode = PortfolioRiskMode.NORMAL
@@ -109,7 +123,9 @@ class RiskEngine:
             peak = max(prior.session_peak_equity, equity)
             base_mode = prior.mode
 
-        computed = self._target_mode(equity, day_start=day_start, peak=peak, force_halt=force_halt)
+        computed, cause = self._target_mode(
+            equity, day_start=day_start, peak=peak, forced_reason=forced_reason
+        )
         next_mode = computed if _MODE_RANK[computed] > _MODE_RANK[base_mode] else base_mode
         halted_at = None
         if next_mode is PortfolioRiskMode.HALTED:
@@ -129,7 +145,13 @@ class RiskEngine:
             updated_at=updated_at,
             halted_at=halted_at,
         )
-        self._store.save_risk_state(snapshot)
+        reason = cause if next_mode is not base_mode else None
+        if reason is None:
+            if prior is None:
+                reason = "initial"
+            elif rollover:
+                reason = "session_rollover"
+        self._save_mode(snapshot, inputs, equity, prior, reason)
 
         trigger: PendingTrigger | None = None
         if base_mode is PortfolioRiskMode.NORMAL and next_mode is PortfolioRiskMode.DEFENSIVE:
@@ -146,24 +168,57 @@ class RiskEngine:
                 "entered DEFENSIVE risk mode (day %.2f%%, dd %.2f%%)", day_ret * 100, dd * 100
             )
         elif base_mode is not PortfolioRiskMode.HALTED and next_mode is PortfolioRiskMode.HALTED:
-            logger.error("entered HALTED risk mode at equity %.2f", equity)
+            logger.error("entered HALTED risk mode (%s) at equity %.2f", reason, equity)
         return snapshot, trigger
 
-    def reset_risk_mode(self, *, at: datetime) -> RiskStateSnapshot:
-        """Owner reset back to `NORMAL`, anchored to current live equity."""
-        cash = self._store.cash()
-        if cash is None:
-            raise RuntimeError("cannot reset risk mode before cash is loaded into StateStore")
-        quotes = {q.symbol: q for q in self._store.quotes()}
-        equity = mark_equity(cash, self._store.positions(), quotes)
-        snapshot = RiskStateSnapshot(
-            mode=PortfolioRiskMode.NORMAL,
-            day_start_equity=equity,
-            session_peak_equity=equity,
-            updated_at=at,
+    def _save_mode(
+        self,
+        state: RiskStateSnapshot,
+        inputs: RiskInputs,
+        equity: float,
+        prior: RiskStateSnapshot | None,
+        reason: RiskTransitionReason | None,
+    ) -> None:
+        if reason is None:
+            self._store.save_risk_state(state)
+            return
+        cash = inputs.cash
+        assert cash is not None
+        held_receipts = [inputs.quote_receipts.get(p.symbol) for p in inputs.positions if p.qty]
+        transition = RiskTransition(
+            at=state.updated_at,
+            previous_mode=prior.mode if prior is not None else None,
+            mode=state.mode,
+            reason=reason,
+            equity=equity,
+            day_start_equity=state.day_start_equity,
+            session_peak_equity=state.session_peak_equity,
+            broker_equity=cash.total_assets,
+            broker_market_value=cash.market_value,
+            position_market_value=sum(p.market_value for p in inputs.positions),
+            account_received_at=inputs.account_received_at,
+            cash_received_at=inputs.cash_received_at,
+            oldest_held_quote_at=min((t for t in held_receipts if t is not None), default=None),
+            missing_held_quotes=held_receipts.count(None),
         )
+        self._store.save_risk_state(state, transition=transition)
+
+    def reset_risk_mode(self, *, at: datetime) -> RiskStateSnapshot:
+        """Owner reset back to NORMAL, anchored to current live equity."""
         with self._mode_lock:
-            self._store.save_risk_state(snapshot)
+            inputs = self._store.risk_inputs()
+            cash = inputs.cash
+            if cash is None:
+                raise RuntimeError("cannot reset risk mode before cash is loaded into StateStore")
+            quotes = {q.symbol: q for q in inputs.quotes}
+            equity = mark_equity(cash, inputs.positions, quotes)
+            snapshot = RiskStateSnapshot(
+                mode=PortfolioRiskMode.NORMAL,
+                day_start_equity=equity,
+                session_peak_equity=equity,
+                updated_at=at,
+            )
+            self._save_mode(snapshot, inputs, equity, self._store.risk_state(), "owner_reset")
         return snapshot
 
     def evaluate_plan(
@@ -182,12 +237,13 @@ class RiskEngine:
         """
         if update.symbol not in tradable_symbols:
             return _reject(f"{update.symbol} is not on the active watchlist or holdings")
-        cash = self._store.cash()
+        inputs = self._store.risk_inputs()
+        cash = inputs.cash
         if cash is None:
             return _reject("account cash is not loaded")
 
-        quotes = {q.symbol: q for q in self._store.quotes()}
-        positions = self._store.positions()
+        quotes = {q.symbol: q for q in inputs.quotes}
+        positions = inputs.positions
         equity = mark_equity(cash, positions, quotes)
         if equity <= 0:
             return _reject(f"non-positive portfolio equity {equity:.2f}")
@@ -243,7 +299,7 @@ class RiskEngine:
             held=held,
             quote=quote,
             current_weight=current_weight,
-            at=at,
+            freshness=InputFreshness.from_inputs(inputs, self._config, at=at),
             bypass_min_hold=bypass_min_hold,
             originating_run_id=originating_run_id,
         )
@@ -289,10 +345,11 @@ class RiskEngine:
         held: Position | None,
         quote: Quote | None,
         current_weight: float,
-        at: datetime,
+        freshness: InputFreshness,
         bypass_min_hold: bool,
         originating_run_id: int | None,
     ) -> PlanEvaluation:
+        at = freshness.at
         assert update.target_weight is not None and update.stop_price is not None
         if quote is None or quote.last_price <= 0:
             return _reject(f"missing live quote for {update.symbol}")
@@ -304,10 +361,11 @@ class RiskEngine:
             return _reject(
                 f"DEFENSIVE blocks increasing {update.symbol} above {current_weight:.3f}"
             )
-        if update.target_weight > current_weight:
-            freshness = InputFreshness.from_store(self._store, self._config, at=at)
-            if (block := freshness.risk_increase_block(update.symbol)) is not None:
-                return _reject(block)
+        if (
+            update.target_weight > current_weight
+            and (block := freshness.risk_increase_block(update.symbol)) is not None
+        ):
+            return _reject(block)
 
         adjustments: list[str] = []
         approved_weight = self._clamp_weight(
@@ -426,20 +484,26 @@ class RiskEngine:
         return None
 
     def _target_mode(
-        self, equity: float, *, day_start: float, peak: float, force_halt: bool
-    ) -> PortfolioRiskMode:
-        if force_halt or self.kill_switch_tripped():
-            return PortfolioRiskMode.HALTED
+        self,
+        equity: float,
+        *,
+        day_start: float,
+        peak: float,
+        forced_reason: RiskTransitionReason | None,
+    ) -> tuple[PortfolioRiskMode, RiskTransitionReason | None]:
+        if forced_reason is not None:
+            return PortfolioRiskMode.HALTED, forced_reason
+        if self.kill_switch_tripped():
+            return PortfolioRiskMode.HALTED, "kill_switch"
         day_loss = (day_start - equity) / day_start if day_start > 0 else 0.0
         drawdown = (peak - equity) / peak if peak > 0 else 0.0
         if day_loss >= self._config.halted_day_loss_pct:
-            return PortfolioRiskMode.HALTED
-        if (
-            day_loss >= self._config.defensive_day_loss_pct
-            or drawdown >= self._config.defensive_drawdown_pct
-        ):
-            return PortfolioRiskMode.DEFENSIVE
-        return PortfolioRiskMode.NORMAL
+            return PortfolioRiskMode.HALTED, "day_loss_limit"
+        if day_loss >= self._config.defensive_day_loss_pct:
+            return PortfolioRiskMode.DEFENSIVE, "day_loss_limit"
+        if drawdown >= self._config.defensive_drawdown_pct:
+            return PortfolioRiskMode.DEFENSIVE, "drawdown_limit"
+        return PortfolioRiskMode.NORMAL, None
 
 
 def _day_start_equity(
@@ -458,8 +522,9 @@ def _day_start_equity(
     session = market_calendar.session_at(at)
     if session is None or not session.open <= at < session.close:
         return equity
-    prior_mv = sum(_prior_close_value(p, quotes.get(p.symbol), session.day) for p in positions)
-    return cash.total_assets - cash.market_value + prior_mv
+    return cash.total_assets + sum(
+        _prior_close_value(p, quotes.get(p.symbol), session.day) - p.market_value for p in positions
+    )
 
 
 def _prior_close_value(position: Position, quote: Quote | None, day: date) -> float:

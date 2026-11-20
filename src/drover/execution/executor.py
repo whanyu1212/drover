@@ -209,16 +209,17 @@ class OrderExecutor:
     ) -> tuple[list[OrderAction], list[Fill]]:
         """Step working orders and submit new limit orders toward active `SymbolPlan`s."""
         plans = await asyncio.to_thread(self._store.plans)
-        cash = await asyncio.to_thread(self._store.cash)
+        inputs = await asyncio.to_thread(self._store.risk_inputs)
+        cash = inputs.cash
         if cash is None:
             return [], []
-        positions = {p.symbol: p for p in await asyncio.to_thread(self._store.positions)}
+        positions = {p.symbol: p for p in inputs.positions}
         await self._resolve_exit_alerts(plans, positions, at=at)
         await self._backfill_unknown_arrivals(at=at)
         if not plans:
             return [], []
 
-        quotes = {q.symbol: q for q in await asyncio.to_thread(self._store.quotes)}
+        quotes = {q.symbol: q for q in inputs.quotes}
         equity = mark_equity(cash, list(positions.values()), quotes)
         open_orders = await asyncio.to_thread(self._store.orders, open_only=True)
         # Sells are priced only from fresh quotes; fetch any stale ones in one call up front.
@@ -283,7 +284,7 @@ class OrderExecutor:
         if any(not _matches_plan_id(order, plan.plan_id) for order in sym_open):
             return actions, fills
 
-        delta, quote = await self._compute_share_delta(plan)
+        delta, quote, sizing_block = await self._compute_share_delta(plan)
         if delta < 0 and (stale := await self._sell_quote_block(plan.symbol)) is not None:
             # A working buy now opposes the plan and rests on stale inputs: cancel it first.
             c_act, c_fills = await self._cancel_orders(
@@ -297,7 +298,8 @@ class OrderExecutor:
             return actions, fills
 
         sym_open = await self._open_orders_for(plan.symbol)
-        if (buy_block := await self._buy_block(delta, plan.symbol, risk_mode)) is not None:
+        buy_block = await self._buy_block(delta, plan.symbol, risk_mode, sizing_block)
+        if buy_block is not None:
             if buy_block.startswith(STALE_INPUTS_PREFIX):
                 log.stale_blocked[plan.symbol] = buy_block
             c_act, c_fills = await self._cancel_orders(
@@ -337,14 +339,19 @@ class OrderExecutor:
             fills.extend(w_fills)
             if await self._open_orders_for(plan.symbol):
                 return actions, fills
-            delta, _ = await self._compute_share_delta(plan)
+            delta, _, sizing_block = await self._compute_share_delta(plan)
             if delta == 0:
                 return actions, fills
             side = OrderSide.BUY if delta > 0 else OrderSide.SELL
             all_orders = await asyncio.to_thread(self._store.orders)
 
         placed = await self._try_place(
-            plan=plan, side=side, qty=abs(delta), all_orders=all_orders, at=at
+            plan=plan,
+            side=side,
+            qty=abs(delta),
+            all_orders=all_orders,
+            at=at,
+            sizing_block=sizing_block,
         )
         if placed is not None:
             if placed.kind is ActionKind.SKIPPED_STALE:
@@ -413,18 +420,19 @@ class OrderExecutor:
                 self._store.resolve_events, ActionKind.EXIT_BLOCKED.value, done, at=at
             )
 
-    async def _buy_block(self, delta: int, symbol: str, risk_mode: PortfolioRiskMode) -> str | None:
+    async def _buy_block(
+        self, delta: int, symbol: str, risk_mode: PortfolioRiskMode, sizing_block: str | None
+    ) -> str | None:
         if delta <= 0:
             return None
         if risk_mode is not PortfolioRiskMode.NORMAL:
             return f"{risk_mode} blocks open buy orders"
-        return await self._stale_block(symbol)
+        return sizing_block or await self._stale_block(symbol)
 
     async def _stale_block(self, symbol: str) -> str | None:
         """Why buying `symbol` is blocked by stale inputs as of now, or None."""
-        freshness = await asyncio.to_thread(
-            InputFreshness.from_store, self._store, self._config, at=self._clock()
-        )
+        inputs = await asyncio.to_thread(self._store.risk_inputs)
+        freshness = InputFreshness.from_inputs(inputs, self._config, at=self._clock())
         return freshness.risk_increase_block(symbol)
 
     async def _sell_quote_block(self, symbol: str) -> str | None:
@@ -489,24 +497,26 @@ class OrderExecutor:
         open_orders = await asyncio.to_thread(self._store.orders, open_only=True)
         return [o for o in open_orders if o.symbol == symbol]
 
-    async def _compute_share_delta(self, plan: SymbolPlan) -> tuple[int, Quote | None]:
-        cash = await asyncio.to_thread(self._store.cash)
-        quotes = {q.symbol: q for q in await asyncio.to_thread(self._store.quotes)}
+    async def _compute_share_delta(self, plan: SymbolPlan) -> tuple[int, Quote | None, str | None]:
+        inputs = await asyncio.to_thread(self._store.risk_inputs)
+        cash = inputs.cash
+        quotes = {q.symbol: q for q in inputs.quotes}
         quote = quotes.get(plan.symbol)
         if quote is not None and quote.last_price <= 0:
             quote = None
         if cash is None or plan.approved_weight is None:
-            return 0, quote
-        positions = {p.symbol: p for p in await asyncio.to_thread(self._store.positions)}
-        held = positions.get(plan.symbol)
+            return 0, quote, None
+        held = next((p for p in inputs.positions if p.symbol == plan.symbol), None)
         held_qty = held.qty if held is not None else 0
         if plan.stance is PlanStance.EXIT or plan.approved_weight <= 0:
             # Selling everything needs no price to size, so a missing quote cannot hide an exit.
-            return -held_qty, quote
+            return -held_qty, quote, None
         if quote is None:
-            return 0, None
-        equity = mark_equity(cash, list(positions.values()), quotes)
-        return math.floor((plan.approved_weight * equity) / quote.last_price) - held_qty, quote
+            return 0, None, None
+        equity = mark_equity(cash, inputs.positions, quotes)
+        delta = math.floor((plan.approved_weight * equity) / quote.last_price) - held_qty
+        freshness = InputFreshness.from_inputs(inputs, self._config, at=self._clock())
+        return delta, quote, freshness.risk_increase_block(plan.symbol) if delta > 0 else None
 
     async def _try_place(
         self,
@@ -516,6 +526,7 @@ class OrderExecutor:
         qty: int,
         all_orders: list[Order],
         at: datetime,
+        sizing_block: str | None,
     ) -> OrderAction | None:
         used, counted = await self._attempt_counts(plan.plan_id, all_orders)
         exiting = plan.stance is PlanStance.EXIT
@@ -529,7 +540,7 @@ class OrderExecutor:
         # Recheck freshness now, after any cancels and reconciles earlier in this pass, and
         # price from the quote read right after it rather than one read before those awaits.
         stale = (
-            await self._stale_block(plan.symbol)
+            sizing_block or await self._stale_block(plan.symbol)
             if side is OrderSide.BUY
             else await self._sell_quote_block(plan.symbol)
         )
