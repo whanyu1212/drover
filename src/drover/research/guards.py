@@ -239,9 +239,11 @@ def apply_guard(trips: Sequence[RoundTrip], guard: Guard) -> GuardOutcome:
     """Walk the trips in entry order; a blocked trip does not count toward later decisions.
 
     A carried trip is always admitted, since a guard cannot block an entry made on an earlier day.
+    At equal entry times carried trips go first, so an entry filled at the open is judged
+    against the holdings already there.
     """
     admitted: list[RoundTrip] = []
     blocked: list[RoundTrip] = []
-    for trip in sorted(trips, key=lambda t: t.entry_at):
+    for trip in sorted(trips, key=lambda t: (t.entry_at, not t.carried)):
         (blocked if not trip.carried and guard(admitted, trip) else admitted).append(trip)
     return GuardOutcome(admitted=tuple(admitted), blocked=tuple(blocked))

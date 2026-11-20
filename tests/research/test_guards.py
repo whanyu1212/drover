@@ -337,6 +337,17 @@ def test_outcome_splits_pnl() -> None:
     assert (outcome.pnl, outcome.blocked_pnl) == (-150.0, 10.0)
 
 
+def test_carried_seen_by_entry_at_open() -> None:
+    """An entry filled exactly at the open is judged with the carried holding already held,
+    whatever order the trips arrive in."""
+    trips = [_trip("US.NVDA", 0, 5), _trip("US.AMD", 0, carried=True)]
+
+    outcome = apply_guard(trips, sector_limit(1, SECTORS))
+
+    assert [t.symbol for t in outcome.admitted] == ["US.AMD"]
+    assert [t.symbol for t in outcome.blocked] == ["US.NVDA"]
+
+
 def test_carried_admitted_not_in_pnl() -> None:
     """A guard that blocks everything still admits the carried trip, and the carried trip's
     stop still counts toward the later decision; only today's entries make up the P&L."""
