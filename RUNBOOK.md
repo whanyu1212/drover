@@ -14,6 +14,76 @@ How to run one supervised regular session on a moomoo paper account. Times are N
 
 Early closes (13:00 ET, such as the day after Thanksgiving) move the gate to 12:45 ET.
 
+## Challenge cutover checklist
+
+Use this checklist before the first supervised challenge session. Run the [drills](#drills)
+on the test account and review the dated evidence before switching accounts.
+
+### Sign off on the rehearsal
+
+- [ ] Keep acceptance reports for three complete supervised test-account sessions. Each report
+  covers the regular session from open through close. Keep the startup and close logs, the
+  broker comparison and the commit and configuration used for each run.
+- [ ] Record a controlled restart. Include stop and restart times, the first fresh dashboard
+  snapshot, the broker comparison after recovery, and evidence that no order was submitted
+  twice. Check duplicate references in the acceptance report.
+- [ ] Record a kill-switch drill during regular hours with a small test position. Confirm that
+  the core entered `HALTED`, that working entry orders were cancelled and that the intended
+  exit filled in moomoo. Record any residual position and how it was resolved.
+- [ ] Verify that the pre-close review ran when holdings or working targets needed review.
+  Verify overnight approvals and stops for positions carried forward, then compare closing
+  positions, cash and working orders with moomoo. Investigate stale-input flags and verify
+  that no orders added exposure on stale inputs. Resolve outstanding execution alerts.
+- [ ] Record the date, operator and go/no-go decision. Keep a missing drill, an unexplained
+  order outcome or a broker mismatch open until there is evidence to close it.
+
+Start the challenge after the rehearsal checklist is complete and the operator records a
+go decision. Keep the reports and notes under `data/` and redact account identifiers before
+sharing them.
+
+### Prepare the challenge session
+
+- [ ] Name the operator who will watch the core and the broker through the close. Make sure
+  everyone supervising knows who can halt it and who authorizes a same-day resume.
+- [ ] Finish the test session and stop its core and any other process that uses the same
+  broker login. Confirm the selected challenge **paper** account in moomoo and compare its
+  opening positions, cash and working orders with what you expect.
+- [ ] Use `data/drover-challenge.db` and a separate `data/challenge-session.json`. Keep using the
+  same challenge database on subsequent days and back it up before starting. If the database
+  binding rejects the account, stop and verify the account and file.
+- [ ] Set `kill_switch_path` to `data/KILL-challenge`, set `max_daily_credits` from the rehearsal
+  evidence, and record `reserved_review_credits`. Record the effective freshness, loss and
+  exposure limits and the discovery or fixed-watchlist settings. Check that the designated
+  kill-switch file is absent before startup and that the review reserve fits within the cap.
+
+Use the challenge database, config and kill-switch paths throughout the
+[pre-session checks](#before-the-session). Start before the regular open so you have time
+to reconcile the rebuilt state. Enter the account identifier from moomoo when prompted:
+
+```zsh
+read "CHALLENGE_ACCOUNT_ID?Challenge paper account ID: "
+caffeinate -is uv run --env-file .env python scripts/run_core.py \
+  --account "$CHALLENGE_ACCOUNT_ID" --db data/drover-challenge.db \
+  --config data/challenge-session.json 2>&1 | tee -a "data/core-challenge-$(date +%Y%m%d).log"
+```
+
+Start the dashboard with the challenge database. Check the startup settings in the core log,
+wait for `/readyz` to return 200, and compare the rebuilt state to moomoo before signing off on
+the startup.
+
+### Halt and close
+
+- **Halt.** If reconciliation fails, broker access is lost or a position is unprotected,
+  check moomoo directly. To request a halt, run `touch data/KILL-challenge`. Confirm
+  `HALTED` and verify orders and positions in moomoo. If the core cannot reach the broker,
+  use the broker app to manage remaining exposure. Keep supervision until it is resolved.
+- **Resume.** The designated operator confirms fresh data, broker reconciliation and the
+  intended risk state before following the [same-day reset procedure](#stopping) with the
+  challenge paths. Record the reason for the reset.
+- **Close.** Follow the [close checklist](#after-the-close) with `data/drover-challenge.db` and
+  `data/challenge-session.json`. Keep the acceptance report for that New York date alongside
+  the broker comparison and challenge database backup.
+
 ## Before the session
 
 1. **Choose the database for the account.** Each account has its own file and stays bound to
@@ -56,10 +126,10 @@ Early closes (13:00 ET, such as the day after Thanksgiving) move the gate to 12:
    rm -f data/KILL
    ```
 
-   The 200 is an example: set `max_daily_credits` from the previous session's spend, shown in
-   its session report. When it runs out, agent work stops for the day and the deterministic
-   risk handling continues. That includes the 15:45 pre-close review: on 19 Nov 2026 a budget
-   of 100 ran out at 15:43 and the review was skipped, so leave headroom.
+   The 200 is an example. Set `max_daily_credits` from the previous session's spend, shown in
+   its session report. Routine work stops at the cap minus `reserved_review_credits` (0.5 by
+   default). The portfolio risk and pre-close reviews can use that reserve. When the full
+   cap is exhausted, agent work stops and deterministic risk handling continues.
 
 5. **Check the broker login and the account.** If the refresh token has expired, log in again
    with `uv run python spikes/moomoo_oauth.py login`. Confirm in the moomoo app that the paper
