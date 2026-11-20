@@ -5,20 +5,21 @@ and, for each candidate guard, removes the round trips it would have blocked. Th
 counterfactual over the recorded fills, not a replay: freed cash and different agent decisions
 are ignored. Trips still open at the close are marked at the last quote received by then.
 
-Known limit: a session that starts with a position already held is refused, because its first
-fill in that symbol is a sell that no round trip on the day opened.
+Known limit: a session that starts with a position already held is refused, because round trips
+are built from a flat start. Opening holdings come from the last account observation received
+by the open.
 """
 
 import argparse
 from collections.abc import Mapping, Sequence
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 from pydantic import TypeAdapter, ValidationError
 
 from drover.core import market_calendar
 from drover.core.market_calendar import NEW_YORK, Session
-from drover.core.models import Fill, OrderSide, SessionActivity
+from drover.core.models import SessionActivity
 from drover.core.store import StateStore
 from drover.research.guards import (
     Guard,
@@ -49,11 +50,25 @@ def _candidate_guards(sectors: Mapping[str, str] | None) -> list[tuple[str, Guar
     return guards
 
 
-def _read_session(path: Path, session: Session) -> tuple[SessionActivity, dict[str, float]]:
-    """The session's activity, and each traded symbol's last quote received by the close."""
+def _read_session(
+    path: Path, session: Session
+) -> tuple[SessionActivity, dict[str, float], list[str] | None]:
+    """The session's activity, last quotes by the close, and the symbols held at the open.
+
+    The holdings are None when no account observation was recorded by the open.
+    """
+    # The whole New York date, as the session report reads it: a fill found while the close
+    # cancels orders carries the broker's update time, which can be later than the close.
+    day_start = datetime.combine(session.day, time(0), tzinfo=NEW_YORK)
     store = StateStore(path, read_only=True)
     try:
-        activity = store.session_activity(session.open, session.close)
+        activity = store.session_activity(day_start, day_start + timedelta(days=1))
+        observations = store.account_history(as_of=session.open)
+        held = (
+            sorted(p.symbol for p in observations[-1].positions if p.qty != 0)
+            if observations
+            else None
+        )
         marks: dict[str, float] = {}
         for symbol in {fill.symbol for fill in activity.fills}:
             quotes = [q for q in store.quote_history(symbol) if q.received_at <= session.close]
@@ -61,15 +76,7 @@ def _read_session(path: Path, session: Session) -> tuple[SessionActivity, dict[s
                 marks[symbol] = quotes[-1].quote.last_price
     finally:
         store.close()
-    return activity, marks
-
-
-def _carried_in(fills: Sequence[Fill]) -> list[str]:
-    """Symbols whose first fill of the session is a sell, so a position was held at the open."""
-    first: dict[str, OrderSide] = {}
-    for fill in fills:
-        first.setdefault(fill.symbol, fill.side)
-    return sorted(symbol for symbol, side in first.items() if side is OrderSide.SELL)
+    return activity, marks, held
 
 
 def _ending(trip: RoundTrip) -> str:
@@ -135,13 +142,18 @@ def main() -> None:
     if session is None:
         parser.exit(1, f"{args.session_date} is not a trading session\n")
 
-    activity, marks = _read_session(args.db, session)
-    carried = _carried_in(activity.fills)
-    if carried:
+    activity, marks, held = _read_session(args.db, session)
+    if held is None:
         parser.exit(
             1,
-            f"{args.session_date}: positions held before the first fill in "
-            f"{', '.join(carried)}; sessions that start with a holding are not supported\n",
+            f"{args.session_date}: no account observation was recorded by the open, so a flat "
+            "start cannot be confirmed\n",
+        )
+    if held:
+        parser.exit(
+            1,
+            f"{args.session_date}: positions held at the open in {', '.join(held)}; sessions "
+            "that start with a holding are not supported\n",
         )
     try:
         trips = build_round_trips(activity.fills, activity.plan_revisions, marks)
