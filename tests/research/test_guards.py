@@ -3,7 +3,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from drover.core.models import Fill, OrderSide, PlanStance, SymbolPlan, Urgency
+from drover.core.models import Fill, OrderSide, PlanStance, Position, SymbolPlan, Urgency
 from drover.research.guards import (
     Guard,
     RoundTrip,
@@ -53,7 +53,12 @@ def _plan(plan_id: int, reason: str) -> SymbolPlan:
 
 
 def _trip(
-    symbol: str, entry: float, exit_: float | None = None, *, stopped: bool = False
+    symbol: str,
+    entry: float,
+    exit_: float | None = None,
+    *,
+    stopped: bool = False,
+    carried: bool = False,
 ) -> RoundTrip:
     return RoundTrip(
         symbol=symbol,
@@ -62,7 +67,12 @@ def _trip(
         qty=10,
         pnl=-1.0,
         stopped=stopped,
+        carried=carried,
     )
+
+
+def _held(symbol: str, qty: int, avg_cost: float) -> Position:
+    return Position(symbol=symbol, qty=qty, avg_cost=avg_cost, market_value=0.0)
 
 
 def _blocked(guard: Guard, admitted: list[RoundTrip], entry: float, symbol: str = "US.X") -> bool:
@@ -160,6 +170,61 @@ def test_bad_closing_ref_raises() -> None:
         build_round_trips([_fill("US.AMD", BUY, 10, 100.0, 1), closing], [], {})
 
 
+@pytest.mark.parametrize(("closing_plan", "stopped"), [(7, True), (8, False)])
+def test_carried_trip_closes_today(closing_plan: int, stopped: bool) -> None:
+    plans = [_plan(7, STOP_REASON), _plan(8, "Agent: exit.")]
+    fills = [_fill("US.AMD", SELL, 10, 95.0, 20, plan_id=closing_plan)]
+
+    (trip,) = build_round_trips(
+        fills, plans, {}, opening=[_held("US.AMD", 10, 100.0)], opened_at=_at(0)
+    )
+
+    assert (trip.carried, trip.entry_at, trip.exit_at, trip.qty) == (True, _at(0), _at(20), 10)
+    assert trip.pnl == pytest.approx(10 * 95 - 10 * 100)
+    assert trip.stopped is stopped
+
+
+def test_buy_joins_carried_then_reentry_is_new() -> None:
+    fills = [
+        _fill("US.AMD", BUY, 5, 104.0, 5),
+        _fill("US.AMD", SELL, 15, 103.0, 10),
+        _fill("US.AMD", BUY, 4, 102.0, 20),
+    ]
+    opening = [_held("US.AMD", 10, 100.0), _held("US.NVDA", 0, 50.0)]  # NVDA: closed, at zero
+
+    carried, reentry = build_round_trips(
+        fills, [], {"US.AMD": 101.0}, opening=opening, opened_at=_at(0)
+    )
+
+    assert (carried.carried, carried.qty, carried.exit_at) == (True, 15, _at(10))
+    assert carried.pnl == pytest.approx(15 * 103 - 10 * 100 - 5 * 104)
+    assert (reentry.carried, reentry.entry_at, reentry.exit_at) == (False, _at(20), None)
+    assert reentry.pnl == pytest.approx(4 * (101 - 102))
+
+
+def test_carried_open_is_marked() -> None:
+    (trip,) = build_round_trips(
+        [], [], {"US.AMD": 97.0}, opening=[_held("US.AMD", 10, 100.0)], opened_at=_at(0)
+    )
+
+    assert (trip.carried, trip.exit_at, trip.pnl) == (True, None, pytest.approx(-30.0))
+
+
+@pytest.mark.parametrize(
+    ("opening", "opened_at", "message"),
+    [
+        ([_held("US.AMD", -5, 100.0)], _at(0), "US.AMD is short"),
+        ([_held("US.AMD", 5, 100.0)], None, "opened_at"),
+    ],
+    ids=["short", "no-open-time"],
+)
+def test_bad_opening_raises(
+    opening: list[Position], opened_at: datetime | None, message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        build_round_trips([], [], {"US.AMD": 1.0}, opening=opening, opened_at=opened_at)
+
+
 # Guards
 
 
@@ -221,6 +286,29 @@ def test_sector_ignores_unmapped_candidate() -> None:
     assert not _blocked(sector_limit(1, SECTORS), admitted, 10, "US.LCID")
 
 
+def test_pace_ignores_carried() -> None:
+    admitted = [_trip("US.A", 0, carried=True), _trip("US.B", 0, carried=True), _trip("US.C", 1)]
+    guard = entry_pace(2, timedelta(minutes=15))
+
+    assert not _blocked(guard, admitted, 5)
+    assert _blocked(guard, [*admitted, _trip("US.D", 2)], 5)
+
+
+def test_sector_counts_carried() -> None:
+    admitted = [_trip("US.AMD", 0, carried=True), _trip("US.NVDA", 1)]
+
+    assert _blocked(sector_limit(2, SECTORS), admitted, 10, "US.AVGO")
+
+
+def test_carried_stop_counts() -> None:
+    admitted = [
+        _trip("US.A", 0, 10, stopped=True, carried=True),
+        _trip("US.B", 1, 20, stopped=True),
+    ]
+
+    assert _blocked(pause_after_stops(2, None), admitted, 30)
+
+
 # apply_guard
 
 
@@ -247,3 +335,32 @@ def test_outcome_splits_pnl() -> None:
 
     assert [t.symbol for t in outcome.blocked] == ["US.C", "US.D"]
     assert (outcome.pnl, outcome.blocked_pnl) == (-150.0, 10.0)
+
+
+def test_carried_seen_by_entry_at_open() -> None:
+    """An entry filled exactly at the open is judged with the carried holding already held,
+    whatever order the trips arrive in."""
+    trips = [_trip("US.NVDA", 0, 5), _trip("US.AMD", 0, carried=True)]
+
+    outcome = apply_guard(trips, sector_limit(1, SECTORS))
+
+    assert [t.symbol for t in outcome.admitted] == ["US.AMD"]
+    assert [t.symbol for t in outcome.blocked] == ["US.NVDA"]
+
+
+def test_carried_admitted_not_in_pnl() -> None:
+    """A guard that blocks everything still admits the carried trip, and the carried trip's
+    stop still counts toward the later decision; only today's entries make up the P&L."""
+    trips = [
+        _trip("US.A", 0, 10, stopped=True, carried=True).model_copy(update={"pnl": -100.0}),
+        _trip("US.B", 1, 12).model_copy(update={"pnl": 20.0}),
+        _trip("US.C", 15).model_copy(update={"pnl": -30.0}),
+    ]
+
+    everything = apply_guard(trips, lambda admitted, candidate: True)
+    after_stop = apply_guard(trips, pause_after_stops(1, None))
+
+    assert [t.symbol for t in everything.admitted] == ["US.A"]
+    assert (everything.pnl, everything.blocked_pnl) == (0.0, -10.0)
+    assert [t.symbol for t in after_stop.admitted] == ["US.A", "US.B"]
+    assert (after_stop.pnl, after_stop.blocked_pnl) == (20.0, -30.0)
