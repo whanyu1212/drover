@@ -2957,20 +2957,21 @@ async def test_cancelled_status_write_keeps_auth_error(tmp_path: Path) -> None:
     )
     write_started = threading.Event()
     release_write = threading.Event()
+    released: list[bool] = []
     runtime_status = store.runtime_status
 
     def blocked_status(
         status: Literal["starting", "running", "stopped", "failed"], at: datetime
     ) -> None:
         write_started.set()
-        release_write.wait(timeout=5.0)
+        released.append(release_write.wait(timeout=5.0))
         runtime_status(status, at)
 
     store.runtime_status = blocked_status  # type: ignore[method-assign]
     run = asyncio.create_task(core.run(asyncio.Event()))
     try:
         assert await asyncio.to_thread(write_started.wait, 5.0)
-        run.cancel()
+        assert run.cancel()
         # Let the cancellation reach the run task while its write is still blocked.
         for _ in range(10):
             await asyncio.sleep(0)
@@ -2979,6 +2980,8 @@ async def test_cancelled_status_write_keeps_auth_error(tmp_path: Path) -> None:
 
     with pytest.raises(BrokerAuthError, match="invalid token"):
         await asyncio.wait_for(run, timeout=5.0)
+    # The write was still held when the cancellation was requested, not timed out.
+    assert released == [True]
     runtime = store.dashboard_state().runtime
     assert runtime is not None and runtime.status == "failed"
 
