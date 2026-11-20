@@ -30,7 +30,7 @@ from drover.execution.reflex import HALT_EXIT_REASON
 
 REPORT_VERSION = 1
 # Reasons the core writes on plans it forces (see execution.reflex and the overnight gate).
-_STOP_EXIT_PREFIX = "Lane 0 stop_loss"
+STOP_EXIT_PREFIX = "Lane 0 stop_loss"
 _TARGET_EXIT_PREFIX = "Lane 0 take_profit"
 _GATE_EXIT_MARK = " overnight gate:"
 
@@ -89,7 +89,7 @@ def build_session_report(
         slippage_bps=slippage_bps,
         fills_without_arrival=without_arrival,
         risk_modes=_mode_sequence(curve),
-        stop_exits=sum(r.startswith(_STOP_EXIT_PREFIX) for r in reasons),
+        stop_exits=sum(r.startswith(STOP_EXIT_PREFIX) for r in reasons),
         target_exits=sum(r.startswith(_TARGET_EXIT_PREFIX) for r in reasons),
         gate_exits=sum(_GATE_EXIT_MARK in r for r in reasons),
         halt_flattens=sum(r == HALT_EXIT_REASON for r in reasons),
