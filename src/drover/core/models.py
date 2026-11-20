@@ -200,6 +200,40 @@ class RiskStateSnapshot(_Model):
     session_peak_equity: float = Field(gt=0)
     updated_at: datetime
     halted_at: datetime | None = None
+    day_start_provisional: bool = False
+
+
+type RiskTransitionReason = Literal[
+    "initial",
+    "session_rollover",
+    "baseline_reconciled",
+    "owner_reset",
+    "kill_switch",
+    "day_loss_limit",
+    "drawdown_limit",
+    "broker_auth_failure",
+    "forced_halt",
+]
+
+
+class RiskTransition(_Model):
+    """A portfolio risk decision and the valuation evidence available at the time."""
+
+    at: AwareDatetime
+    previous_mode: PortfolioRiskMode | None
+    mode: PortfolioRiskMode
+    reason: RiskTransitionReason
+    equity: float
+    day_start_equity: float
+    session_peak_equity: float
+    broker_equity: float
+    broker_market_value: float
+    position_market_value: float
+    account_received_at: AwareDatetime | None
+    cash_received_at: AwareDatetime | None
+    oldest_held_quote_at: AwareDatetime | None
+    missing_held_quotes: int = Field(ge=0)
+    day_start_provisional: bool = False
 
 
 class DecisionTurn(_Model):
@@ -586,6 +620,18 @@ class CashBalance(_Model):
     buying_power: float
     total_assets: float
     market_value: float
+
+
+class RiskInputs(_Model):
+    """Account, market and risk inputs from one database snapshot."""
+
+    cash: CashBalance | None
+    positions: tuple[Position, ...]
+    quotes: tuple[Quote, ...]
+    quote_receipts: dict[str, datetime]
+    account_received_at: datetime | None
+    cash_received_at: datetime | None
+    day_start_provisional: bool = False
 
 
 class AccountObservation(_Model):

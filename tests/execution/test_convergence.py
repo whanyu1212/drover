@@ -16,12 +16,14 @@ from drover.broker.base import (
 from drover.broker.fake import FakeBroker
 from drover.core.ingestion import Ingestor, TickUpdate
 from drover.core.models import (
+    CashBalance,
     Order,
     OrderRequest,
     OrderSide,
     PlanStance,
     PlanUpdate,
     PortfolioRiskMode,
+    Position,
     Quote,
     TriggerType,
     Urgency,
@@ -915,9 +917,11 @@ async def test_freshness_uses_current_clock(
     assert store.orders(open_only=True) == []
 
 
-async def test_stale_inputs_still_place_exits(
+@pytest.mark.parametrize("account_issue", ["stale", "position_gap"])
+async def test_degraded_account_allows_exits(
     env: tuple[FakeBroker, StateStore, RiskEngine, OrderExecutor, Lane0Runner],
     clock: Clock,
+    account_issue: str,
 ) -> None:
     broker, store, risk, executor, _ = env
     risk.evaluate_plan(_target("US.NVDA"), tradable_symbols={"US.NVDA"}, at=clock.now)
@@ -925,7 +929,16 @@ async def test_stale_inputs_still_place_exits(
     assert placed.order_id is not None
     broker.fill(placed.order_id, 1000, 100.0)
     await _poller(broker, store, clock).poll_account()
-    clock.now += timedelta(minutes=5)
+    if account_issue == "stale":
+        clock.now += timedelta(minutes=5)
+    else:
+        cash = await broker.get_cash()
+        store.publish_account(
+            [],
+            await broker.get_positions(),
+            cash.model_copy(update={"market_value": cash.market_value + 30_400}),
+            at=clock.now,
+        )
     risk.evaluate_plan(
         PlanUpdate(
             symbol="US.NVDA",
@@ -1808,3 +1821,71 @@ async def test_arrival_backfill_waits_for_order(tmp_path: Path, clock: Clock) ->
 
     [order] = [o for o in store.orders() if o.ref == "plan-1:1"]
     assert order.arrival_price == 100.0
+
+
+async def test_lagging_positions_pause_buys(
+    env: tuple[FakeBroker, StateStore, RiskEngine, OrderExecutor, Lane0Runner],
+    clock: Clock,
+) -> None:
+    broker, store, risk, executor, _ = env
+    risk.update_risk_mode(at=clock.now)
+    risk.evaluate_plan(_target(weight=0.0304), tradable_symbols={"US.NVDA"}, at=clock.now)
+    [placed], _ = await executor.converge(at=clock.now)
+    assert placed.order_id is not None
+    broker.fill(placed.order_id, 304, 100)
+
+    clock.now += timedelta(seconds=1)
+    orders = await broker.list_orders(clock.now - timedelta(minutes=1))
+    store.publish_account(orders, [], await broker.get_cash(), at=clock.now)
+    state, _ = risk.update_risk_mode(at=clock.now)
+    assert state.mode is PortfolioRiskMode.NORMAL
+
+    actions, _ = await executor.converge(at=clock.now, risk_mode=state.mode)
+    assert not actions
+    decision = risk.evaluate_plan(
+        _target("US.AAPL", stop_price=196.0), tradable_symbols={"US.AAPL"}, at=clock.now
+    )
+    assert decision.rejection_reason is not None
+    assert "broker market value exceeds reported positions" in decision.rejection_reason
+
+    await _poller(broker, store, clock).poll_account()
+    actions, _ = await executor.converge(at=clock.now, risk_mode=state.mode)
+    assert not actions
+    assert len(await broker.list_orders(clock.now - timedelta(minutes=1))) == 1
+
+    decision = risk.evaluate_plan(
+        _target("US.AAPL", stop_price=196.0), tradable_symbols={"US.AAPL"}, at=clock.now
+    )
+    assert decision.plan is not None
+    [new_buy], _ = await executor.converge(at=clock.now, risk_mode=state.mode)
+    assert new_buy.kind is ActionKind.PLACED and new_buy.symbol == "US.AAPL"
+
+
+async def test_buys_wait_for_rebased_risk(
+    env: tuple[FakeBroker, StateStore, RiskEngine, OrderExecutor, Lane0Runner],
+    clock: Clock,
+) -> None:
+    _, store, risk, executor, _ = env
+    aapl = _target("US.AAPL", stop_price=196)
+    assert risk.evaluate_plan(aapl, tradable_symbols={"US.AAPL"}, at=clock.now).plan is not None
+    cash = CashBalance(
+        cash=900_000, buying_power=900_000, total_assets=960_000, market_value=60_000
+    )
+    lagged = Position(symbol="US.NVDA", qty=1_000, avg_cost=100, market_value=59_000)
+    quote = _quote("US.NVDA", 60, clock.now).model_copy(update={"prev_close": 100})
+    store.upsert_quotes([quote], received_at=clock.now)
+    store.publish_account([], [lagged], cash, at=clock.now)
+    state, _ = risk.update_risk_mode(at=clock.now)
+    assert state.mode is PortfolioRiskMode.NORMAL and state.day_start_provisional
+
+    # Account publication and the Lane 0 risk step happen separately.
+    store.publish_account(
+        [], [lagged.model_copy(update={"market_value": 60_000})], cash, at=clock.now
+    )
+    actions, _ = await executor.converge(at=clock.now, risk_mode=state.mode)
+    assert not actions
+    decision = risk.evaluate_plan(aapl, tradable_symbols={"US.AAPL"}, at=clock.now)
+    assert decision.rejection_reason is not None
+    assert "daily risk baseline is still provisional" in decision.rejection_reason
+    final, _ = risk.update_risk_mode(at=clock.now)
+    assert final.mode is PortfolioRiskMode.HALTED

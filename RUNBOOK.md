@@ -184,7 +184,13 @@ Watch for:
   blocked while quotes are over 15s or the account sync is over 45s old. Quotes normally
   arrive every 5s, and a slow broker call can stretch one gap to about 12s. Stops are checked
   only when a quote arrives, so stale quotes that persist mean the stops are not being
-  checked; look at the log for broker errors.
+  checked; look at the log for broker errors. New buys also pause when broker market value
+  differs from the reported position values beyond the allowance for price drift (5 basis
+  points of broker market value, with a $1 minimum). The risk meter uses broker total assets
+  while the values disagree. If
+  the first refresh is mismatched, the day-start baseline stays provisional until the
+  account reconciles. The core applies the normal risk limits to the recomputed baseline
+  before allowing buys again.
 - **Risk mode:** `DEFENSIVE` (day loss 2%, or drawdown 2.5%) blocks new risk; `HALTED` (day
   loss 3.5%, or the kill switch) cancels working orders and sells the long positions.
 - **Execution issues:** the dashboard's unresolved issues, such as `EXIT_BLOCKED`,
@@ -235,9 +241,9 @@ restarts, or it would also clear a new halt.
 2. **Compare with the broker.** Check that the positions and cash in the moomoo app match the
    dashboard, and that no orders are still working.
 3. **Read the session acceptance report.** Pass the New York trading date explicitly.
-   The report shows account and quote receipt gaps, plan buys near stale data, restarts,
-   pre-close review and closing state. It includes the day's return against SPY when a
-   closing attribution report was saved.
+   The report shows account and quote receipt gaps, plan buys near stale data, portfolio
+   risk transitions, restarts, pre-close review and closing state. It includes the day's
+   return against SPY when a closing attribution report was saved.
 
    ```bash
    uv run python scripts/session_acceptance.py --db data/drover.db \
@@ -245,8 +251,12 @@ restarts, or it would also clear a new halt.
    ```
 
    Use the configuration from the session under review. Without `--config`, the report
-   uses the default freshness limits and leaves remaining credits unspecified. Recorded
-   order creation times provide an estimate for checking freshness at submission.
+   uses the default freshness and risk limits and leaves remaining credits unspecified.
+   Each recorded risk transition includes the reason, valuation, and receipt timestamps for
+   the account, cash and oldest held quote, plus a count of missing held quotes. The risk
+   tick timestamp can precede a receipt collected during that tick. Databases
+   before schema v11 lack this evidence. Recorded order creation times provide an estimate
+   for checking freshness at submission.
    Keep the broker comparison and drill results with the report.
 
 4. **Stop the core** with Ctrl-C, then stop the dashboard.

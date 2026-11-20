@@ -17,6 +17,7 @@ from drover.core.models import (
     OrderStatus,
     PendingTrigger,
     PlanStance,
+    RiskTransition,
     SessionActivity,
     SessionReport,
     WatchlistRevision,
@@ -30,6 +31,7 @@ from drover.risk.freshness import InputFreshness
 type Span = tuple[datetime, datetime]
 type ReceiptGap = tuple[datetime, datetime, bool]  # start, end, missing baseline
 _STEP = timedelta(microseconds=1)
+_RISK_TRANSITION_SCHEMA = 11
 
 
 def session_acceptance_report(store: StateStore, session: Session, config: RiskConfig) -> str:
@@ -47,6 +49,9 @@ def session_acceptance_report(store: StateStore, session: Session, config: RiskC
                 f"the database is v{version}"
             )
         activity = store.session_activity(start, end)
+        risk_transitions = (
+            store.risk_transitions(start, end) if version >= _RISK_TRANSITION_SCHEMA else None
+        )
         attribution = store.session_report(session.day)
         observations = store.account_history(as_of=end - _STEP, since=start)
         tracking_observations = store.account_history(as_of=start - _STEP, limit=1) + observations
@@ -84,6 +89,7 @@ def session_acceptance_report(store: StateStore, session: Session, config: RiskC
         tracking_observations,
     )
     lines += _order_lines(activity, orders, quote_times, account_times, config)
+    lines += _risk_lines(risk_transitions, config)
 
     startups = [r.updated_at for r in revisions if r.source in ("fixed", "startup")]
     lines += [
@@ -97,6 +103,47 @@ def session_acceptance_report(store: StateStore, session: Session, config: RiskC
 
     lines += closing_lines
     return "\n".join(lines)
+
+
+def _risk_lines(transitions: Sequence[RiskTransition] | None, config: RiskConfig) -> list[str]:
+    lines = ["", "Portfolio risk transitions"]
+    if transitions is None:
+        return [*lines, "  Risk transition evidence unavailable in this database schema."]
+    if not transitions:
+        return [*lines, "  No risk transitions recorded for this date."]
+    lines.append(
+        f"  Limits from report config: defensive day loss {config.defensive_day_loss_pct:.2%}, "
+        f"defensive drawdown {config.defensive_drawdown_pct:.2%}, "
+        f"halted day loss {config.halted_day_loss_pct:.2%}."
+    )
+    for transition in transitions:
+        previous = transition.previous_mode or "unrecorded"
+        equity = transition.equity
+        day_start = transition.day_start_equity
+        peak = transition.session_peak_equity
+        baseline = " (provisional)" if transition.day_start_provisional else ""
+        day_loss = (day_start - equity) / day_start if day_start > 0 else 0.0
+        drawdown = (peak - equity) / peak if peak > 0 else 0.0
+        lines += [
+            f"  Risk tick {_et(transition.at)} ET: {previous} -> {transition.mode} "
+            f"({transition.reason}).",
+            f"    Risk equity {equity:,.2f}, day start {day_start:,.2f}{baseline}, "
+            f"session peak {peak:,.2f}, day loss {day_loss:.2%}, drawdown {drawdown:.2%}.",
+            f"    Broker equity {transition.broker_equity:,.2f}, broker market value "
+            f"{transition.broker_market_value:,.2f}, position market value "
+            f"{transition.position_market_value:,.2f}.",
+            f"    Full account receipt {_receipt_label(transition.account_received_at)}, "
+            f"cash receipt {_receipt_label(transition.cash_received_at)}, "
+            f"oldest held quote receipt {_receipt_label(transition.oldest_held_quote_at)}, "
+            f"missing held quotes {transition.missing_held_quotes}.",
+        ]
+    return lines
+
+
+def _receipt_label(at: datetime | None) -> str:
+    if at is None:
+        return "unavailable"
+    return f"{at.astimezone(NEW_YORK).date()} {_et(at)} ET"
 
 
 def _feed_lines(

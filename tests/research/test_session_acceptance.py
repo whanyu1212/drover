@@ -2,6 +2,7 @@ from collections.abc import Iterator
 from contextlib import closing
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from sqlite3 import connect
 
 import pytest
 
@@ -17,8 +18,11 @@ from drover.core.models import (
     PendingTrigger,
     PlanStance,
     PlanUpdate,
+    PortfolioRiskMode,
     Position,
     Quote,
+    RiskStateSnapshot,
+    RiskTransition,
     TriggerType,
 )
 from drover.core.store import StateStore
@@ -241,3 +245,89 @@ def test_missing_report_stays_missing(store: StateStore, db_path: Path) -> None:
     assert "No attribution report for this date." in report
     assert "Closing account observation unavailable." in report
     assert f"session {prior.date()}: net" not in report
+
+
+def test_reports_dated_risk_transitions(store: StateStore, db_path: Path) -> None:
+    at = OPEN + timedelta(seconds=2)
+    transition = RiskTransition(
+        at=at,
+        previous_mode=PortfolioRiskMode.NORMAL,
+        mode=PortfolioRiskMode.DEFENSIVE,
+        reason="drawdown_limit",
+        equity=970,
+        day_start_equity=980,
+        session_peak_equity=1000,
+        broker_equity=1010,
+        broker_market_value=110,
+        position_market_value=70,
+        account_received_at=OPEN,
+        cash_received_at=at + timedelta(microseconds=123456),
+        oldest_held_quote_at=OPEN - timedelta(days=1),
+        missing_held_quotes=1,
+    )
+    reset_at = at + timedelta(minutes=15)
+    reset = transition.model_copy(
+        update={
+            "at": reset_at,
+            "previous_mode": PortfolioRiskMode.DEFENSIVE,
+            "mode": PortfolioRiskMode.NORMAL,
+            "reason": "owner_reset",
+            "day_start_equity": 970,
+            "session_peak_equity": 970,
+            "oldest_held_quote_at": None,
+            "account_received_at": None,
+        }
+    )
+    tomorrow = reset.model_copy(
+        update={"at": OPEN + timedelta(days=1), "reason": "session_rollover"}
+    )
+    for event in (transition, reset, tomorrow):
+        store.save_risk_state(
+            RiskStateSnapshot(
+                mode=event.mode,
+                day_start_equity=event.day_start_equity,
+                session_peak_equity=event.session_peak_equity,
+                updated_at=event.at,
+            ),
+            transition=event,
+        )
+
+    report = _report(db_path, RiskConfig(defensive_drawdown_pct=0.0275))
+    defensive = "09:30:02 ET: NORMAL -> DEFENSIVE (drawdown_limit)."
+    reset_line = "09:45:02 ET: DEFENSIVE -> NORMAL (owner_reset)."
+    assert report.index(defensive) < report.index(reset_line)
+    assert "session_rollover" not in report
+    assert "defensive drawdown 2.75%, halted day loss 3.50%" in report
+    assert "Risk equity 970.00, day start 980.00, session peak 1,000.00" in report
+    assert "day loss 1.02%, drawdown 3.00%" in report
+    assert (
+        "Broker equity 1,010.00, broker market value 110.00, position market value 70.00" in report
+    )
+    assert "Full account receipt 2025-11-28 09:30:00 ET" in report
+    assert "cash receipt 2025-11-28 09:30:02.123456 ET" in report
+    assert "oldest held quote receipt 2025-11-27 09:30:00 ET, missing held quotes 1" in report
+    assert "oldest held quote receipt unavailable" in report
+
+
+def test_current_schema_has_no_transitions(store: StateStore, db_path: Path) -> None:
+    _account(store, OPEN)
+    assert "No risk transitions recorded for this date." in _report(db_path)
+
+
+def test_previous_schema_has_no_evidence(db_path: Path) -> None:
+    with closing(StateStore(db_path)) as store:
+        store.save_risk_state(
+            RiskStateSnapshot(
+                mode=PortfolioRiskMode.DEFENSIVE,
+                day_start_equity=1000,
+                session_peak_equity=1000,
+                updated_at=OPEN,
+            )
+        )
+    with closing(connect(db_path)) as db:
+        db.executescript("DROP TABLE risk_transitions; PRAGMA user_version = 10;")
+
+    report = _report(db_path)
+    assert "Risk transition evidence unavailable in this database schema." in report
+    assert "No risk transitions recorded for this date." not in report
+    assert "DEFENSIVE" not in report

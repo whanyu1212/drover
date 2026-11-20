@@ -1,5 +1,6 @@
 import asyncio
 import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -23,7 +24,9 @@ from drover.core.models import (
     Position,
     Quote,
     RankedCandidate,
+    RiskInputs,
     RiskStateSnapshot,
+    RiskTransition,
     SessionReport,
     TriggerType,
     Urgency,
@@ -243,7 +246,10 @@ _DROP_V8 = (
     "ALTER TABLE equity_snapshots DROP COLUMN missing_position_quotes; "
 )
 _DROP_V9 = "DROP TABLE account_position_history; DROP TABLE account_history; "
-_DROP_V10 = "ALTER TABLE agent_runs DROP COLUMN decision_turn_json; "
+_DROP_V11 = (
+    "DROP TABLE risk_transitions; ALTER TABLE risk_state DROP COLUMN day_start_provisional; "
+)
+_DOWN_TO_V9 = _DROP_V11 + "ALTER TABLE agent_runs DROP COLUMN decision_turn_json; "
 
 
 def test_upgrades_older_schema(db_path: Path) -> None:
@@ -253,7 +259,8 @@ def test_upgrades_older_schema(db_path: Path) -> None:
     store.close()
     raw = sqlite3.connect(db_path)
     raw.executescript(
-        _DROP_V9
+        _DROP_V11
+        + _DROP_V9
         + """
         DROP TABLE core_runtime;
         DROP TABLE lane_activity;
@@ -312,7 +319,7 @@ def test_upgrades_halt_timestamp(db_path: Path, mode: PortfolioRiskMode) -> None
     store.close()
     with sqlite3.connect(db_path) as raw:
         raw.executescript(
-            _DROP_V10
+            _DOWN_TO_V9
             + _DROP_V9
             + "DROP TABLE core_runtime; DROP TABLE lane_activity; DROP TABLE execution_events; "
             "DROP TABLE quote_receipts; ALTER TABLE risk_state DROP COLUMN halted_us; "
@@ -461,6 +468,160 @@ def test_risk_state_round_trip(store: StateStore) -> None:
     store.save_risk_state(snapshot)
 
     assert store.risk_state() == snapshot
+
+
+def _transition(at: datetime = T0) -> RiskTransition:
+    return RiskTransition(
+        at=at,
+        previous_mode=PortfolioRiskMode.NORMAL,
+        mode=PortfolioRiskMode.DEFENSIVE,
+        reason="drawdown_limit",
+        equity=985,
+        day_start_equity=1000,
+        session_peak_equity=1010,
+        broker_equity=990,
+        broker_market_value=510,
+        position_market_value=505,
+        account_received_at=at - timedelta(seconds=15),
+        cash_received_at=at - timedelta(seconds=10),
+        oldest_held_quote_at=at - timedelta(seconds=5),
+        missing_held_quotes=1,
+    )
+
+
+def _save_transition(store: StateStore, transition: RiskTransition) -> None:
+    store.save_risk_state(
+        RiskStateSnapshot(
+            mode=transition.mode,
+            day_start_equity=transition.day_start_equity,
+            session_peak_equity=transition.session_peak_equity,
+            day_start_provisional=transition.day_start_provisional,
+            updated_at=transition.at,
+        ),
+        transition=transition,
+    )
+
+
+def test_transition_window_orders_ties(store: StateStore) -> None:
+    start = T0 + timedelta(microseconds=235)
+    end = start + timedelta(microseconds=2)
+    first = _transition(start).model_copy(
+        update={
+            "previous_mode": None,
+            "reason": "initial",
+            "account_received_at": None,
+            "cash_received_at": None,
+            "oldest_held_quote_at": None,
+        }
+    )
+    second = _transition(start)
+    third = _transition(start + timedelta(microseconds=1))
+    for event in (_transition(end), third, first, second, _transition(T0)):
+        _save_transition(store, event)
+
+    assert store.risk_transitions(start, end) == [first, second, third]
+
+
+def test_transition_failure_preserves_state(store: StateStore, db_path: Path) -> None:
+    first = _transition()
+    _save_transition(store, first)
+    original = store.risk_state()
+    with sqlite3.connect(db_path) as raw:
+        raw.execute(
+            "CREATE TRIGGER fail_transition BEFORE INSERT ON risk_transitions "
+            "BEGIN SELECT RAISE(ABORT, 'transition failure'); END"
+        )
+    failed_at = T0 + timedelta(seconds=3)
+    failed = first.model_copy(update={"at": failed_at, "mode": PortfolioRiskMode.HALTED})
+
+    with pytest.raises(sqlite3.IntegrityError, match="transition failure"):
+        _save_transition(store, failed)
+
+    assert store.risk_state() == original
+    assert store.risk_transitions(T0, failed_at + timedelta(seconds=1)) == [first]
+
+
+def test_upgrade_preserves_legacy_risk(db_path: Path) -> None:
+    snapshot = RiskStateSnapshot(
+        mode=PortfolioRiskMode.NORMAL,
+        day_start_equity=1000,
+        session_peak_equity=1010,
+        updated_at=T0,
+    )
+    until = T0 + timedelta(minutes=1)
+    with closing(StateStore(db_path)) as writer:
+        writer.save_risk_state(snapshot)
+    with sqlite3.connect(db_path) as raw:
+        raw.executescript(_DROP_V11 + "PRAGMA user_version = 10;")
+    with closing(StateStore(db_path, read_only=True)) as reader:
+        assert reader.risk_transitions(T0, until) == []
+        assert reader.risk_state() == snapshot
+        assert not reader.risk_inputs().day_start_provisional
+        assert reader.schema_version == 10
+    with closing(StateStore(db_path)) as upgraded:
+        assert upgraded.schema_version == STATE_SCHEMA_VERSION
+        assert upgraded.risk_state() == snapshot
+        assert upgraded.risk_transitions(T0, until) == []
+        event = _transition(T0 + timedelta(seconds=2)).model_copy(
+            update={"day_start_provisional": True}
+        )
+        _save_transition(upgraded, event)
+    with closing(StateStore(db_path, read_only=True)) as reader:
+        current = reader.risk_state()
+        assert current is not None and current.day_start_provisional
+        assert reader.risk_transitions(T0, until) == [event]
+
+
+@pytest.mark.parametrize("read_only", [True, False])
+def test_risk_inputs_pin_snapshot(
+    store: StateStore, db_path: Path, monkeypatch: pytest.MonkeyPatch, read_only: bool
+) -> None:
+    assert store.risk_inputs() == RiskInputs(
+        cash=None,
+        positions=(),
+        quotes=(),
+        quote_receipts={},
+        account_received_at=None,
+        cash_received_at=None,
+    )
+    held = Position(symbol="US.AAPL", qty=2, avg_cost=100, market_value=200)
+    quote = _quote(held.symbol, 101)
+    cash = CashBalance(cash=800, buying_power=800, total_assets=1000, market_value=200)
+    store.publish_account([], [held], cash, at=T0)
+    store.upsert_quotes([quote], received_at=T0)
+    later = T0 + timedelta(seconds=10)
+    new_quote = _quote(held.symbol, 99, later)
+    with closing(StateStore(db_path, read_only=read_only)) as reader:
+        original_risk_state = reader.risk_state
+
+        def publish_during_read() -> RiskStateSnapshot | None:
+            store.publish_account([], [], _cash(1005), at=later, complete=False)
+            store.upsert_quotes([new_quote], received_at=later)
+            _save_transition(
+                store, _transition(later).model_copy(update={"day_start_provisional": True})
+            )
+            return original_risk_state()
+
+        monkeypatch.setattr(reader, "risk_state", publish_during_read)
+        snapshot = reader.risk_inputs()
+
+    assert snapshot == RiskInputs(
+        cash=cash,
+        positions=(held,),
+        quotes=(quote,),
+        quote_receipts={held.symbol: T0},
+        account_received_at=T0,
+        cash_received_at=T0,
+    )
+    assert store.risk_inputs() == RiskInputs(
+        cash=_cash(1005),
+        positions=(),
+        quotes=(new_quote,),
+        quote_receipts={held.symbol: later},
+        account_received_at=T0,
+        cash_received_at=later,
+        day_start_provisional=True,
+    )
 
 
 def test_triggers_consumed_atomically_by_run(store: StateStore) -> None:
@@ -830,7 +991,7 @@ def test_upgrades_v5_keeping_data(db_path: Path) -> None:
     store.close()
     with sqlite3.connect(db_path) as raw:
         raw.executescript(
-            _DROP_V10
+            _DOWN_TO_V9
             + _DROP_V9
             + _DROP_V6_COLUMNS
             + _DROP_V6_RUN_COLUMN
@@ -1037,7 +1198,7 @@ def test_upgrades_v7_keeping_data(db_path: Path) -> None:
     )
     store.close()
     with sqlite3.connect(db_path) as raw:
-        raw.executescript(_DROP_V10 + _DROP_V9 + _DROP_V8 + "PRAGMA user_version = 7;")
+        raw.executescript(_DOWN_TO_V9 + _DROP_V9 + _DROP_V8 + "PRAGMA user_version = 7;")
 
     upgraded = StateStore(db_path)
 
@@ -1065,7 +1226,7 @@ def test_upgrades_v8_without_backfill(db_path: Path) -> None:
     fills = store.publish_account([order], [held], cash, at=T0, snapshot=True)
     store.close()
     with sqlite3.connect(db_path) as raw:
-        raw.executescript(_DROP_V10 + _DROP_V9 + "PRAGMA user_version = 8;")
+        raw.executescript(_DOWN_TO_V9 + _DROP_V9 + "PRAGMA user_version = 8;")
 
     upgraded = StateStore(db_path)
     assert upgraded.schema_version == STATE_SCHEMA_VERSION
@@ -1108,7 +1269,7 @@ def test_upgrades_v9_preserving_agent_runs(db_path: Path) -> None:
     legacy_id = store.record_agent_run(legacy)
     store.close()
     with sqlite3.connect(db_path) as raw:
-        raw.executescript(_DROP_V10 + "PRAGMA user_version = 9;")
+        raw.executescript(_DOWN_TO_V9 + "PRAGMA user_version = 9;")
         reader = StateStore(db_path, read_only=True)
         try:
             assert reader.agent_runs() == [legacy.model_copy(update={"run_id": legacy_id})]
@@ -1153,7 +1314,7 @@ def test_upgrade_records_refetched_bars(db_path: Path) -> None:
     store.upsert_bars([_bar(end)], end)
     store.close()
     with sqlite3.connect(db_path) as raw:
-        raw.executescript(_DROP_V10 + _DROP_V9 + _DROP_V8 + "PRAGMA user_version = 7;")
+        raw.executescript(_DOWN_TO_V9 + _DROP_V9 + _DROP_V8 + "PRAGMA user_version = 7;")
     upgraded = StateStore(db_path)
     refetched_at = end + timedelta(hours=1)
 

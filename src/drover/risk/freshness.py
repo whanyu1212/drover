@@ -10,11 +10,12 @@ transaction) stamps the account time, so an account that is fresh again has been
 reconciled since it went stale.
 """
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Self
 
+from drover.core.models import CashBalance, Position, RiskInputs
 from drover.core.store import StateStore
 from drover.risk.config import RiskConfig
 
@@ -33,6 +34,21 @@ class InputFreshness:
     account_updated_at: datetime | None
     max_quote_age_s: float
     max_account_age_s: float
+    position_value_gap: float = 0.0
+    day_start_provisional: bool = False
+
+    @classmethod
+    def from_inputs(cls, inputs: RiskInputs, config: RiskConfig, *, at: datetime) -> Self:
+        """Assess ages and missing exposure from the same snapshot used to size risk."""
+        return cls(
+            at=at,
+            quote_received_at=inputs.quote_receipts,
+            account_updated_at=inputs.account_received_at,
+            max_quote_age_s=config.max_quote_age_s,
+            max_account_age_s=config.max_account_age_s,
+            position_value_gap=unreconciled_market_value(inputs.cash, inputs.positions),
+            day_start_provisional=inputs.day_start_provisional,
+        )
 
     @classmethod
     def from_store(cls, store: StateStore, config: RiskConfig, *, at: datetime) -> Self:
@@ -49,7 +65,16 @@ class InputFreshness:
         """Why the whole portfolio is degraded, or None when the account is fresh."""
         if self.account_updated_at is None:
             return "account has not been refreshed"
-        return _age_problem("account", self.at, self.account_updated_at, self.max_account_age_s)
+        age = _age_problem("account", self.at, self.account_updated_at, self.max_account_age_s)
+        if age is None and self.position_value_gap:
+            relation = "exceeds" if self.position_value_gap > 0 else "is below"
+            return (
+                f"broker market value {relation} reported positions by "
+                f"{abs(self.position_value_gap):,.2f}; waiting for reconciliation"
+            )
+        if age is None and self.day_start_provisional:
+            return "daily risk baseline is still provisional; waiting for the risk update"
+        return age
 
     def quote_stale_reason(self, symbol: str) -> str | None:
         received = self.quote_received_at.get(symbol)
@@ -61,6 +86,16 @@ class InputFreshness:
         """Why adding exposure to `symbol` is blocked, or None when inputs are fresh."""
         reason = self.account_stale_reason or self.quote_stale_reason(symbol)
         return f"{STALE_INPUTS_PREFIX}{reason}" if reason is not None else None
+
+
+def unreconciled_market_value(cash: CashBalance | None, positions: Sequence[Position]) -> float:
+    """Signed difference between broker and position market values beyond ordinary drift."""
+    if cash is None:
+        return 0.0
+    gap = cash.market_value - sum(position.market_value for position in positions)
+    # The broker can mark balance and positions at slightly different prices. Allow
+    # 5 bps of invested value (at least $1) before treating the response as unreconciled.
+    return gap if abs(gap) > max(1.0, abs(cash.market_value) * 0.0005) else 0.0
 
 
 def _age_problem(label: str, at: datetime, received: datetime, limit_s: float) -> str | None:

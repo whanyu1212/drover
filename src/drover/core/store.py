@@ -45,7 +45,9 @@ from drover.core.models import (
     RankedCandidate,
     ReceivedBar,
     ReceivedQuote,
+    RiskInputs,
     RiskStateSnapshot,
+    RiskTransition,
     ScreenRecord,
     SessionActivity,
     SessionReport,
@@ -352,6 +354,29 @@ _MIGRATIONS: list[str] = [
     """,
     # v10: structured Decision turns for replay; legacy and Shortlist runs remain NULL.
     "ALTER TABLE agent_runs ADD COLUMN decision_turn_json TEXT;",
+    # v11: record portfolio risk transitions and their inputs from this migration onward.
+    """
+    ALTER TABLE risk_state ADD COLUMN day_start_provisional INTEGER NOT NULL DEFAULT 0;
+    CREATE TABLE risk_transitions (
+        transition_id INTEGER PRIMARY KEY,
+        at_us INTEGER NOT NULL,
+        previous_mode TEXT,
+        mode TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        equity REAL NOT NULL,
+        day_start_equity REAL NOT NULL,
+        session_peak_equity REAL NOT NULL,
+        broker_equity REAL NOT NULL,
+        broker_market_value REAL NOT NULL,
+        position_market_value REAL NOT NULL,
+        account_received_us INTEGER,
+        cash_received_us INTEGER,
+        oldest_held_quote_us INTEGER,
+        missing_held_quotes INTEGER NOT NULL,
+        day_start_provisional INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX risk_transitions_by_time ON risk_transitions (at_us, transition_id);
+    """,
 ]
 
 STATE_SCHEMA_VERSION = len(_MIGRATIONS)
@@ -396,9 +421,17 @@ def _dt(micros: int) -> datetime:
     return datetime.fromtimestamp(micros / 1_000_000, UTC)
 
 
-def _account_receipt_us(moment: datetime) -> int:
+def _exact_us(moment: datetime) -> int:
     # As-of comparisons must distinguish adjacent microseconds without float rounding.
     return (moment.astimezone(UTC) - _UTC_EPOCH) // timedelta(microseconds=1)
+
+
+def _optional_us(moment: datetime | None) -> int | None:
+    return None if moment is None else _exact_us(moment)
+
+
+def _optional_dt(micros: int | None) -> datetime | None:
+    return None if micros is None else _UTC_EPOCH + timedelta(microseconds=micros)
 
 
 class StateStore:
@@ -759,12 +792,12 @@ class StateStore:
         if as_of.utcoffset() is None:
             raise ValueError("account history cutoff must be timezone-aware")
         lower_bound = ""
-        params = (_account_receipt_us(as_of),)
+        params = (_exact_us(as_of),)
         if since is not None:
             if since.utcoffset() is None:
                 raise ValueError("account history start must be timezone-aware")
             lower_bound = "AND received_us >= ? "
-            params += (_account_receipt_us(since),)
+            params += (_exact_us(since),)
         with self._lock:
             rows: list[sqlite3.Row] = self._db.execute(
                 "WITH receipts AS (SELECT * FROM account_history WHERE received_us <= ? "
@@ -1323,30 +1356,91 @@ class StateStore:
 
     # Portfolio risk state
 
-    def save_risk_state(self, state: RiskStateSnapshot) -> None:
+    def risk_inputs(self) -> RiskInputs:
+        """Read the complete valuation inputs from the same SQLite snapshot."""
+        with self._transaction() as db:
+            cash = db.execute("SELECT * FROM cash WHERE id=1").fetchone()
+            risk = self.risk_state()
+            return RiskInputs(
+                cash=_row_to_cash(cash) if cash is not None else None,
+                cash_received_at=_dt(cash["ts_us"]) if cash is not None else None,
+                positions=tuple(self.positions()),
+                quotes=tuple(self.quotes()),
+                quote_receipts=self.quote_receipts(),
+                account_received_at=self.last_account_update(),
+                day_start_provisional=risk is not None and risk.day_start_provisional,
+            )
+
+    def save_risk_state(
+        self, state: RiskStateSnapshot, *, transition: RiskTransition | None = None
+    ) -> None:
+        """Persist the current state and, when provided, its transition atomically."""
         with self._transaction() as db:
             db.execute(
-                "INSERT OR REPLACE INTO risk_state VALUES (1,?,?,?,?,?)",
+                "INSERT OR REPLACE INTO risk_state VALUES (1,?,?,?,?,?,?)",
                 (
                     state.mode.value,
                     state.day_start_equity,
                     state.session_peak_equity,
                     _us(state.updated_at),
                     _us(state.halted_at) if state.halted_at is not None else None,
+                    state.day_start_provisional,
                 ),
             )
+            if transition is not None:
+                db.execute(
+                    """INSERT INTO risk_transitions (
+                        at_us, previous_mode, mode, reason, equity, day_start_equity,
+                        session_peak_equity, broker_equity, broker_market_value,
+                        position_market_value, account_received_us, cash_received_us,
+                        oldest_held_quote_us, missing_held_quotes, day_start_provisional
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        _exact_us(transition.at),
+                        transition.previous_mode,
+                        transition.mode,
+                        transition.reason,
+                        transition.equity,
+                        transition.day_start_equity,
+                        transition.session_peak_equity,
+                        transition.broker_equity,
+                        transition.broker_market_value,
+                        transition.position_market_value,
+                        _optional_us(transition.account_received_at),
+                        _optional_us(transition.cash_received_at),
+                        _optional_us(transition.oldest_held_quote_at),
+                        transition.missing_held_quotes,
+                        transition.day_start_provisional,
+                    ),
+                )
+
+    def risk_transitions(self, since: datetime, until: datetime) -> list[RiskTransition]:
+        """Read transitions in chronological and insertion order within [since, until)."""
+        with self._lock:
+            if self.schema_version < 11:
+                return []
+            rows = self._db.execute(
+                "SELECT * FROM risk_transitions WHERE at_us >= ? AND at_us < ? "
+                "ORDER BY at_us, transition_id",
+                (_exact_us(since), _exact_us(until)),
+            ).fetchall()
+        return [_row_to_risk_transition(row) for row in rows]
 
     def risk_state(self) -> RiskStateSnapshot | None:
         with self._lock:
             row = self._db.execute("SELECT * FROM risk_state WHERE id=1").fetchone()
         if row is None:
             return None
+        columns = row.keys()
         return RiskStateSnapshot(
             mode=PortfolioRiskMode(row["mode"]),
             day_start_equity=row["day_start_equity"],
             session_peak_equity=row["session_peak_equity"],
             updated_at=_dt(row["updated_us"]),
             halted_at=_dt(row["halted_us"]) if row["halted_us"] is not None else None,
+            day_start_provisional=(
+                "day_start_provisional" in columns and bool(row["day_start_provisional"])
+            ),
         )
 
     # Triggers and agent run audit log
@@ -1792,7 +1886,7 @@ def _append_account_observation(
         "INSERT INTO account_history "
         "(received_us, complete, cash, buying_power, total_assets, market_value) "
         "SELECT ?, ?, cash, buying_power, total_assets, market_value FROM cash WHERE id=1",
-        (_account_receipt_us(received_at), complete),
+        (_exact_us(received_at), complete),
     )
     observation_id = cursor.lastrowid
     if cursor.rowcount != 1 or observation_id is None:
@@ -1811,6 +1905,26 @@ def _row_to_cash(row: sqlite3.Row) -> CashBalance:
         buying_power=row["buying_power"],
         total_assets=row["total_assets"],
         market_value=row["market_value"],
+    )
+
+
+def _row_to_risk_transition(row: sqlite3.Row) -> RiskTransition:
+    return RiskTransition(
+        at=_UTC_EPOCH + timedelta(microseconds=row["at_us"]),
+        previous_mode=row["previous_mode"],
+        mode=row["mode"],
+        reason=row["reason"],
+        equity=row["equity"],
+        day_start_equity=row["day_start_equity"],
+        session_peak_equity=row["session_peak_equity"],
+        broker_equity=row["broker_equity"],
+        broker_market_value=row["broker_market_value"],
+        position_market_value=row["position_market_value"],
+        account_received_at=_optional_dt(row["account_received_us"]),
+        cash_received_at=_optional_dt(row["cash_received_us"]),
+        oldest_held_quote_at=_optional_dt(row["oldest_held_quote_us"]),
+        missing_held_quotes=row["missing_held_quotes"],
+        day_start_provisional=bool(row["day_start_provisional"]),
     )
 
 

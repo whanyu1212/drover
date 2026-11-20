@@ -17,6 +17,7 @@ from drover.core.models import (
     Position,
     Quote,
     RiskStateSnapshot,
+    RiskTransition,
     TriggerType,
     Urgency,
 )
@@ -161,6 +162,15 @@ def test_risk_mode_transitions_and_next_session_reset(store: StateStore, tmp_pat
     assert s_next.mode is PortfolioRiskMode.NORMAL
     assert s_next.day_start_equity == 1_005_000
     assert s_next.halted_at is None
+    transitions = store.risk_transitions(T0, next_day + timedelta(seconds=1))
+    assert [(t.mode, t.reason) for t in transitions] == [
+        (PortfolioRiskMode.NORMAL, "initial"),
+        (PortfolioRiskMode.DEFENSIVE, "drawdown_limit"),
+        (PortfolioRiskMode.HALTED, "kill_switch"),
+        (PortfolioRiskMode.NORMAL, "owner_reset"),
+        (PortfolioRiskMode.HALTED, "kill_switch"),
+        (PortfolioRiskMode.NORMAL, "session_rollover"),
+    ]
 
 
 def test_stale_step_keeps_forced_halt(store: StateStore) -> None:
@@ -182,8 +192,10 @@ def test_stale_step_keeps_forced_halt(store: StateStore) -> None:
             halt_committed.wait(timeout=0.5)
         return state
 
-    def observed_save(state: RiskStateSnapshot) -> None:
-        save_risk_state(state)
+    def observed_save(
+        state: RiskStateSnapshot, *, transition: RiskTransition | None = None
+    ) -> None:
+        save_risk_state(state, transition=transition)
         if state.mode is PortfolioRiskMode.HALTED:
             halt_committed.set()
 
@@ -534,3 +546,137 @@ def test_first_daily_evaluation_baseline(
 
     assert state.day_start_equity == day_start
     assert state.session_peak_equity == day_start
+
+
+def test_position_lag_keeps_broker_equity(store: StateStore) -> None:
+    engine = RiskEngine(store)
+    engine.update_risk_mode(at=T0)
+    at = T0 + timedelta(seconds=15)
+    # The broker balance includes a recent fill that is absent from the positions response.
+    store.publish_account(
+        [],
+        [Position(symbol="US.NVDA", qty=1000, avg_cost=163, market_value=163_000)],
+        CashBalance(
+            cash=789_820, buying_power=1_000_000, total_assets=992_420, market_value=202_600
+        ),
+        at=at,
+    )
+    store.upsert_quotes([_quote("US.NVDA", 163.0, at)], received_at=at)
+
+    state, trigger = engine.update_risk_mode(at=at)
+    assert (state.mode, trigger) == (PortfolioRiskMode.NORMAL, None)
+
+
+def test_quoted_loss_records_halt(store: StateStore) -> None:
+    engine = RiskEngine(store)
+    engine.update_risk_mode(at=T0)
+    account_at = T0 + timedelta(seconds=10)
+    quote_at = account_at + timedelta(seconds=2)
+    store.publish_account(
+        [],
+        [
+            Position(symbol="US.NVDA", qty=1_000, avg_cost=163, market_value=163_000),
+            Position(symbol="US.NEW", qty=100, avg_cost=100, market_value=10_000),
+        ],
+        CashBalance(cash=827_000, buying_power=1e6, total_assets=1e6, market_value=173_000),
+        at=account_at,
+    )
+    store.upsert_quotes([_quote("US.NVDA", 125, quote_at)], received_at=quote_at)
+
+    state, _ = engine.update_risk_mode(at=quote_at)
+    assert state.mode is PortfolioRiskMode.HALTED
+    [transition] = store.risk_transitions(account_at, quote_at + timedelta(seconds=1))
+    assert (
+        transition.at,
+        transition.previous_mode,
+        transition.mode,
+        transition.reason,
+        transition.equity,
+        transition.day_start_equity,
+        transition.broker_equity,
+        transition.account_received_at,
+        transition.cash_received_at,
+        transition.oldest_held_quote_at,
+        transition.missing_held_quotes,
+    ) == (
+        quote_at,
+        PortfolioRiskMode.NORMAL,
+        PortfolioRiskMode.HALTED,
+        "day_loss_limit",
+        962_000,
+        1_000_000,
+        1_000_000,
+        account_at,
+        account_at,
+        quote_at,
+        1,
+    )
+
+
+@pytest.mark.parametrize("later_market_value", [99_900.0, 99_960.0])
+def test_balance_mark_avoids_double_loss(store: StateStore, later_market_value: float) -> None:
+    engine = RiskEngine(store)
+    engine.update_risk_mode(at=T0)
+    at = T0 + timedelta(seconds=15)
+    # Positions mark the shares earlier than the balance. The latest quote agrees
+    # with the newer broker balance, which has already absorbed that price move.
+    store.publish_account(
+        [],
+        [Position(symbol="US.NVDA", qty=1_000, avg_cost=100, market_value=100_000)],
+        CashBalance(
+            cash=965_020 - later_market_value,
+            buying_power=1_000_000,
+            total_assets=965_020,
+            market_value=later_market_value,
+        ),
+        at=at,
+    )
+    store.upsert_quotes([_quote("US.NVDA", later_market_value / 1_000, at)], received_at=at)
+
+    state, _ = engine.update_risk_mode(at=at)
+    assert state.mode is PortfolioRiskMode.DEFENSIVE
+    [transition] = store.risk_transitions(at, at + timedelta(seconds=1))
+    assert transition.equity == pytest.approx(965_020)
+
+
+@pytest.mark.parametrize(
+    ("price", "mode", "reason"),
+    [
+        (60, PortfolioRiskMode.HALTED, "day_loss_limit"),
+        (99, PortfolioRiskMode.NORMAL, "baseline_reconciled"),
+    ],
+)
+def test_late_reconciliation_restores_baseline(
+    store: StateStore, price: int, mode: PortfolioRiskMode, reason: str
+) -> None:
+    reported = 1_000 * price
+    equity = 900_000 + reported
+    cash = CashBalance(
+        cash=900_000, buying_power=900_000, total_assets=equity, market_value=reported
+    )
+    # Positions can lead the balance, too. Keep buys paused and retry the day baseline.
+    lagged = Position(symbol="US.NVDA", qty=1_000, avg_cost=100, market_value=reported + 1_000)
+    quote = _quote("US.NVDA", price).model_copy(update={"prev_close": 100})
+    store.upsert_quotes([quote], received_at=T0)
+    store.publish_account([], [lagged], cash, at=T0)
+    engine = RiskEngine(store)
+    first, _ = engine.update_risk_mode(at=T0)
+    assert first.mode is PortfolioRiskMode.NORMAL
+    assert first.day_start_equity == equity and first.day_start_provisional
+    decision = engine.evaluate_plan(
+        _target("US.AAPL", stop_price=195), tradable_symbols={"US.AAPL"}, at=T0
+    )
+    assert decision.rejection_reason is not None
+    assert "broker market value is below reported positions" in decision.rejection_reason
+
+    at = T0 + timedelta(seconds=15)
+    reconciled = lagged.model_copy(update={"market_value": reported})
+    store.publish_account([], [reconciled], cash, at=at)
+    later, _ = RiskEngine(store).update_risk_mode(at=at)
+    assert later.mode is mode
+    assert later.day_start_equity == 1_000_000 and not later.day_start_provisional
+    transitions = store.risk_transitions(T0, at + timedelta(seconds=1))
+    assert [(t.reason, t.day_start_provisional) for t in transitions] == [
+        ("initial", True),
+        (reason, False),
+    ]
