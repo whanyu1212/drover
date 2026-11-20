@@ -26,14 +26,27 @@ Early closes (13:00 ET, such as the day after Thanksgiving) move the gate to 12:
 
    The commands below use `data/drover.db`; substitute the account's file throughout.
 
-2. **Back up the database** (skip on its first run, when the file does not exist yet):
+2. **Update the checkout, then leave it alone.** With the core stopped, bring `main` up to
+   date:
+
+   ```bash
+   git switch main && git pull --ff-only
+   ```
+
+   While the core runs, do not pull, switch branches or edit files in this checkout: the
+   running process would load a mix of old and new code. Do other work in a separate worktree.
+
+3. **Back up the database** (skip on its first run, when the file does not exist yet):
 
    ```bash
    mkdir -p data/backups
    sqlite3 data/drover.db ".backup 'data/backups/drover-$(date +%Y%m%d-%H%M).db'"
    ```
 
-3. **Write the session config.** It enables the kill switch and the daily credit budget, which
+   The first start after an update that changes the schema migrates the file in place, and
+   this backup is the only way back.
+
+4. **Write the session config.** It enables the kill switch and the daily credit budget, which
    are both off by default. Keep it in `data/` so it is not committed:
 
    ```bash
@@ -45,18 +58,24 @@ Early closes (13:00 ET, such as the day after Thanksgiving) move the gate to 12:
 
    The 200 is an example: set `max_daily_credits` from the previous session's spend, shown in
    its session report. When it runs out, agent work stops for the day and the deterministic
-   risk handling continues.
+   risk handling continues. That includes the 15:45 pre-close review: on 19 Nov 2026 a budget
+   of 100 ran out at 15:43 and the review was skipped, so leave headroom.
 
-4. **Check the broker login and the account.** If the refresh token has expired, log in again
+5. **Check the broker login and the account.** If the refresh token has expired, log in again
    with `uv run python spikes/moomoo_oauth.py login`. Confirm in the moomoo app that the paper
-   account has no positions or open orders you do not expect.
+   account has no positions or open orders you do not expect. A position held overnight
+   should be there, and the core picks it up with its stop when it starts.
 
-5. **Keep the moomoo login for the core alone.** While the core runs, do not start any other
+6. **Keep the moomoo login for the core alone.** While the core runs, do not start any other
    process that uses the stored login: smoke checks, polling probes, screen dry runs or a
    second core. Each one refreshes the login, and moomoo then revokes the core's access token
    a few minutes later. The core refreshes and retries when that happens, but every
    such refresh costs a failed poll, and an order placed at that moment goes through the
    look-up-by-ref path. The dashboard does not use the login and is safe to run.
+
+7. **Keep the Mac awake.** Plug in the power and leave the lid open. The start command runs
+   the core under `caffeinate`, which stops the machine from sleeping until the core exits. A
+   sleeping machine checks no stops.
 
 ## Start
 
@@ -64,7 +83,7 @@ In one terminal, start the core. A fixed watchlist trades only `--watchlist`; wi
 `--fixed-watchlist` the 08:45 and 10:05 screens choose the symbols.
 
 ```bash
-uv run --env-file .env python scripts/run_core.py --account <PAPER_ACCOUNT_ID> \
+caffeinate -is uv run --env-file .env python scripts/run_core.py --account <PAPER_ACCOUNT_ID> \
   --db data/drover.db --config data/session.json 2>&1 | tee -a "data/core-$(date +%Y%m%d).log"
 ```
 
@@ -74,6 +93,8 @@ Check the first lines of the log:
 - `AccountBindingError` means the database belongs to another account. Stop, and fix `--db`;
   do not delete the binding.
 - The first run on a new or pre-v8 database logs that the account was bound.
+- `rebuilt state: N symbols, M new fills` shows what was rebuilt from the broker. After an
+  overnight hold or a restart, check the positions against the moomoo app.
 
 In a second and third terminal, start the dashboard:
 
@@ -98,6 +119,12 @@ Watch for:
   loss 3.5%, or the kill switch) cancels working orders and sells the long positions.
 - **Execution issues:** the dashboard's unresolved issues, such as `EXIT_BLOCKED`,
   `STOP_UNPROTECTED`, `OUTCOME_UNKNOWN` or `AGENT_BUDGET_EXHAUSTED`.
+- **Refused cancels:** a single `CANCEL_FAILED` usually means the order filled a few seconds
+  before the cancel reached the broker; the next sync records the fill and resolves it. The
+  same order failing on every tick means the core cannot sync with the broker: look for
+  `tick processing failed` in the log.
+- **Repeated tick failures:** `tick processing failed` on every tick means the core is not
+  reading the account, so it is not managing positions. Stop it and investigate.
 
 The core log records each completed `account_refresh` with the UTC receipt time used for
 freshness and the refresh duration in milliseconds. Consecutive `received_at` values give
@@ -122,6 +149,10 @@ There are two ways to stop, and they leave the account in different states.
 To restart, run the same start command. The core rebuilds orders, fills and positions from the
 broker before it trades again, and its order references prevent duplicate submissions.
 
+**Applying a fix during the session:** stop the core with Ctrl-C first, then update the
+checkout, then start it again. Positions are unprotected in between, so have the fix merged
+before stopping.
+
 **Resuming the same day after a halt or `DEFENSIVE`:** remove `data/KILL` if it exists, stop
 the core with Ctrl-C, and start it once with `--reset-risk` added to the start command. The core
 returns to `NORMAL` and measures the rest of the day's loss limits from current equity. Sell
@@ -143,7 +174,7 @@ restarts, or it would also clear a new halt.
    ```
 
 4. **Stop the core** with Ctrl-C, then stop the dashboard.
-5. **Back up the database** again, as in step 2 of the pre-session checks.
+5. **Back up the database** again, as in step 3 of the pre-session checks.
 
 ## Drills
 
