@@ -7,6 +7,10 @@ through that day. A blocked entry simply removes its round trip and that trip's 
 This is a counterfactual over what actually filled, not a replay. Knock-on effects are ignored:
 the cash a blocked trip would have freed, the different decisions the agent might have made, and
 any later trips that only happened because of the blocked one all stay exactly as recorded.
+
+A position held at the open was entered on an earlier day, so it becomes a carried trip: it shapes
+the guards' view of the book (open positions per sector, stops taken today) but is never blocked,
+and its P&L is left out of the day's totals, which cover today's entries only.
 """
 
 import re
@@ -16,7 +20,7 @@ from datetime import datetime, timedelta
 
 from pydantic import BaseModel, ConfigDict
 
-from drover.core.models import Fill, OrderSide, SymbolPlan
+from drover.core.models import Fill, OrderSide, Position, SymbolPlan
 from drover.research.attribution import STOP_EXIT_PREFIX
 
 _PLAN_REF = re.compile(r"plan-(\d+):\d+")
@@ -28,11 +32,12 @@ class RoundTrip(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     symbol: str
-    entry_at: datetime  # the first buy fill
+    entry_at: datetime  # the first buy fill, or the session open for a carried trip
     exit_at: datetime | None  # the fill that brought the position back to zero; None if open
     qty: int  # peak shares held
     pnl: float  # sell proceeds - buy cost, plus the open shares at their mark
     stopped: bool  # closed by a deterministic Lane 0 stop
+    carried: bool = False  # held at the open, so entered on an earlier day
 
     def is_open_at(self, at: datetime) -> bool:
         """Whether the position was held at `at`."""
@@ -40,7 +45,10 @@ class RoundTrip(BaseModel):
 
 
 class GuardOutcome(BaseModel):
-    """The trips a guard let through and the ones it would have blocked."""
+    """The trips a guard let through and the ones it would have blocked.
+
+    Carried trips are always in `admitted` but count toward neither P&L total.
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -49,8 +57,8 @@ class GuardOutcome(BaseModel):
 
     @property
     def pnl(self) -> float:
-        """The day's P&L over the admitted trips only."""
-        return sum(trip.pnl for trip in self.admitted)
+        """The P&L of today's admitted entries; carried trips are excluded."""
+        return sum(trip.pnl for trip in self.admitted if not trip.carried)
 
     @property
     def blocked_pnl(self) -> float:
@@ -69,6 +77,7 @@ class _OpenTrip:
     held: int = 0
     peak: int = 0
     cash: float = 0.0  # sell proceeds - buy cost so far
+    carried: bool = False
 
     def apply(self, fill: Fill) -> None:
         sign = 1 if fill.side is OrderSide.BUY else -1
@@ -84,25 +93,35 @@ class _OpenTrip:
             qty=self.peak,
             pnl=pnl,
             stopped=stopped,
+            carried=self.carried,
         )
 
 
 def build_round_trips(
-    fills: Sequence[Fill], plan_revisions: Sequence[SymbolPlan], marks: Mapping[str, float]
+    fills: Sequence[Fill],
+    plan_revisions: Sequence[SymbolPlan],
+    marks: Mapping[str, float],
+    *,
+    opening: Sequence[Position] = (),
+    opened_at: datetime | None = None,
 ) -> list[RoundTrip]:
     """Group long-only fills into round trips, ordered by entry time.
 
     Args:
-        fills: one session's fills; every position must start flat.
+        fills: one session's fills.
         plan_revisions: the plans the fills' refs point at, to tell stop exits apart.
         marks: a price per symbol, used only for trips still open after the last fill.
+        opening: positions held at the open; each with shares starts a carried trip at its
+            average cost, which today's buys join until it is flat. Rows at zero are ignored.
+        opened_at: the carried trips' entry time (the session open); required with `opening`.
 
     Raises:
-        ValueError: a sell exceeds the open position, a closing fill's ref names no plan, or a
-            trip is still open and its symbol has no mark.
+        ValueError: an opening position is short, `opening` is given without `opened_at`, a sell
+            exceeds the open position, a closing fill's ref names no plan, or a trip is still
+            open and its symbol has no mark.
     """
     reasons = {plan.plan_id: plan.reason for plan in plan_revisions}
-    open_trips: dict[str, _OpenTrip] = {}
+    open_trips = _carried_trips(opening, opened_at)
     trips: list[RoundTrip] = []
     for fill in sorted(fills, key=lambda f: f.ts):
         trip = open_trips.get(fill.symbol)
@@ -130,6 +149,28 @@ def build_round_trips(
     return sorted(trips, key=lambda t: t.entry_at)
 
 
+def _carried_trips(opening: Sequence[Position], opened_at: datetime | None) -> dict[str, _OpenTrip]:
+    if not opening:
+        return {}
+    if opened_at is None:
+        raise ValueError("opening positions need opened_at, the session open")
+    trips: dict[str, _OpenTrip] = {}
+    for position in opening:
+        if position.qty < 0:
+            raise ValueError(f"opening position in {position.symbol} is short ({position.qty})")
+        if position.qty == 0:
+            continue
+        trips[position.symbol] = _OpenTrip(
+            position.symbol,
+            opened_at,
+            held=position.qty,
+            peak=position.qty,
+            cash=-position.qty * position.avg_cost,
+            carried=True,
+        )
+    return trips
+
+
 def _plan_id(fill: Fill) -> int:
     match = _PLAN_REF.fullmatch(fill.ref)
     if match is None:
@@ -138,7 +179,7 @@ def _plan_id(fill: Fill) -> int:
 
 
 def pause_after_stops(count: int, pause: timedelta | None) -> Guard:
-    """Block entries once `count` admitted trips have been stopped out.
+    """Block entries once `count` admitted trips, carried ones included, have been stopped out.
 
     With `pause=None` the block lasts for the rest of the day. With a `pause`, only stops whose
     exit falls within `(entry - pause, entry]` count, so the block lifts as they age out.
@@ -159,11 +200,16 @@ def pause_after_stops(count: int, pause: timedelta | None) -> Guard:
 
 
 def entry_pace(max_entries: int, window: timedelta) -> Guard:
-    """Block an entry when `max_entries` admitted trips entered within `(entry - window, entry]`."""
+    """Block an entry when `max_entries` of today's entries fall within `(entry - window, entry]`.
+
+    Carried trips were entered on an earlier day and do not count.
+    """
 
     def blocked(admitted: Sequence[RoundTrip], candidate: RoundTrip) -> bool:
         at = candidate.entry_at
-        recent = sum(1 for trip in admitted if at - window < trip.entry_at <= at)
+        recent = sum(
+            1 for trip in admitted if not trip.carried and at - window < trip.entry_at <= at
+        )
         return recent >= max_entries
 
     return blocked
@@ -172,7 +218,8 @@ def entry_pace(max_entries: int, window: timedelta) -> Guard:
 def sector_limit(max_open: int, sectors: Mapping[str, str]) -> Guard:
     """Block an entry when `max_open` admitted trips in its sector are open at its entry.
 
-    Symbols missing from `sectors` are never blocked by this guard.
+    Carried trips count as open positions. Symbols missing from `sectors` are never blocked by
+    this guard.
     """
 
     def blocked(admitted: Sequence[RoundTrip], candidate: RoundTrip) -> bool:
@@ -189,9 +236,12 @@ def sector_limit(max_open: int, sectors: Mapping[str, str]) -> Guard:
 
 
 def apply_guard(trips: Sequence[RoundTrip], guard: Guard) -> GuardOutcome:
-    """Walk the trips in entry order; a blocked trip does not count toward later decisions."""
+    """Walk the trips in entry order; a blocked trip does not count toward later decisions.
+
+    A carried trip is always admitted, since a guard cannot block an entry made on an earlier day.
+    """
     admitted: list[RoundTrip] = []
     blocked: list[RoundTrip] = []
     for trip in sorted(trips, key=lambda t: t.entry_at):
-        (blocked if guard(admitted, trip) else admitted).append(trip)
+        (blocked if not trip.carried and guard(admitted, trip) else admitted).append(trip)
     return GuardOutcome(admitted=tuple(admitted), blocked=tuple(blocked))

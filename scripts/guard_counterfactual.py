@@ -5,9 +5,9 @@ and, for each candidate guard, removes the round trips it would have blocked. Th
 counterfactual over the recorded fills, not a replay: freed cash and different agent decisions
 are ignored. Trips still open at the close are marked at the last quote received by then.
 
-Known limit: a session that starts with a position already held is refused, because round trips
-are built from a flat start. Opening holdings come from the last account observation received
-by the open.
+Positions held at the open come from the last account observation received by then. They are
+carried trips: they count toward sector limits and stop counts, but no guard can block them and
+their P&L is left out of the day's totals, which cover today's entries only.
 """
 
 import argparse
@@ -19,7 +19,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from drover.core import market_calendar
 from drover.core.market_calendar import NEW_YORK, Session
-from drover.core.models import SessionActivity
+from drover.core.models import Position, SessionActivity
 from drover.core.store import StateStore
 from drover.research.guards import (
     Guard,
@@ -52,8 +52,8 @@ def _candidate_guards(sectors: Mapping[str, str] | None) -> list[tuple[str, Guar
 
 def _read_session(
     path: Path, session: Session
-) -> tuple[SessionActivity, dict[str, float], list[str] | None]:
-    """The session's activity, last quotes by the close, and the symbols held at the open.
+) -> tuple[SessionActivity, dict[str, float], list[Position] | None]:
+    """The session's activity, last quotes by the close, and the positions held at the open.
 
     The holdings are None when no account observation was recorded by the open.
     """
@@ -64,13 +64,10 @@ def _read_session(
     try:
         activity = store.session_activity(day_start, day_start + timedelta(days=1))
         observations = store.account_history(as_of=session.open)
-        held = (
-            sorted(p.symbol for p in observations[-1].positions if p.qty != 0)
-            if observations
-            else None
-        )
+        held = [p for p in observations[-1].positions if p.qty != 0] if observations else None
         marks: dict[str, float] = {}
-        for symbol in {fill.symbol for fill in activity.fills}:
+        symbols = {fill.symbol for fill in activity.fills} | {p.symbol for p in held or ()}
+        for symbol in symbols:
             quotes = [q for q in store.quote_history(symbol) if q.received_at <= session.close]
             if quotes:
                 marks[symbol] = quotes[-1].quote.last_price
@@ -80,9 +77,10 @@ def _read_session(
 
 
 def _ending(trip: RoundTrip) -> str:
+    prefix = "carried, " if trip.carried else ""
     if trip.exit_at is None:
-        return "open"
-    return "stop" if trip.stopped else "other"
+        return f"{prefix}open"
+    return f"{prefix}{'stop' if trip.stopped else 'other'}"
 
 
 def _print_report(
@@ -91,14 +89,22 @@ def _print_report(
     trips: Sequence[RoundTrip],
     guards: Sequence[tuple[str, Guard]],
 ) -> None:
-    actual = sum(trip.pnl for trip in trips)
-    print(f"Session {session_date}: {len(trips)} round trips from {fill_count} fills")
+    actual = sum(trip.pnl for trip in trips if not trip.carried)
+    carried = sum(trip.carried for trip in trips)
+    print(
+        f"Session {session_date}: {len(trips)} round trips ({carried} carried in) "
+        f"from {fill_count} fills"
+    )
     print()
     print(f"{'entry ET':<9}{'symbol':<10}{'qty':>6}{'pnl':>12}  ended")
     for trip in trips:
         entry = trip.entry_at.astimezone(NEW_YORK).strftime("%H:%M:%S")
         print(f"{entry:<9}{trip.symbol:<10}{trip.qty:>6}{trip.pnl:>12,.2f}  {_ending(trip)}")
     print(f"{'actual day P&L':<25}{actual:>12,.2f}")
+    print(
+        "Carried positions count toward sector limits and stop counts; their P&L is excluded "
+        "from every day P&L."
+    )
     print()
     print(
         f"{'guard':<32}{'blocked':>8}{'blocked P&L':>13}{'day P&L':>12}{'vs actual':>12}"
@@ -149,14 +155,14 @@ def main() -> None:
             f"{args.session_date}: no account observation was recorded by the open, so a flat "
             "start cannot be confirmed\n",
         )
-    if held:
-        parser.exit(
-            1,
-            f"{args.session_date}: positions held at the open in {', '.join(held)}; sessions "
-            "that start with a holding are not supported\n",
-        )
     try:
-        trips = build_round_trips(activity.fills, activity.plan_revisions, marks)
+        trips = build_round_trips(
+            activity.fills,
+            activity.plan_revisions,
+            marks,
+            opening=held,
+            opened_at=session.open,
+        )
     except ValueError as err:
         parser.exit(1, f"{args.session_date}: {err}\n")
     _print_report(session.day, len(activity.fills), trips, _candidate_guards(sectors))
