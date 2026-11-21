@@ -1,14 +1,15 @@
-"""Replay a fixed-watchlist session offline, or export one from a recorded database.
+"""Replay a recorded session offline, or export one from a recorded database.
 
 A session after the database's first one starts from the backup taken before its startup:
 pass it as `--initial-db` to both `export` and `replay`. Pass the session's config JSON to
-`export` as `--config` to replay the session's risk limits rather than the defaults.
+`export` as `--config` to replay the session's risk limits rather than the defaults, and
+`--until HH:MM` to end the exported window at that New York time.
 """
 
 import argparse
 import asyncio
 import sys
-from datetime import date
+from datetime import date, time
 from pathlib import Path
 
 from pydantic import ValidationError
@@ -27,7 +28,11 @@ def _replay(args: argparse.Namespace) -> None:
 def _export(args: argparse.Namespace) -> None:
     config = None if args.config is None else RiskConfig.from_json_file(args.config)
     session = export_database(
-        args.database, args.session_date, initial_state=args.initial_db, risk_config=config
+        args.database,
+        args.session_date,
+        initial_state=args.initial_db,
+        risk_config=config,
+        until=args.until,
     )
     output = f"{session.model_dump_json(indent=2, exclude_defaults=True)}\n"
     if args.output is None:
@@ -61,6 +66,11 @@ def main() -> None:
         help="backup of the database taken before the session's startup",
     )
     export.add_argument("--config", type=Path, help="the session's risk config JSON")
+    export.add_argument(
+        "--until",
+        type=time.fromisoformat,
+        help="end the window at this New York time (HH:MM), dropping later frames and output",
+    )
     export.set_defaults(run=_export, source="database")
     args = parser.parse_args()
     source: Path = getattr(args, args.source)

@@ -136,8 +136,8 @@ Each frame's `at` is the receipt time for its quotes and bar revisions. Use one 
 trading date covered by the project calendar and strictly increasing frame times. The first
 frame seeds market data and needs a quote for each watchlist symbol and starting position.
 Later frames may include 15-minute bar observations, fills by order reference, and decision
-turns in invocation order. Market observations cover the fixed watchlist, starting positions
-and the core's regime benchmarks.
+turns in invocation order. Market observations cover the symbols on the watchlist at any
+point in the session, starting positions and the core's regime benchmarks.
 Each turn identifies its run label and evaluated symbols, including turns without a plan
 submission. A frame without a quote leaves the previous quote's receipt unchanged. A forming
 bar cannot become a closed bar until a closing observation arrives. Daily bars provide context.
@@ -198,28 +198,56 @@ session recorded plans and none carries its `config_hash`, and stores it in the 
 without `kill_switch_path`, so a replay never reads a kill switch file. Without it, replay
 runs the default risk config.
 
+`--until HH:MM` ends the exported window at that New York time: later frames are dropped,
+and so is any turn or screen whose output arrives after it. Records after the cutoff are not
+checked, so the part of a session before it stops being reproducible can still be replayed.
+A window that ends before the close replays without a closing report.
+
 A session can be exported when the database is schema v10 or later and holds, for that date:
 
-- exactly one core startup, with a fixed watchlist;
-- an account observation from that startup; positions in it need `--initial-db`;
+- a first core startup, with a fixed watchlist or in discovery mode, and any later
+  restarts in the same mode; a restart without a stored watchlist must trade the first
+  startup's watchlist, since replay restarts the core with it;
+- an account observation from the first startup; positions in it need `--initial-db`;
 - no plan revision from before the startup, unless `--initial-db` is given;
-- quotes for every watchlist symbol and held position in the first poll, and only
+- quotes for every startup watchlist symbol and held position in the first poll, and only
   15-minute and daily bars;
-- orders placed by that session's core, each with its fills recorded;
-- only Decision turns that returned or timed out and finished processing, one at a time:
-  no turn starts before the previous one delivered its output.
+- orders placed by that session's cores, each with its fills recorded;
+- only Decision turns that returned or timed out and finished processing, and screens with
+  their Shortlist run, one at a time: none starts before the previous one delivered its
+  output, and none runs across a restart.
 
 Replay starts each turn at a frame at its recorded start time and delivers its output at
 the frame of its recorded output time. Frames that arrive while a turn runs reach the core
 as they did live, so a stop can still supersede the turn's late output.
 
+In a discovery session the core starts in discovery mode, and replay serves its screens
+from the recording without running the ranker, the broker screen or the Shortlist agent.
+A screen starts at the frame of its recorded screen time, holds the agent worker like a
+turn, and delivers at its output: the receipt of the quotes it primed for the symbols it
+added, the time it committed when it added none, or the end of its Shortlist run when it
+committed nothing and the prior watchlist stayed. Delivery commits the recorded watchlist,
+drops the plans and pending triggers of symbols it removed (held symbols and symbols with
+open orders stay tradable), stores the bars and quotes it primed, and records a Shortlist
+run with the recorded credits. The primed bars go straight to the store, as they did live,
+so they never fire bar-close triggers. One approximation remains: replay commits at the
+output frame, a moment after the recorded commit, and does not prime the trigger detector
+for added symbols, so their first tick anchors their watch levels instead.
+
+A later core startup on the same date becomes a restart frame at the restarting core's
+first quotes, carrying what it received while starting, including fills first seen in its
+rebuild. There replay builds a new core on the same store and broker fake and starts it, so
+in-memory scheduler state resets as it did live; orders still open at the restart carry
+over in the broker fake. The broker fake stamps a fill when replay applies it, so a fill
+that arrived while the core was down carries the restart's time rather than the broker's.
+
 Anything else stops the export with an error that names the record. That covers a core
-running across midnight, a restart, discovery mode and watchlist changes, open orders
-carried into the session, orders first seen through a broker sync, unmapped order
-statuses, and failed or interrupted turns. Without `--initial-db`, a replay starts from an
-empty store and a flat account, so an earlier session's plans would shift the plan IDs that
-order references name; `export` refuses such a session and asks for the pre-session
-database.
+running across midnight, a restart in the other watchlist mode, open orders carried into
+the session from before its first startup, orders first seen through a broker sync,
+unmapped order statuses, failed or interrupted turns, and screens cut short before their
+Shortlist run or their prime quotes. Without `--initial-db`, a replay starts from an empty
+store and a flat account, so an earlier session's plans would shift the plan IDs that order
+references name; `export` refuses such a session and asks for the pre-session database.
 
 ### Read-only polling measurements
 

@@ -175,12 +175,14 @@ async def record_session(
     days_later: int = 0,
     scenario: Scenario = "stop_exit",
     risk_config: RiskConfig = DEFAULT_RISK_CONFIG,
+    restart: bool = False,
 ) -> None:
     """Run a whole session against the store at `path`, stopping after the step at `until`.
 
     The session is `days_later` days after 16 Nov 2026 and runs `scenario`, against a new
     paper account or `account`, kept from an earlier session. Each Decision turn delivers its
-    output `turn_duration` after it starts.
+    output `turn_duration` after it starts. With `restart`, the core stops before the entry's
+    fill reaches it, and a new core on the same database rebuilds it five seconds later.
     """
     shift = timedelta(days=days_later)
     account = account or paper_account()
@@ -201,6 +203,7 @@ async def record_session(
         await core.startup()
 
         entry_at = FIRST_BAR_CLOSE + shift + timedelta(seconds=6)
+        fill_at = entry_at + timedelta(seconds=5)
         stop_at = PRE_CLOSE + shift - timedelta(seconds=5)
 
         def fill_open_order(qty: int | None, price: float) -> None:
@@ -215,8 +218,11 @@ async def record_session(
                     entry_at,
                     lambda: publish_first_bar(broker, entry_at, end=FIRST_BAR_CLOSE + shift),
                 ),
-                (entry_at + timedelta(seconds=5), lambda: fill_open_order(entry_qty, 142.20)),
+                (fill_at, lambda: fill_open_order(entry_qty, 142.20)),
             ]
+            if restart:
+                # The restarted core's first step, after its rebuild.
+                steps.append((fill_at + timedelta(seconds=10), lambda: None))
         if scenario != "hold_overnight":
             steps.append((stop_at, lambda: set_price(broker, stop_at, 139.50)))
         steps.append((PRE_CLOSE + shift, lambda: None))
@@ -230,6 +236,14 @@ async def record_session(
                 break
             clock.now = at
             broker_event()
+            if restart and at == fill_at:
+                # The core stops without polling the fill, so only its successor sees it.
+                store.close()
+                clock.now += timedelta(seconds=5)
+                store = StateStore(path)
+                core = fixed_core(store, broker, clock, timed_decision, risk_config)
+                await core.startup()
+                continue
             await core.step()
     finally:
         store.close()

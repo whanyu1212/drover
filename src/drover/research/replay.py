@@ -1,4 +1,4 @@
-"""Replay one fixed-watchlist session from a versioned, point-in-time fixture."""
+"""Replay one recorded session from a versioned, point-in-time fixture."""
 
 import asyncio
 import hashlib
@@ -38,14 +38,16 @@ from drover.core.models import (
     Fill,
     OrderRequest,
     OrderSide,
+    PendingTrigger,
     PlanUpdate,
     Position,
     Quote,
     ReceivedBar,
     SessionReport,
     SymbolPlan,
+    WatchlistEntry,
 )
-from drover.core.scheduler import DroverCore
+from drover.core.scheduler import DroverCore, ScreenHandler
 from drover.core.store import StateStore
 from drover.risk.config import DEFAULT_RISK_CONFIG, RiskConfig
 
@@ -143,14 +145,63 @@ class ReplayDecision(_ReplayModel):
         return self
 
 
+def _check_bars(bars: Sequence[Bar]) -> None:
+    for bar in bars:
+        if bar.end.utcoffset() is None:
+            raise ValueError("bar close timestamps must have a time zone")
+        if bar.interval not in (BarInterval.M15, BarInterval.DAY):
+            raise ValueError("replay supports 15m bars and 1d context")
+        if not all(map(isfinite, (bar.open, bar.high, bar.low, bar.close))):
+            raise ValueError(f"{bar.symbol} bar prices must be finite")
+
+
+class ReplayScreen(_ReplayModel):
+    """One recorded screen, delivered at the frame of its output.
+
+    `entries` is the reconciled watchlist the screen committed, or None when it committed
+    nothing and the prior watchlist stayed. `primed_bars` are the bars the screen backfilled
+    for the symbols it added; they reach the store directly, never as bar closes.
+    """
+
+    started_at: AwareDatetime
+    phase: Literal["pre_open", "post_open"]
+    bootstrap: bool = False
+    entries: tuple[WatchlistEntry, ...] | None = None
+    primed_bars: tuple[Bar, ...] = ()
+    credits: FiniteFloat = Field(default=0.0, ge=0)
+
+    @property
+    def symbols(self) -> tuple[str, ...]:
+        """The committed watchlist's symbols, empty when the screen committed nothing."""
+        return tuple(entry.symbol for entry in self.entries or ())
+
+    @model_validator(mode="after")
+    def _validate_commit(self) -> Self:
+        if len(self.symbols) != len(set(self.symbols)):
+            raise ValueError(f"screen at {self.started_at} commits duplicate symbols")
+        _check_bars(self.primed_bars)
+        if stray := {bar.symbol for bar in self.primed_bars} - set(self.symbols):
+            raise ValueError(
+                f"screen at {self.started_at} primes bars for symbols it did not commit: "
+                f"{', '.join(sorted(stray))}"
+            )
+        return self
+
+
 class ReplayFrame(_ReplayModel):
-    """One core tick. Market inputs and fills become available at this receipt time."""
+    """One core tick. Market inputs and fills become available at this receipt time.
+
+    A restart frame is where a new core starts on the same store and broker, instead of a
+    tick; it carries what that core received while starting, and no agent output.
+    """
 
     at: AwareDatetime
     quotes: tuple[Quote, ...] = ()
     bars: tuple[Bar, ...] = ()
     fills: tuple[ReplayFill, ...] = ()
     decisions: tuple[ReplayDecision, ...] = ()
+    screens: tuple[ReplayScreen, ...] = ()
+    restart: bool = False
 
     @model_validator(mode="after")
     def _validate_receipts(self) -> Self:
@@ -160,16 +211,12 @@ class ReplayFrame(_ReplayModel):
             prices = (quote.last_price, quote.prev_close, quote.open, quote.high, quote.low)
             if not all(map(isfinite, prices)):
                 raise ValueError(f"{quote.symbol} quote prices must be finite")
-        for bar in self.bars:
-            if bar.end.utcoffset() is None:
-                raise ValueError("bar close timestamps must have a time zone")
-            if bar.interval not in (BarInterval.M15, BarInterval.DAY):
-                raise ValueError("replay supports 15m bars and 1d context")
-            if not all(map(isfinite, (bar.open, bar.high, bar.low, bar.close))):
-                raise ValueError(f"{bar.symbol} bar prices must be finite")
+        _check_bars(self.bars)
         for decision in self.decisions:
             if decision.available_at is not None and decision.available_at > self.at:
                 raise ValueError(f"decision {decision.label} is unavailable at {self.at}")
+        if self.restart and (self.decisions or self.screens):
+            raise ValueError(f"the restart frame at {self.at} cannot carry agent output")
         return self
 
 
@@ -178,11 +225,14 @@ class ReplaySession(_ReplayModel):
 
     The core starts from an empty store, or from the pre-session database whose SHA-256 is
     `initial_state_sha256`. It runs the session's `risk_config`, or the default without one.
+    `watchlist` is the watchlist at startup; a `discovery` session runs in discovery mode,
+    where recorded screens replace it.
     """
 
     version: Literal[1]
     session_date: date
     watchlist: tuple[UsSymbol, ...] = Field(min_length=1)
+    discovery: bool = False
     starting_cash: FiniteFloat = Field(default=1_000_000.0, gt=0)
     starting_positions: tuple[ReplayPosition, ...] = ()
     initial_state_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
@@ -216,26 +266,33 @@ class ReplaySession(_ReplayModel):
             raise ValueError(f"frame receipt times must be on {self.session_date} New York time")
         if any(first.at >= second.at for first, second in pairwise(self.frames)):
             raise ValueError("frame receipt times must be strictly increasing")
-        if self.frames[0].fills or self.frames[0].decisions:
+        startup = self.frames[0]
+        if startup.fills or startup.decisions or startup.screens or startup.restart:
             raise ValueError("the startup frame can only contain market data")
+        if not self.discovery and any(frame.screens for frame in self.frames):
+            raise ValueError("only a discovery-mode session can replay screens")
         self._validate_turns()
         # The broker marks held positions from the latest quote, so they need one from startup.
-        missing = {*self.watchlist, *held} - {quote.symbol for quote in self.frames[0].quotes}
+        missing = {*self.watchlist, *held} - {quote.symbol for quote in startup.quotes}
         if missing:
             raise ValueError(f"startup frame is missing quotes for {', '.join(sorted(missing))}")
-        tracked = {*self.watchlist, *held, *DEFAULT_REGIME_SYMBOLS}
+        screened = {
+            symbol for frame in self.frames for screen in frame.screens for symbol in screen.symbols
+        }
+        tracked = {*self.watchlist, *screened, *held, *DEFAULT_REGIME_SYMBOLS}
         observed = {item.symbol for frame in self.frames for item in (*frame.quotes, *frame.bars)}
         if untracked := observed - tracked:
             raise ValueError(f"market data has untracked symbols: {', '.join(sorted(untracked))}")
         return self
 
     def _validate_turns(self) -> None:
-        """Each turn starts at a frame after startup, and turns run one at a time, in order."""
+        """Each turn starts at a frame after a startup, one at a time, and not across a restart."""
         startup_at = self.frames[0].at
         frame_times = {frame.at for frame in self.frames}
+        restarts = [frame.at for frame in self.frames if frame.restart]
         previous: _Turn | None = None
         for turn in _recorded_turns(self.frames):
-            name = f"decision {turn.describe()}"
+            name = turn.describe()
             if turn.start_at not in frame_times:
                 raise ValueError(
                     f"{name} starts at {turn.start_at.isoformat()}, which has no frame"
@@ -250,31 +307,50 @@ class ReplaySession(_ReplayModel):
             if previous is not None and turn.start_at < previous.output_at:
                 raise ValueError(
                     f"{name} starts at {turn.start_at.isoformat()}, before the previous turn "
-                    f"{previous.decision.label} delivers at {previous.output_at.isoformat()}; "
+                    f"{previous.describe()} delivers at {previous.output_at.isoformat()}; "
                     "recorded turns must not overlap"
+                )
+            if restart := next(
+                (at for at in restarts if turn.start_at <= at < turn.output_at), None
+            ):
+                raise ValueError(
+                    f"{name} runs from {turn.start_at.isoformat()} to "
+                    f"{turn.output_at.isoformat()}, across the restart at {restart.isoformat()}"
                 )
             previous = turn
 
 
 @dataclass(frozen=True)
 class _Turn:
-    """A recorded turn, between the frame it starts at and the frame that carries its output."""
+    """A Decision turn or screen, between the frame it starts at and the one with its output."""
 
-    decision: ReplayDecision
+    work: ReplayDecision | ReplayScreen
     start_at: datetime
     output_at: datetime
 
     def describe(self) -> str:
-        return f"{self.decision.label} for {', '.join(self.decision.symbols)}"
+        if isinstance(self.work, ReplayScreen):
+            return f"{self.work.phase} screen"
+        return f"decision {self.work.label} for {', '.join(self.work.symbols)}"
 
 
 def _recorded_turns(frames: Sequence[ReplayFrame]) -> deque[_Turn]:
-    """Turns in recorded order. A turn without a start time starts at its output frame."""
-    return deque(
-        _Turn(decision=decision, start_at=decision.started_at or frame.at, output_at=frame.at)
-        for frame in frames
-        for decision in frame.decisions
-    )
+    """Turns in recorded order. A decision without a start time starts at its output frame."""
+    turns: deque[_Turn] = deque()
+    for frame in frames:
+        delivered = [
+            *(
+                _Turn(decision, start_at=decision.started_at or frame.at, output_at=frame.at)
+                for decision in frame.decisions
+            ),
+            *(
+                _Turn(screen, start_at=screen.started_at, output_at=frame.at)
+                for screen in frame.screens
+            ),
+        ]
+        # Stable, so decisions sharing a start keep their recorded order.
+        turns.extend(sorted(delivered, key=lambda turn: turn.start_at))
+    return turns
 
 
 class ReplayResult(_ReplayModel):
@@ -408,12 +484,13 @@ class ReplayBroker(FakeBroker):
             raise ReplayError(f"cannot apply fill for {fill.ref} at {at}: {err}") from err
 
 
-class _RecordedDecisions:
-    """The decision runner, served from one worker task that the replay starts and releases.
+class _RecordedWork:
+    """The decision runner and screen handler, served from one worker task the replay releases.
 
-    Live, a single agent worker runs one turn at a time while ticks continue. Here the worker
-    task enters the runner at a recorded start frame and waits there until the frame that
-    carries the turn's output releases it, so the harness and the worker never run at once.
+    Live, a single agent worker runs one Decision turn or screen at a time while ticks
+    continue. Here the worker task enters the runner or the screen handler at a recorded start
+    frame and waits there until the frame that carries the output releases it, so the harness
+    and the worker never run at once.
     """
 
     def __init__(self) -> None:
@@ -427,29 +504,65 @@ class _RecordedDecisions:
     def in_flight(self) -> _Turn | None:
         return self._turn
 
+    def _fail(self, err: ReplayError) -> None:
+        # The scheduler contains runner and screen errors. The harness surfaces this one.
+        if self._failure is None:
+            self._failure = err
+
     async def __call__(
         self, role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]
     ) -> AgentRun:
         run_line = prompt.partition("\n")[0]
         label = run_line.removeprefix("Run: ").partition(" at ")[0]
         try:
-            decision = self._enter(label)
+            decision = self._enter_decision(label)
             await self._release.wait()
             return await self._submit(role, decision, tools)
         except ReplayError as err:
-            # The scheduler contains runner errors. The harness surfaces this one after the call.
-            if self._failure is None:
-                self._failure = err
+            self._fail(err)
             return AgentRun(timed_out=True)
 
-    def _enter(self, label: str) -> ReplayDecision:
+    def screen_handler(
+        self,
+        store: StateStore,
+        broker: ReplayBroker,
+        ingestor: Ingestor,
+        clock: Callable[[], datetime],
+    ) -> ScreenHandler:
+        """The screen handler for a core that trades through `ingestor`."""
+
+        async def handle(trigger: PendingTrigger) -> None:
+            try:
+                screen = self._enter_screen(trigger)
+                await self._release.wait()
+                await _commit_screen(screen, trigger, store, broker, ingestor, at=clock())
+            except ReplayError as err:
+                self._fail(err)
+
+        return handle
+
+    def _enter_decision(self, label: str) -> ReplayDecision:
         self._entered.set()
         if self._turn is None:
             raise ReplayError(f"missing recorded decision for {label}")
-        decision = self._turn.decision
+        decision = self._turn.work
+        if isinstance(decision, ReplayScreen):
+            raise ReplayError(f"expected {self._turn.describe()}, core requested decision {label}")
         if decision.label != label:
             raise ReplayError(f"expected decision {decision.label}, core requested {label}")
         return decision
+
+    def _enter_screen(self, trigger: PendingTrigger) -> ReplayScreen:
+        self._entered.set()
+        # DiscoveryService reads any phase other than post_open as pre_open.
+        phase = "post_open" if trigger.details.get("phase") == "post_open" else "pre_open"
+        if self._turn is None or not isinstance(self._turn.work, ReplayScreen):
+            recorded = "nothing" if self._turn is None else self._turn.describe()
+            raise ReplayError(f"core requested a {phase} screen, but {recorded} is recorded there")
+        screen = self._turn.work
+        if screen.phase != phase:
+            raise ReplayError(f"expected {self._turn.describe()}, core requested a {phase} screen")
+        return screen
 
     async def _submit(
         self,
@@ -470,7 +583,7 @@ class _RecordedDecisions:
     async def start(
         self, turn: _Turn, step_once: Callable[[], Coroutine[Any, Any, bool]], at: datetime
     ) -> None:
-        """Run scheduler steps until one enters the runner for `turn`, and hold it there.
+        """Run scheduler steps until one enters the runner or screen handler, and hold it there.
 
         Raises:
             ReplayError: the core had no agent work for the turn, or requested another one.
@@ -493,15 +606,15 @@ class _RecordedDecisions:
             if not worker.result():
                 self._turn = None
                 raise ReplayError(
-                    f"unused recorded decision {turn.describe()} at {at.isoformat()}: the core "
-                    "had no work for the recorded turn"
+                    f"unused recorded {turn.describe()} at {at.isoformat()}: the core had no "
+                    "work for the recorded turn"
                 )
         if self._failure is not None:
             await self._finish()
             self._raise_failure(at)
 
     async def deliver(self, at: datetime) -> None:
-        """Release the turn in flight and wait until the core has applied its proposals."""
+        """Release the turn in flight and wait until the core has applied its output."""
         self._release.set()
         await self._finish()
         self._raise_failure(at)
@@ -517,7 +630,7 @@ class _RecordedDecisions:
 
     def _raise_failure(self, at: datetime) -> None:
         if self._failure is not None:
-            raise ReplayError(f"decision mismatch at {at}: {self._failure}") from self._failure
+            raise ReplayError(f"recorded turn mismatch at {at}: {self._failure}") from self._failure
 
     async def stop(self) -> None:
         """Cancel a worker left in flight by an error, and wait for it to unwind."""
@@ -529,18 +642,110 @@ class _RecordedDecisions:
         await asyncio.wait((worker,))
 
 
-def _check_evaluated(turn: _Turn, store: StateStore, at: datetime) -> None:
-    """The core's newest run is the delivered turn, started at its recorded frame."""
-    expected = [turn.decision.symbols]
-    observed = [run.symbols for run in store.agent_runs(limit=1) if run.started_at == turn.start_at]
-    if observed != expected:
+async def _commit_screen(
+    screen: ReplayScreen,
+    trigger: PendingTrigger,
+    store: StateStore,
+    broker: ReplayBroker,
+    ingestor: Ingestor,
+    *,
+    at: datetime,
+) -> None:
+    """Apply a recorded screen at `at` the way `DiscoveryService.run_screen` commits one.
+
+    The recorded entries are already the reconciled watchlist, so neither the ranker nor the
+    reconciler runs. Added symbols get the recorded bars and the frame's quotes, as the screen
+    primed them; the trigger detector is not primed, so their first tick anchors their levels.
+    """
+    screen_id = store.record_screen(
+        phase=screen.phase,
+        bootstrap=screen.bootstrap,
+        at=screen.started_at,
+        universe_count=0,
+        candidates=(),
+    )
+    prior = {entry.symbol for entry in store.watchlist()}
+    if screen.entries is not None:
+        _commit_watchlist(screen.entries, screen_id, store, ingestor, prior=prior, at=at)
+    store.record_agent_run(
+        AgentRunRecord(
+            lane=1,
+            role="shortlist",
+            symbols=screen.symbols if screen.entries is not None else tuple(sorted(prior)),
+            prompt="",
+            accepted_count=len(screen.symbols),
+            credits=screen.credits,
+            duration_s=(at - screen.started_at).total_seconds(),
+            started_at=screen.started_at,
+        ),
+        consumed_trigger_ids=() if trigger.trigger_id is None else (trigger.trigger_id,),
+    )
+    if screen.primed_bars:
+        store.upsert_bars(screen.primed_bars, at)
+    added = [symbol for symbol in screen.symbols if symbol not in prior]
+    if added and (quotes := await broker.get_quotes(added)):
+        store.upsert_quotes(quotes, received_at=at)
+
+
+def _commit_watchlist(
+    entries: Sequence[WatchlistEntry],
+    screen_id: int,
+    store: StateStore,
+    ingestor: Ingestor,
+    *,
+    prior: Collection[str],
+    at: datetime,
+) -> None:
+    """Replace the watchlist, and retire the plans and triggers of the symbols it dropped.
+
+    Held positions and symbols with open orders stay tradable, as `_commit_watchlist` in the
+    screener keeps them.
+    """
+    pinned = {position.symbol for position in store.positions() if position.qty > 0} | {
+        order.symbol for order in store.orders(open_only=True)
+    }
+    store.replace_watchlist(entries, updated_at=at, screen_id=screen_id)
+    ingestor.set_watchlist([entry.symbol for entry in entries])
+    tradable = {*ingestor.tradable_symbols(), *pinned}
+    for symbol in sorted({*prior, *(plan.symbol for plan in store.plans())} - tradable):
+        store.remove_plan(symbol)
+        store.consume_triggers(
+            [
+                trigger.trigger_id
+                for trigger in store.pending_triggers(symbol)
+                if trigger.trigger_id is not None
+            ]
+        )
+
+
+def _check_delivered(turn: _Turn, store: StateStore, at: datetime) -> None:
+    """The core's newest run is the delivered turn's, started at its recorded frame.
+
+    Raises:
+        ReplayError: the core recorded another run, or a screen left another watchlist.
+    """
+    work = turn.work
+    newest = [run for run in store.agent_runs(limit=1) if run.started_at == turn.start_at]
+    if isinstance(work, ReplayDecision):
+        expected = [work.symbols]
+        observed = [run.symbols for run in newest]
+        if observed != expected:
+            raise ReplayError(
+                f"decision symbols at {at}: expected {expected}, core evaluated {observed}"
+            )
+        return
+    if [run.role for run in newest] != ["shortlist"]:
+        raise ReplayError(f"{turn.describe()} delivered at {at} recorded no shortlist run")
+    watchlist = sorted(entry.symbol for entry in store.watchlist())
+    if work.entries is not None and watchlist != sorted(work.symbols):
         raise ReplayError(
-            f"decision symbols at {at}: expected {expected}, core evaluated {observed}"
+            f"watchlist after {turn.describe()} at {at}: expected {sorted(work.symbols)}, the "
+            f"core holds {watchlist}"
         )
 
 
 async def _run_due_turns(
-    decisions: _RecordedDecisions,
+    work: _RecordedWork,
     turns: deque[_Turn],
     core: DroverCore,
     store: StateStore,
@@ -548,14 +753,14 @@ async def _run_due_turns(
 ) -> None:
     """Deliver the turn whose output is due at `at`, and start the turns recorded to start."""
     while True:
-        in_flight = decisions.in_flight
+        in_flight = work.in_flight
         if in_flight is not None:
             if in_flight.output_at != at:
                 return
-            await decisions.deliver(at)
-            _check_evaluated(in_flight, store, at)
+            await work.deliver(at)
+            _check_delivered(in_flight, store, at)
         elif turns and turns[0].start_at == at:
-            await decisions.start(turns.popleft(), core.scheduler.step_once, at)
+            await work.start(turns.popleft(), core.scheduler.step_once, at)
         else:
             return
 
@@ -615,7 +820,7 @@ async def run_replay(session: ReplaySession, *, initial_state: Path | None = Non
     def clock() -> datetime:
         return now
 
-    decisions = _RecordedDecisions()
+    work = _RecordedWork()
     turns = _recorded_turns(session.frames)
     with _replay_store(session.initial_state_sha256, initial_state) as store:
         broker = ReplayBroker(
@@ -624,21 +829,33 @@ async def run_replay(session: ReplaySession, *, initial_state: Path | None = Non
             positions=session.starting_positions,
             used_order_ids={order.order_id for order in store.orders()},
         )
-        ingestor = Ingestor(
-            broker,
-            store,
-            session.watchlist,
-            IngestionConfig(quote_every_s=0, account_every_s=0),
-            clock=clock,
-        )
-        core = DroverCore.build(
-            store=store,
-            broker=broker,
-            ingestor=ingestor,
-            decision_runner=decisions,
-            risk_config=session.risk_config or DEFAULT_RISK_CONFIG,
-            clock=clock,
-        )
+
+        def build_core() -> tuple[DroverCore, Ingestor]:
+            """A core as the live process builds one at each startup, with no in-memory state."""
+            ingestor = Ingestor(
+                broker,
+                store,
+                session.watchlist,
+                IngestionConfig(quote_every_s=0, account_every_s=0),
+                clock=clock,
+            )
+            core = DroverCore.build(
+                store=store,
+                broker=broker,
+                ingestor=ingestor,
+                decision_runner=work,
+                risk_config=session.risk_config or DEFAULT_RISK_CONFIG,
+                clock=clock,
+                screen_handler=(
+                    work.screen_handler(store, broker, ingestor, clock)
+                    if session.discovery
+                    else None
+                ),
+                enable_discovery=session.discovery,
+            )
+            return core, ingestor
+
+        core, ingestor = build_core()
         broker.apply_market_data(initial)
         await core.startup()
         try:
@@ -647,18 +864,23 @@ async def run_replay(session: ReplaySession, *, initial_state: Path | None = Non
                 broker.apply_market_data(frame)
                 for fill in frame.fills:
                     await broker.apply_fill(fill, since=initial.at)
+                if frame.restart:
+                    # Validation keeps turns from running across a restart, so none is in flight.
+                    core, ingestor = build_core()
+                    await core.startup()
+                    continue
                 if frame.bars:
                     await ingestor.receive_bars(frame.bars, at=now)
                 # Agent work runs only at recorded starts; other frames tick under a turn in flight.
                 await core.tick()
-                await _run_due_turns(decisions, turns, core, store, now)
-            if (unfinished := decisions.in_flight or (turns[0] if turns else None)) is not None:
+                await _run_due_turns(work, turns, core, store, now)
+            if (unfinished := work.in_flight or (turns[0] if turns else None)) is not None:
                 raise ReplayError(
-                    f"recorded decision {unfinished.describe()} starting at "
+                    f"recorded {unfinished.describe()} starting at "
                     f"{unfinished.start_at.isoformat()} was never started or delivered"
                 )
         finally:
-            await decisions.stop()
+            await work.stop()
 
         report = store.session_report(session.session_date)
         if now >= market_session.close and report is None:
