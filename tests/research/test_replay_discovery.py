@@ -3,30 +3,38 @@
 import sqlite3
 import subprocess
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 from pydantic import ValidationError
+from qoder_agent_sdk import SdkMcpTool
 
+from drover.agent.runtime import AgentRole, AgentRun
+from drover.broker.fake import FakeBroker
+from drover.core.ingestion import IngestionConfig, Ingestor
 from drover.core.models import (
     AgentRunRecord,
     Bar,
     BarInterval,
     Fill,
     PendingTrigger,
+    Quote,
     SessionActivity,
     SymbolPlan,
     TriggerType,
     WatchlistRevision,
 )
+from drover.core.scheduler import DroverCore
 from drover.core.store import StateStore
 from drover.research import replay
 from drover.research.export import export_database
 from drover.research.replay import ReplayError, ReplayFrame, ReplayResult, ReplaySession, run_replay
+from drover.risk.config import DEFAULT_RISK_CONFIG
 from tests.core.discovery_session import (
     ADDED,
     ENTRY_AT,
@@ -46,7 +54,9 @@ from tests.core.fixed_session import (
     REBREAK_AT,
     SESSION_CLOSE,
     SESSION_OPEN,
+    STARTING_CASH,
     SYMBOL,
+    Clock,
     paper_account,
     record_rebreak,
     record_session,
@@ -59,9 +69,21 @@ REPLAY_CLI = Path(__file__).parents[2] / "scripts" / "replay_session.py"
 NEWS_AT = SESSION_OPEN + timedelta(hours=1)
 
 
+MOVER = "US.AAPL"  # Sorts before SYMBOL, so a bar poll requests its bars first.
+
+
+@dataclass(frozen=True)
+class RunView:
+    """What the replay's store held when the core recorded a Decision run."""
+
+    symbols: tuple[str, ...]
+    pending: list[PendingTrigger]
+    mover_bars: list[Bar]
+
+
 @dataclass
 class ReplayedStore:
-    """What the replay's store held when it closed."""
+    """What the replay's store held when it closed, and at each Decision run."""
 
     watchlists: list[WatchlistRevision] = field(default_factory=list[WatchlistRevision])
     plans: list[SymbolPlan] = field(default_factory=list[SymbolPlan])
@@ -69,10 +91,22 @@ class ReplayedStore:
     pending: list[PendingTrigger] = field(default_factory=list[PendingTrigger])
     added_bars: list[Bar] = field(default_factory=list[Bar])
     price_breaks: list[datetime] = field(default_factory=list[datetime])
+    bar_triggers: list[tuple[TriggerType, datetime]] = field(
+        default_factory=list[tuple[TriggerType, datetime]]
+    )
+    run_views: list[RunView] = field(default_factory=list[RunView])
 
 
 def _price_breaks(store: StateStore) -> list[datetime]:
     return [trigger.ts for trigger, _ in store.trigger_history(TriggerType.PRICE_BREAK)]
+
+
+def _bar_triggers(store: StateStore) -> list[tuple[TriggerType, datetime]]:
+    return [
+        (trigger.type, trigger.ts)
+        for trigger_type in (TriggerType.BAR_CLOSE, TriggerType.VOL_SPIKE)
+        for trigger, _ in store.trigger_history(trigger_type)
+    ]
 
 
 @pytest.fixture
@@ -80,6 +114,18 @@ def replayed(monkeypatch: pytest.MonkeyPatch) -> ReplayedStore:
     captured = ReplayedStore()
 
     class RecordingStore(StateStore):
+        def record_agent_run(
+            self, record: AgentRunRecord, *, consumed_trigger_ids: Sequence[int] = ()
+        ) -> int:
+            captured.run_views.append(
+                RunView(
+                    record.symbols,
+                    self.pending_triggers(),
+                    self.bars(MOVER, BarInterval.M15, 10),
+                )
+            )
+            return super().record_agent_run(record, consumed_trigger_ids=consumed_trigger_ids)
+
         def close(self) -> None:
             captured.watchlists = self.watchlist_history()
             captured.plans = self.plans()
@@ -87,6 +133,7 @@ def replayed(monkeypatch: pytest.MonkeyPatch) -> ReplayedStore:
             captured.pending = self.pending_triggers()
             captured.added_bars = self.bars(ADDED, BarInterval.M15, 10)
             captured.price_breaks = _price_breaks(self)
+            captured.bar_triggers = _bar_triggers(self)
             super().close()
 
     monkeypatch.setattr(replay, "StateStore", RecordingStore)
@@ -492,6 +539,177 @@ async def test_receipts_delay_rebreak(rebreak: Recording, replayed: ReplayedStor
     await rebreak.replay(session.model_copy(update={"frames": stripped}))
 
     assert replayed.price_breaks == [first.at, following.at]
+
+
+BAR_TICK_AT = FIRST_BAR_CLOSE + timedelta(seconds=6)
+BAR_REQUEST = timedelta(seconds=2)
+MID_POLL_AT = BAR_TICK_AT + BAR_REQUEST + timedelta(seconds=1)
+POLL_END = MID_POLL_AT + BAR_REQUEST
+
+
+class SlowBars(FakeBroker):
+    """A broker whose intraday bar requests each take `BAR_REQUEST` while `slow` is set.
+
+    One second into the request for SYMBOL's bars, `mid_poll` runs once, as the agent worker
+    runs beside a live bar poll.
+    """
+
+    def __init__(self, clock: Clock) -> None:
+        super().__init__(cash=STARTING_CASH, clock=clock)
+        self._slow_clock = clock
+        self.slow = False
+        self.mid_poll: Callable[[], Awaitable[None]] | None = None
+
+    async def get_bars(self, symbol: str, interval: BarInterval, count: int) -> list[Bar]:
+        if self.slow and interval is BarInterval.M15:
+            if symbol == SYMBOL and self.mid_poll is not None:
+                mid_poll, self.mid_poll = self.mid_poll, None
+                self._slow_clock.now += timedelta(seconds=1)
+                await mid_poll()
+            self._slow_clock.now += BAR_REQUEST
+        return await super().get_bars(symbol, interval, count)
+
+
+def _bar(symbol: str, end: datetime, *, close: float = 141, volume: int = 1_000) -> Bar:
+    return Bar(
+        symbol=symbol,
+        interval=BarInterval.M15,
+        end=end,
+        open=141,
+        high=max(141, close),
+        low=141,
+        close=close,
+        volume=volume,
+    )
+
+
+async def _no_plans(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]) -> AgentRun:
+    return AgentRun(num_turns=1, credits=0.04)
+
+
+async def record_mid_poll_turn(path: Path) -> None:
+    """Record a bar tick whose poll a `NEWS` turn for SYMBOL starts in, after MOVER's bars.
+
+    MOVER's first bar spikes in volume. Live, its triggers are written once the poll ends,
+    stamped with the tick's start, so the turn that starts mid-poll sees only the news, and
+    MOVER's turn follows the poll.
+    """
+    clock = Clock(SESSION_OPEN - timedelta(minutes=30))
+    broker = SlowBars(clock)
+    previous_day = FIRST_BAR_CLOSE - timedelta(days=3)  # Friday 13 Nov 2026
+    baseline = [_bar(MOVER, previous_day + timedelta(minutes=15 * n)) for n in range(6)]
+    broker.set_bars(MOVER, BarInterval.M15, baseline)
+    store = StateStore(path)
+    core = DroverCore.build(
+        store=store,
+        broker=broker,
+        ingestor=Ingestor(
+            broker,
+            store,
+            (MOVER, SYMBOL),
+            IngestionConfig(quote_every_s=5, account_every_s=0, daily_backfill_bars=0),
+            clock=clock,
+            regime_symbols=(),
+        ),
+        decision_runner=_no_plans,
+        risk_config=DEFAULT_RISK_CONFIG,
+        clock=clock,
+        enable_discovery=False,
+    )
+
+    async def start_turn() -> None:
+        store.add_trigger(
+            PendingTrigger(type=TriggerType.NEWS, symbol=SYMBOL, ts=clock.now, details={})
+        )
+        assert await core.scheduler.step_once()
+
+    def quote() -> None:
+        for symbol in (MOVER, SYMBOL):
+            broker.set_quote(
+                Quote(
+                    symbol=symbol,
+                    last_price=141,
+                    prev_close=141,
+                    open=141,
+                    high=141,
+                    low=141,
+                    volume=100_000,
+                    ts=clock.now,
+                )
+            )
+
+    def publish_bars() -> None:
+        spike = _bar(MOVER, FIRST_BAR_CLOSE, close=143, volume=10_000)
+        broker.set_bars(MOVER, BarInterval.M15, [*baseline, spike])
+        broker.set_bars(SYMBOL, BarInterval.M15, [_bar(SYMBOL, FIRST_BAR_CLOSE)])
+        broker.slow = True
+        broker.mid_poll = start_turn
+
+    try:
+        quote()
+        await core.startup()
+        # The quotes polled two seconds before the bar tick are not due again during it.
+        for at, broker_event in (
+            (SESSION_OPEN, quote),
+            (FIRST_BAR_CLOSE + timedelta(seconds=2), quote),
+            (BAR_TICK_AT, publish_bars),
+            (POLL_END + timedelta(seconds=30), quote),
+        ):
+            clock.now = at
+            broker_event()
+            await core.step()
+            broker.slow = False
+    finally:
+        store.close()
+
+
+@pytest.fixture
+async def mid_poll(tmp_path: Path) -> Recording:
+    path = tmp_path / "mid-poll.db"
+    await record_mid_poll_turn(path)
+    return Recording(path, SESSION_DATE)
+
+
+async def test_turn_starts_mid_poll(mid_poll: Recording, replayed: ReplayedStore) -> None:
+    """The turn started mid-poll evaluates the news, not MOVER's later bar triggers."""
+    session = mid_poll.export()
+    result = await mid_poll.replay(session)
+
+    recorded_runs = mid_poll.read(lambda store: list(reversed(store.agent_runs(limit=-1))))
+    assert [(run.started_at, run.symbols) for run in recorded_runs] == [
+        (MID_POLL_AT, (SYMBOL,)),
+        (POLL_END, (MOVER,)),
+    ]
+    assert [(run.started_at, run.symbols, _trigger_lines(run)) for run in replayed.runs] == [
+        (run.started_at, run.symbols, _trigger_lines(run)) for run in recorded_runs
+    ]
+    assert replayed.bar_triggers == mid_poll.read(_bar_triggers)
+    _assert_reproduces(result, mid_poll.activity())
+
+
+async def test_bar_tick_reports_once(mid_poll: Recording, replayed: ReplayedStore) -> None:
+    """Inside the tick the bars are stored but fire nothing; its last receipt fires them."""
+    session = mid_poll.export()
+    await mid_poll.replay(session)
+
+    first_receipt = BAR_TICK_AT + BAR_REQUEST
+    assert [(frame.at, frame.tick_open, frame.tick_at) for frame in session.frames[-4:]] == [
+        (first_receipt, True, None),
+        (MID_POLL_AT, True, None),
+        (POLL_END, False, BAR_TICK_AT),
+        (POLL_END + timedelta(seconds=30), False, None),
+    ]
+    mid_poll_view, after_poll_view = replayed.run_views
+    assert mid_poll_view.symbols == (SYMBOL,)
+    assert mid_poll_view.mover_bars[-1].end == FIRST_BAR_CLOSE
+    assert [(trigger.type, trigger.symbol) for trigger in mid_poll_view.pending] == [
+        (TriggerType.NEWS, SYMBOL)
+    ]
+    assert after_poll_view.symbols == (MOVER,)
+    assert sorted(replayed.bar_triggers) == [
+        (TriggerType.BAR_CLOSE, BAR_TICK_AT),
+        (TriggerType.VOL_SPIKE, BAR_TICK_AT),
+    ]
 
 
 def _edit_frame(

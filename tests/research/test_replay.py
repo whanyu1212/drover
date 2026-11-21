@@ -9,6 +9,7 @@ from pydantic import ValidationError
 
 from drover.core.models import (
     AgentRunRecord,
+    Bar,
     BarInterval,
     DecisionTurn,
     OrderRequest,
@@ -543,14 +544,18 @@ _STARTUP_AT = datetime(2026, 11, 16, 14, tzinfo=UTC)
     ("update", "frame_index", "message"),
     [
         ({"tick_at": _STARTUP_AT}, 0, "the startup frame cannot carry a tick start"),
-        ({"tick_at": SESSION_OPEN}, 1, "has no quotes, so it has no tick start"),
+        ({"tick_at": SESSION_OPEN}, 1, "has neither quotes nor bars, so it has no tick start"),
         (
             {"tick_at": SESSION_OPEN + timedelta(minutes=16)},
             2,
             "tick start .* is after the frame's receipt",
         ),
         # The previous frame has no quotes, so the tick must start after the startup's.
-        ({"tick_at": _STARTUP_AT}, 2, "not after the previous quote receipt at 2026-11-16T14:00"),
+        (
+            {"tick_at": _STARTUP_AT},
+            2,
+            "not after the previous tick's last receipt at 2026-11-16T14:00",
+        ),
         (
             {"tick_at": SESSION_CLOSE - timedelta(minutes=16), "restart": True, "decisions": ()},
             4,
@@ -563,6 +568,57 @@ def test_rejects_misplaced_tick_start(
 ) -> None:
     frames = list(session.frames)
     frames[frame_index] = frames[frame_index].model_copy(update=update)
+    with pytest.raises(ValidationError, match=message):
+        _revalidated(session, tuple(frames))
+
+
+_INSIDE = {"tick_open": True}
+# A revision of the entry frame's bar, which a bar tick would deliver after it.
+_REVISED_BAR = Bar(
+    symbol=SYMBOL,
+    interval=BarInterval.M15,
+    end=SESSION_OPEN + timedelta(minutes=15),
+    open=141,
+    high=142.3,
+    low=141,
+    close=142.3,
+    volume=100_000,
+)
+
+
+@pytest.mark.parametrize(
+    ("updates", "message"),
+    [
+        ({3: {**_INSIDE, "restart": True}}, "inside a bar tick cannot be a restart"),
+        (
+            {3: {**_INSIDE, "tick_at": SESSION_OPEN + timedelta(minutes=15)}},
+            "inside a bar tick cannot carry a tick start",
+        ),
+        ({2: _INSIDE}, "inside a bar tick can only carry quotes a screen primed"),
+        ({0: {**_INSIDE, "quotes": ()}}, "the startup frame cannot be inside a bar tick"),
+        # The next frame has quotes but no bars.
+        ({3: _INSIDE}, "bar tick open at .* must be closed by the next frame, but the frame at"),
+        ({7: _INSIDE}, "bar tick open at .* has no later frame to close it"),
+        (
+            {1: _INSIDE, 2: {"tick_at": SESSION_OPEN}},
+            "bar tick received at .* starts at .*, not before its frame at",
+        ),
+        # The bars-only fill frame ends a bar tick, so the next tick starts after it.
+        (
+            {
+                3: {"bars": (_REVISED_BAR,)},
+                4: {"tick_at": _REVISED_BAR.end + timedelta(seconds=10)},
+            },
+            "not after the previous tick's last receipt at 2026-11-16T14:45:11",
+        ),
+    ],
+)
+def test_rejects_misplaced_bar_tick(
+    session: ReplaySession, updates: dict[int, dict[str, object]], message: str
+) -> None:
+    frames = list(session.frames)
+    for index, update in updates.items():
+        frames[index] = frames[index].model_copy(update=update)
     with pytest.raises(ValidationError, match=message):
         _revalidated(session, tuple(frames))
 
