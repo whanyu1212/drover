@@ -15,7 +15,7 @@ it holds exactly the trading records the recorded database held before that star
 
 import sqlite3
 from collections import defaultdict
-from collections.abc import Hashable, Sequence
+from collections.abc import Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
@@ -32,6 +32,7 @@ from drover.core.models import (
     Position,
     Quote,
     ReceivedBar,
+    SymbolPlan,
 )
 from drover.core.store import StateStore
 from drover.research.replay import (
@@ -50,7 +51,8 @@ MIN_SCHEMA_VERSION = 10
 _OPEN_STATUSES = (OrderStatus.SUBMITTED, OrderStatus.PARTIALLY_FILLED)
 
 # A record that changes trading state: the time it was written, and what identifies it.
-type _TradingRecord = tuple[datetime, Hashable]
+# A record's time and its whole content as JSON, so two records match only when every field does.
+type _TradingRecord = tuple[datetime, str]
 
 
 @dataclass
@@ -335,6 +337,7 @@ def _check_initial_state(path: Path, store: StateStore, started_at: datetime) ->
                     f"exporting needs v{MIN_SCHEMA_VERSION} or later"
                 )
             before = _trading_records(initial)
+            _check_active_plans(path, initial)
     except sqlite3.Error as err:
         raise ReplayError(f"cannot read pre-session database {path}: {err}") from err
     recorded = _trading_records(store)
@@ -346,13 +349,21 @@ def _check_initial_state(path: Path, store: StateStore, started_at: datetime) ->
                 "the session started"
             )
         expected = {record for record in recorded[kind] if record[0] < started_at}
-        if missing := [at for at, key in expected if (at, key) not in records]:
+        times = {at for at, _ in records}
+        missing = [at for at, _ in expected - records]
+        if changed := [at for at in missing if at in times]:
+            raise ReplayError(
+                f"pre-session database {path} holds a {kind} at {min(changed).isoformat()} "
+                "whose content differs from the recorded database; it is not a copy of this "
+                "database"
+            )
+        if missing:
             raise ReplayError(
                 f"pre-session database {path} is missing the {kind} at "
                 f"{min(missing).isoformat()} that the recorded database holds before the "
                 f"startup at {started_at.isoformat()}; it was taken before the session's start"
             )
-        if extra := [at for at, key in records if (at, key) not in expected]:
+        if extra := [at for at, _ in records - expected]:
             raise ReplayError(
                 f"pre-session database {path} holds a {kind} at {min(extra).isoformat()} that "
                 "the recorded database does not; it is not a copy of this database"
@@ -360,19 +371,37 @@ def _check_initial_state(path: Path, store: StateStore, started_at: datetime) ->
     return digest
 
 
+def _check_active_plans(path: Path, initial: StateStore) -> None:
+    """Refuse a pre-session database whose active plans are not its latest plan revisions.
+
+    Replay reads the active plans, while the comparison with the recorded database covers the
+    plan revisions, so the two must agree.
+    """
+    latest: dict[str, SymbolPlan] = {}
+    for revision in initial.plan_history(limit=-1):  # newest first
+        latest.setdefault(revision.symbol, revision)
+    for plan in initial.plans():
+        if latest.get(plan.symbol) != plan:
+            raise ReplayError(
+                f"pre-session database {path} has an active plan for {plan.symbol} that is not "
+                "its latest recorded plan revision"
+            )
+
+
 def _trading_records(store: StateStore) -> dict[str, set[_TradingRecord]]:
     """Every record of each kind that changes trading state, by kind."""
     return {
-        "plan revision": {(plan.updated_at, plan.plan_id) for plan in store.plan_history(limit=-1)},
-        "order event": {
-            (event.seen_at, (event.order_id, event.status, event.filled_qty))
-            for event in store.order_events()
+        "plan revision": {
+            (plan.updated_at, plan.model_dump_json()) for plan in store.plan_history(limit=-1)
         },
-        "fill": {(fill.ts, (fill.order_id, fill.qty)) for fill in store.fills()},
-        "agent run": {(run.started_at, run.run_id) for run in store.agent_runs(limit=-1)},
+        "order event": {(event.seen_at, event.model_dump_json()) for event in store.order_events()},
+        "fill": {(fill.ts, fill.model_dump_json()) for fill in store.fills()},
+        "agent run": {
+            (run.started_at, run.model_dump_json()) for run in store.agent_runs(limit=-1)
+        },
         # Core startups write "fixed" and "startup" revisions; only a screen changes what trades.
         "watchlist revision": {
-            (revision.updated_at, revision.revision_id)
+            (revision.updated_at, revision.model_dump_json())
             for revision in store.watchlist_history()
             if revision.source == "screen"
         },

@@ -187,7 +187,9 @@ SHA-256, and `replay` refuses a file with another digest, a missing file when th
 names one, and a file when it names none. `export` refuses a pre-session database with a
 `-wal` beside it, one holding a plan revision, order event, fill, agent run or screen
 watchlist revision at or after the session's startup, and one missing any such record that
-the recorded database holds from before the startup. Startup watchlist revisions, quotes,
+the recorded database holds from before the startup. Records are compared field by field, so
+a file with the same record numbers and times but another stop or weight is refused, as is
+one whose active plans are not its latest plan revisions. Startup watchlist revisions, quotes,
 bars and account observations are not compared, since a startup writes those without
 changing trading state.
 

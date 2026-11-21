@@ -260,6 +260,33 @@ async def _taken_mid_first_day(_: TwoDays, tmp_path: Path) -> Path:
     return _backup(path, tmp_path / "early-backup.db")
 
 
+def _edited_copy(days: TwoDays, path: Path, *statements: str) -> Path:
+    """A copy of the pre-session database with the same record keys and edited contents."""
+    _backup(days.pre_session, path)
+    with closing(sqlite3.connect(path)) as db:
+        # Leave no -wal beside the copy, which the exporter would refuse first.
+        db.execute("PRAGMA journal_mode = DELETE")
+        for statement in statements:
+            db.execute(statement)
+        db.commit()
+    return path
+
+
+async def _changed_plan_contents(days: TwoDays, tmp_path: Path) -> Path:
+    return _edited_copy(
+        days,
+        tmp_path / "other-plans.db",
+        "UPDATE plan_history SET stop_price = stop_price - 1",
+        "UPDATE symbol_plans SET stop_price = stop_price - 1",
+    )
+
+
+async def _changed_active_plan(days: TwoDays, tmp_path: Path) -> Path:
+    return _edited_copy(
+        days, tmp_path / "other-active.db", "UPDATE symbol_plans SET thesis = 'another thesis'"
+    )
+
+
 async def _beside_wal(days: TwoDays, _: Path) -> Path:
     days.pre_session.with_name(f"{days.pre_session.name}-wal").touch()
     return days.pre_session
@@ -271,6 +298,8 @@ async def _beside_wal(days: TwoDays, _: Path) -> Path:
         (_beside_wal, "has a -wal file beside it"),
         (_taken_after_startup, "holds a plan revision at .* it was taken after the session"),
         (_taken_mid_first_day, "missing the plan revision at .* taken before the session"),
+        (_changed_plan_contents, "holds a plan revision at .* whose content differs"),
+        (_changed_active_plan, "active plan for .* not its latest recorded plan revision"),
     ],
 )
 async def test_wrong_pre_session_refused(
