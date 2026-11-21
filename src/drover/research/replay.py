@@ -20,6 +20,7 @@ from pydantic import (
     ConfigDict,
     Field,
     FiniteFloat,
+    JsonValue,
     field_serializer,
     model_validator,
 )
@@ -45,6 +46,7 @@ from drover.core.models import (
     ReceivedBar,
     SessionReport,
     SymbolPlan,
+    TriggerType,
     WatchlistEntry,
 )
 from drover.core.scheduler import DroverCore, ScreenHandler
@@ -188,11 +190,34 @@ class ReplayScreen(_ReplayModel):
         return self
 
 
+class ReplayNewsTrigger(_ReplayModel):
+    """A recorded `NEWS` trigger, with the poll time it was stamped with and its details."""
+
+    symbol: UsSymbol
+    ts: AwareDatetime
+    details: dict[str, JsonValue]
+
+    @classmethod
+    def from_trigger(cls, trigger: PendingTrigger) -> Self:
+        """Convert a recorded trigger, which the news poll always stamps with its symbol."""
+        if trigger.symbol is None:
+            raise ReplayError(f"NEWS trigger {trigger.trigger_id} at {trigger.ts} has no symbol")
+        return cls(symbol=trigger.symbol, ts=trigger.ts, details=trigger.details)
+
+    def pending(self) -> PendingTrigger:
+        """The trigger as the news poll writes it to the store."""
+        return PendingTrigger(
+            type=TriggerType.NEWS, symbol=self.symbol, ts=self.ts, details=self.details
+        )
+
+
 class ReplayFrame(_ReplayModel):
     """One core tick. Market inputs and fills become available at this receipt time.
 
     A restart frame is where a new core starts on the same store and broker, instead of a
-    tick; it carries what that core received while starting, and no agent output.
+    tick; it carries what that core received while starting, and no agent output. `news`
+    holds the recorded `NEWS` triggers, enqueued after the frame's tick or restart, since
+    replay polls no headlines.
     """
 
     at: AwareDatetime
@@ -201,6 +226,7 @@ class ReplayFrame(_ReplayModel):
     fills: tuple[ReplayFill, ...] = ()
     decisions: tuple[ReplayDecision, ...] = ()
     screens: tuple[ReplayScreen, ...] = ()
+    news: tuple[ReplayNewsTrigger, ...] = ()
     restart: bool = False
 
     @model_validator(mode="after")
@@ -215,6 +241,9 @@ class ReplayFrame(_ReplayModel):
         for decision in self.decisions:
             if decision.available_at is not None and decision.available_at > self.at:
                 raise ValueError(f"decision {decision.label} is unavailable at {self.at}")
+        for news in self.news:
+            if news.ts > self.at:
+                raise ValueError(f"{news.symbol} news trigger at {news.ts} is after {self.at}")
         if self.restart and (self.decisions or self.screens):
             raise ValueError(f"the restart frame at {self.at} cannot carry agent output")
         return self
@@ -267,7 +296,7 @@ class ReplaySession(_ReplayModel):
         if any(first.at >= second.at for first, second in pairwise(self.frames)):
             raise ValueError("frame receipt times must be strictly increasing")
         startup = self.frames[0]
-        if startup.fills or startup.decisions or startup.screens or startup.restart:
+        if startup.fills or startup.decisions or startup.screens or startup.news or startup.restart:
             raise ValueError("the startup frame can only contain market data")
         if not self.discovery and any(frame.screens for frame in self.frames):
             raise ValueError("only a discovery-mode session can replay screens")
@@ -280,7 +309,11 @@ class ReplaySession(_ReplayModel):
             symbol for frame in self.frames for screen in frame.screens for symbol in screen.symbols
         }
         tracked = {*self.watchlist, *screened, *held, *DEFAULT_REGIME_SYMBOLS}
-        observed = {item.symbol for frame in self.frames for item in (*frame.quotes, *frame.bars)}
+        observed = {
+            item.symbol
+            for frame in self.frames
+            for item in (*frame.quotes, *frame.bars, *frame.news)
+        }
         if untracked := observed - tracked:
             raise ValueError(f"market data has untracked symbols: {', '.join(sorted(untracked))}")
         return self
@@ -757,6 +790,12 @@ def _check_delivered(turn: _Turn, store: StateStore, at: datetime) -> None:
         )
 
 
+def _enqueue_news(store: StateStore, frame: ReplayFrame) -> None:
+    """Write the frame's recorded `NEWS` triggers; the core's news poll finds no headlines here."""
+    for news in frame.news:
+        store.add_trigger(news.pending())
+
+
 async def _run_due_turns(
     work: _RecordedWork,
     turns: deque[_Turn],
@@ -881,11 +920,13 @@ async def run_replay(session: ReplaySession, *, initial_state: Path | None = Non
                     # Validation keeps turns from running across a restart, so none is in flight.
                     core, ingestor = build_core()
                     await core.startup()
+                    _enqueue_news(store, frame)
                     continue
                 if frame.bars:
                     await ingestor.receive_bars(frame.bars, at=now)
                 # Agent work runs only at recorded starts; other frames tick under a turn in flight.
                 await core.tick()
+                _enqueue_news(store, frame)
                 await _run_due_turns(work, turns, core, store, now)
             if (unfinished := work.in_flight or (turns[0] if turns else None)) is not None:
                 raise ReplayError(

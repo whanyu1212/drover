@@ -15,6 +15,7 @@ from drover.research.replay import (
     ReplayDecision,
     ReplayError,
     ReplayFrame,
+    ReplayNewsTrigger,
     ReplayPosition,
     ReplaySession,
     run_replay,
@@ -472,6 +473,27 @@ async def test_starting_position_marks_equity(session: ReplaySession) -> None:
     assert (position.qty, position.avg_cost) == (100, 130.0)
     assert position.market_value == pytest.approx(100 * quote.last_price)
     assert cash.total_assets == pytest.approx(session.starting_cash + 100 * quote.last_price)
+
+
+def _news(at: datetime, symbol: str = SYMBOL) -> ReplayNewsTrigger:
+    return ReplayNewsTrigger(symbol=symbol, ts=at, details={"count": 1, "headline": "Order win"})
+
+
+@pytest.mark.parametrize(
+    ("frame_index", "news", "message"),
+    [
+        (0, _news(SESSION_OPEN - timedelta(hours=1)), "the startup frame can only contain"),
+        (1, _news(SESSION_OPEN + timedelta(seconds=1)), r"US\.NVDA news trigger at .* is after"),
+        (1, _news(SESSION_OPEN, "US.AAPL"), r"market data has untracked symbols: US\.AAPL"),
+    ],
+)
+def test_rejects_misplaced_news(
+    session: ReplaySession, frame_index: int, news: ReplayNewsTrigger, message: str
+) -> None:
+    frames = list(session.frames)
+    frames[frame_index] = frames[frame_index].model_copy(update={"news": (news,)})
+    with pytest.raises(ValidationError, match=message):
+        _revalidated(session, tuple(frames))
 
 
 def test_rejects_untracked_market_data(session: ReplaySession) -> None:

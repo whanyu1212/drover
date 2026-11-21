@@ -12,7 +12,7 @@ from drover.agent.decision import SUBMIT_PLAN
 from drover.agent.runtime import AgentRole, AgentRun
 from drover.broker.fake import FakeBroker
 from drover.core.ingestion import IngestionConfig, Ingestor
-from drover.core.models import Bar, BarInterval, Quote
+from drover.core.models import Bar, BarInterval, NewsDigestItem, Quote
 from drover.core.scheduler import DecisionRunner, DroverCore
 from drover.core.store import StateStore
 from drover.risk.config import DEFAULT_RISK_CONFIG, RiskConfig
@@ -23,6 +23,7 @@ SESSION_OPEN = datetime(2026, 11, 16, 14, 30, tzinfo=UTC)  # 09:30 ET
 FIRST_BAR_CLOSE = SESSION_OPEN + timedelta(minutes=15)
 PRE_CLOSE = SESSION_OPEN + timedelta(hours=6, minutes=15)
 SESSION_CLOSE = SESSION_OPEN + timedelta(hours=6, minutes=30)
+HEADLINE = NewsDigestItem(title="NVDA wins a data-centre order", source="Wire")
 
 
 class Clock:
@@ -176,13 +177,15 @@ async def record_session(
     scenario: Scenario = "stop_exit",
     risk_config: RiskConfig = DEFAULT_RISK_CONFIG,
     restart: bool = False,
+    news_at: datetime | None = None,
 ) -> None:
     """Run a whole session against the store at `path`, stopping after the step at `until`.
 
     The session is `days_later` days after 16 Nov 2026 and runs `scenario`, against a new
     paper account or `account`, kept from an earlier session. Each Decision turn delivers its
     output `turn_duration` after it starts. With `restart`, the core stops before the entry's
-    fill reaches it, and a new core on the same database rebuilds it five seconds later.
+    fill reaches it, and a new core on the same database rebuilds it five seconds later. With
+    `news_at`, between the fill and the stop, `HEADLINE` is published with a fresh quote.
     """
     shift = timedelta(days=days_later)
     account = account or paper_account()
@@ -223,6 +226,13 @@ async def record_session(
             if restart:
                 # The restarted core's first step, after its rebuild.
                 steps.append((fill_at + timedelta(seconds=10), lambda: None))
+        if news_at is not None:
+
+            def publish_news() -> None:
+                set_price(broker, news_at, 142.20)
+                broker.set_news(SYMBOL, [HEADLINE])
+
+            steps.append((news_at, publish_news))
         if scenario != "hold_overnight":
             steps.append((stop_at, lambda: set_price(broker, stop_at, 139.50)))
         steps.append((PRE_CLOSE + shift, lambda: None))

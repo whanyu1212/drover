@@ -1489,6 +1489,18 @@ class StateStore:
                 ).fetchall()
         return [_row_to_trigger(row) for row in rows]
 
+    def trigger_history(self, trigger_type: TriggerType) -> list[tuple[PendingTrigger, int | None]]:
+        """Every trigger of one type with the run that consumed it, oldest first.
+
+        The run ID is 0 for a trigger the core retired without a run, and None while pending.
+        """
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM triggers WHERE type=? ORDER BY ts_us, trigger_id",
+                (trigger_type.value,),
+            ).fetchall()
+        return [(_row_to_trigger(row), row["consumed_by_run_id"]) for row in rows]
+
     def execution_alerts_as_of(self, at: datetime) -> list[ExecutionEvent]:
         """Read execution alerts already open at a historical observation."""
         stamp = _us(at)

@@ -6,8 +6,9 @@ too, empty if nothing else arrived then, where replay starts it. The one excepti
 records: everything a core received while starting, up to its first quotes, enters that
 startup's frame at the time of those quotes. The first startup's frame also takes the latest
 revision of each bar an earlier session left in the store, and each later startup on the
-date becomes a restart frame. Whatever replay cannot model is refused with a `ReplayError`
-rather than approximated.
+date becomes a restart frame. A recorded `NEWS` trigger enters the start frame of the run
+that consumed it, or else the first frame at or after it. Whatever replay cannot model is
+refused with a `ReplayError` rather than approximated.
 
 A session after the database's first one starts from the pre-session database, the copy of
 the store taken before the session's startup. The export names it by digest and checks that
@@ -15,6 +16,7 @@ it holds exactly the trading records the recorded database held before that star
 """
 
 import sqlite3
+from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from contextlib import closing
@@ -32,12 +34,14 @@ from drover.core.models import (
     BarInterval,
     OrderEvent,
     OrderStatus,
+    PendingTrigger,
     Position,
     Quote,
     ReceivedBar,
     ReceivedQuote,
     ScreenRecord,
     SymbolPlan,
+    TriggerType,
     WatchlistRevision,
 )
 from drover.core.store import StateStore
@@ -46,6 +50,7 @@ from drover.research.replay import (
     ReplayError,
     ReplayFill,
     ReplayFrame,
+    ReplayNewsTrigger,
     ReplayPosition,
     ReplayScreen,
     ReplaySession,
@@ -71,6 +76,7 @@ class _FrameRecords:
     fills: list[ReplayFill] = field(default_factory=list[ReplayFill])
     decisions: list[ReplayDecision] = field(default_factory=list[ReplayDecision])
     screens: list[ReplayScreen] = field(default_factory=list[ReplayScreen])
+    news: list[ReplayNewsTrigger] = field(default_factory=list[ReplayNewsTrigger])
     restart: bool = False
 
 
@@ -225,9 +231,10 @@ def export_session(
     for seen_at, fill in _session_fills(store, started_at, window_end):
         frames[_frame_at(startups, seen_at)].fills.append(fill)
 
-    _add_turns(frames, store, startups, kept_screens, started_at, window_end)
+    turn_starts = _add_turns(frames, store, startups, kept_screens, started_at, window_end)
     for startup in startups[1:]:
         frames[startup.first_at].restart = True
+    _add_news(frames, store.trigger_history(TriggerType.NEWS), turn_starts, started_at, window_end)
 
     return ReplaySession(
         version=1,
@@ -276,11 +283,13 @@ def _add_turns(
     screens: Sequence[_Screen],
     started_at: datetime,
     window_end: datetime,
-) -> None:
+) -> dict[int, datetime]:
     """Add each Decision turn and screen delivered in the window to the frame of its output.
 
-    Replay starts each at the frame of its start, which may carry no records.
+    Replay starts each at the frame of its start, which may carry no records. Returns the
+    start frame of each Decision run added, by run ID.
     """
+    starts: dict[int, datetime] = {}
     # LIMIT -1 reads every run; the store returns them newest first.
     for run in reversed(store.agent_runs(limit=-1)):
         if run.role == _SHORTLIST_ROLE or not started_at <= run.started_at < window_end:
@@ -297,10 +306,42 @@ def _add_turns(
         assert decision.available_at is not None  # Only interrupted turns have none.
         output_at = _frame_at(startups, decision.available_at)
         frames[output_at].decisions.append(decision)
-        frames.setdefault(_frame_at(startups, run.started_at), _FrameRecords())
+        start_at = _frame_at(startups, run.started_at)
+        frames.setdefault(start_at, _FrameRecords())
+        assert run.run_id is not None  # The store numbers every run it returns.
+        starts[run.run_id] = start_at
     for screen in screens:
         frames[screen.output_at].screens.append(screen.event)
         frames.setdefault(_frame_at(startups, screen.event.started_at), _FrameRecords())
+    return starts
+
+
+def _add_news(
+    frames: Mapping[datetime, _FrameRecords],
+    triggers: Sequence[tuple[PendingTrigger, int | None]],
+    turn_starts: Mapping[int, datetime],
+    started_at: datetime,
+    window_end: datetime,
+) -> None:
+    """Add each `NEWS` trigger recorded in the window to the frame replay enqueues it at.
+
+    A trigger a Decision run consumed enters that run's start frame, and is dropped with the
+    run. One the core retired, or that is still pending, enters the first frame at or after it.
+    """
+    # Enqueueing at a frame after the poll is safe: the scheduler ranks symbols by tier, then
+    # oldest trigger, and news only raises its symbol's rank, so a pick made while it was
+    # pending is the same pick without it.
+    times = sorted(at for at in frames if at < window_end)
+    for trigger, run_id in triggers:
+        if not started_at <= trigger.ts < window_end:
+            continue
+        if run_id:
+            at = turn_starts.get(run_id)
+        else:
+            index = bisect_left(times, trigger.ts)
+            at = times[index] if index < len(times) else None
+        if at is not None:
+            frames[at].news.append(ReplayNewsTrigger.from_trigger(trigger))
 
 
 def _replay_frame(at: datetime, records: _FrameRecords) -> ReplayFrame:
@@ -313,6 +354,7 @@ def _replay_frame(at: datetime, records: _FrameRecords) -> ReplayFrame:
         fills=tuple(records.fills),
         decisions=tuple(records.decisions),
         screens=tuple(records.screens),
+        news=tuple(records.news),
         restart=records.restart,
     )
 

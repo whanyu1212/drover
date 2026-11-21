@@ -135,9 +135,10 @@ without broker or agent credentials.
 Each frame's `at` is the receipt time for its quotes and bar revisions. Use one New York
 trading date covered by the project calendar and strictly increasing frame times. The first
 frame seeds market data and needs a quote for each watchlist symbol and starting position.
-Later frames may include 15-minute bar observations, fills by order reference, and decision
-turns in invocation order. Market observations cover the symbols on the watchlist at any
-point in the session, starting positions and the core's regime benchmarks.
+Later frames may include 15-minute bar observations, fills by order reference, recorded
+`NEWS` triggers, and decision turns in invocation order. Market observations and news cover
+the symbols on the watchlist at any point in the session, starting positions and the core's
+regime benchmarks.
 Each turn identifies its run label and evaluated symbols, including turns without a plan
 submission. A frame without a quote leaves the previous quote's receipt unchanged. A forming
 bar cannot become a closed bar until a closing observation arrives. Daily bars provide context.
@@ -220,6 +221,13 @@ A session can be exported when the database is schema v10 or later and holds, fo
 Replay starts each turn at a frame at its recorded start time and delivers its output at
 the frame of its recorded output time. Frames that arrive while a turn runs reach the core
 as they did live, so a stop can still supersede the turn's late output.
+
+Replay polls no headlines; it plays back the `NEWS` triggers recorded in the window instead.
+A trigger a Decision turn consumed is enqueued at that turn's start frame and dropped with
+the turn; one the core retired or never consumed is enqueued at the first frame at or after
+its poll time. Enqueueing after the live poll changes no turn: news only raises its symbol's
+rank in the scheduler, so a turn that picked another symbol while it was pending picks the
+same one without it.
 
 In a discovery session the core starts in discovery mode, and replay serves its screens
 from the recording without running the ranker, the broker screen or the Shortlist agent.
