@@ -348,8 +348,9 @@ def _add_bar_ticks(
     `BAR_CLOSE` and `VOL_SPIKE` triggers with the tick's start. Intraday bar receipts with no
     tick quote receipt between them are one tick's. Every frame after the tick's start, or
     from its first bar receipt when no trigger names the start, up to its last bar receipt is
-    inside it, so replay runs no tick there and a turn starting mid-poll sees none of the
-    tick's triggers. A startup's bars come from its rebuild, so they belong to no tick.
+    inside it, so replay polls and reports nothing there, only advancing the session, and a
+    turn starting mid-poll sees none of the tick's triggers. A startup's bars come from its
+    rebuild, so they belong to no tick.
 
     Raises:
         ReplayError: the triggers around one bar tick carry different starts, or a start

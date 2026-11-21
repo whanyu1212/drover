@@ -6,7 +6,7 @@ import sys
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +17,7 @@ from qoder_agent_sdk import SdkMcpTool
 from drover.agent.runtime import AgentRole, AgentRun
 from drover.broker.fake import FakeBroker
 from drover.core.ingestion import IngestionConfig, Ingestor
+from drover.core.market_calendar import NEW_YORK
 from drover.core.models import (
     AgentRunRecord,
     Bar,
@@ -29,7 +30,7 @@ from drover.core.models import (
     TriggerType,
     WatchlistRevision,
 )
-from drover.core.scheduler import DroverCore
+from drover.core.scheduler import DecisionRunner, DroverCore
 from drover.core.store import StateStore
 from drover.research import replay
 from drover.research.export import export_database
@@ -51,12 +52,14 @@ from tests.core.fixed_session import (
     BREAK_AT,
     FIRST_BAR_CLOSE,
     HEADLINE,
+    PRE_CLOSE,
     REBREAK_AT,
     SESSION_CLOSE,
     SESSION_OPEN,
     STARTING_CASH,
     SYMBOL,
     Clock,
+    decision,
     paper_account,
     record_rebreak,
     record_session,
@@ -587,6 +590,48 @@ async def _no_plans(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any
     return AgentRun(num_turns=1, credits=0.04)
 
 
+def _two_symbol_core(
+    store: StateStore, broker: FakeBroker, clock: Clock, runner: DecisionRunner
+) -> DroverCore:
+    """A fixed-watchlist core trading MOVER and SYMBOL.
+
+    Quotes are polled at most every ten seconds, so those polled shortly before a bar tick
+    are not due again during it.
+    """
+    return DroverCore.build(
+        store=store,
+        broker=broker,
+        ingestor=Ingestor(
+            broker,
+            store,
+            (MOVER, SYMBOL),
+            IngestionConfig(quote_every_s=10, account_every_s=0, daily_backfill_bars=0),
+            clock=clock,
+            regime_symbols=(),
+        ),
+        decision_runner=runner,
+        risk_config=DEFAULT_RISK_CONFIG,
+        clock=clock,
+        enable_discovery=False,
+    )
+
+
+def _quote_both(broker: FakeBroker, at: datetime) -> None:
+    for symbol in (MOVER, SYMBOL):
+        broker.set_quote(
+            Quote(
+                symbol=symbol,
+                last_price=141,
+                prev_close=141,
+                open=141,
+                high=141,
+                low=141,
+                volume=100_000,
+                ts=at,
+            )
+        )
+
+
 async def record_mid_poll_turn(path: Path) -> None:
     """Record a bar tick whose poll a `NEWS` turn for SYMBOL starts in, after MOVER's bars.
 
@@ -600,43 +645,13 @@ async def record_mid_poll_turn(path: Path) -> None:
     baseline = [_bar(MOVER, previous_day + timedelta(minutes=15 * n)) for n in range(6)]
     broker.set_bars(MOVER, BarInterval.M15, baseline)
     store = StateStore(path)
-    core = DroverCore.build(
-        store=store,
-        broker=broker,
-        ingestor=Ingestor(
-            broker,
-            store,
-            (MOVER, SYMBOL),
-            IngestionConfig(quote_every_s=5, account_every_s=0, daily_backfill_bars=0),
-            clock=clock,
-            regime_symbols=(),
-        ),
-        decision_runner=_no_plans,
-        risk_config=DEFAULT_RISK_CONFIG,
-        clock=clock,
-        enable_discovery=False,
-    )
+    core = _two_symbol_core(store, broker, clock, _no_plans)
 
     async def start_turn() -> None:
         store.add_trigger(
             PendingTrigger(type=TriggerType.NEWS, symbol=SYMBOL, ts=clock.now, details={})
         )
         assert await core.scheduler.step_once()
-
-    def quote() -> None:
-        for symbol in (MOVER, SYMBOL):
-            broker.set_quote(
-                Quote(
-                    symbol=symbol,
-                    last_price=141,
-                    prev_close=141,
-                    open=141,
-                    high=141,
-                    low=141,
-                    volume=100_000,
-                    ts=clock.now,
-                )
-            )
 
     def publish_bars() -> None:
         spike = _bar(MOVER, FIRST_BAR_CLOSE, close=143, volume=10_000)
@@ -646,14 +661,69 @@ async def record_mid_poll_turn(path: Path) -> None:
         broker.mid_poll = start_turn
 
     try:
-        quote()
+        _quote_both(broker, clock.now)
         await core.startup()
-        # The quotes polled two seconds before the bar tick are not due again during it.
         for at, broker_event in (
-            (SESSION_OPEN, quote),
-            (FIRST_BAR_CLOSE + timedelta(seconds=2), quote),
+            (SESSION_OPEN, lambda: _quote_both(broker, clock.now)),
+            (FIRST_BAR_CLOSE + timedelta(seconds=2), lambda: _quote_both(broker, clock.now)),
             (BAR_TICK_AT, publish_bars),
-            (POLL_END + timedelta(seconds=30), quote),
+            (POLL_END + timedelta(seconds=30), lambda: _quote_both(broker, clock.now)),
+        ):
+            clock.now = at
+            broker_event()
+            await core.step()
+            broker.slow = False
+    finally:
+        store.close()
+
+
+PRE_CLOSE_TICK_AT = PRE_CLOSE + timedelta(seconds=6)
+REVIEW_AT = PRE_CLOSE_TICK_AT + BAR_REQUEST + timedelta(seconds=1)
+
+
+async def record_mid_poll_review(path: Path) -> None:
+    """Record the pre-close review starting during the 15:45 bar poll.
+
+    SYMBOL's first bar leaves an entry order open, which the review covers. The last quotes
+    before the poll arrive just before 15:45, and the session loop, which live keeps running
+    while ingestion polls bars, enqueues the review mid-poll, where the agent worker starts it.
+    """
+    clock = Clock(SESSION_OPEN - timedelta(minutes=30))
+    broker = SlowBars(clock)
+    store = StateStore(path)
+    core = _two_symbol_core(store, broker, clock, decision)
+
+    async def open_pre_close() -> None:
+        # What `DroverCore`'s session loop writes once the pre-close window has opened.
+        store.enqueue_session_trigger(
+            "portfolio_review_pre_close",
+            PendingTrigger(
+                type=TriggerType.PORTFOLIO_REVIEW, ts=clock.now, details={"phase": "pre_close"}
+            ),
+            since_utc=datetime.combine(SESSION_DATE, time(), tzinfo=NEW_YORK),
+        )
+        assert await core.scheduler.step_once()
+
+    def publish_first_bars() -> None:
+        _quote_both(broker, clock.now)
+        broker.set_bars(MOVER, BarInterval.M15, [_bar(MOVER, FIRST_BAR_CLOSE)])
+        broker.set_bars(SYMBOL, BarInterval.M15, [_bar(SYMBOL, FIRST_BAR_CLOSE, close=142.2)])
+
+    def publish_pre_close_bars() -> None:
+        for symbol in (MOVER, SYMBOL):
+            broker.set_bars(symbol, BarInterval.M15, [_bar(symbol, PRE_CLOSE)])
+        broker.slow = True
+        broker.mid_poll = open_pre_close
+
+    try:
+        _quote_both(broker, clock.now)
+        await core.startup()
+        for at, broker_event in (
+            (SESSION_OPEN, lambda: _quote_both(broker, clock.now)),
+            (FIRST_BAR_CLOSE + timedelta(seconds=6), publish_first_bars),
+            (PRE_CLOSE - timedelta(seconds=2), lambda: _quote_both(broker, clock.now)),
+            (PRE_CLOSE_TICK_AT, publish_pre_close_bars),
+            (REVIEW_AT + timedelta(seconds=30), lambda: _quote_both(broker, clock.now)),
         ):
             clock.now = at
             broker_event()
@@ -710,6 +780,27 @@ async def test_bar_tick_reports_once(mid_poll: Recording, replayed: ReplayedStor
         (TriggerType.BAR_CLOSE, BAR_TICK_AT),
         (TriggerType.VOL_SPIKE, BAR_TICK_AT),
     ]
+
+
+async def test_review_starts_mid_poll(tmp_path: Path, replayed: ReplayedStore) -> None:
+    """The session still advances inside a bar tick, so the pre-close review starts there."""
+    path = tmp_path / "mid-poll-review.db"
+    await record_mid_poll_review(path)
+    recording = Recording(path, SESSION_DATE)
+
+    session = recording.export()
+    result = await recording.replay(session)
+
+    [review_frame] = [frame for frame in session.frames if frame.at == REVIEW_AT]
+    assert review_frame.tick_open
+    assert not any(frame.quotes for frame in session.frames if PRE_CLOSE <= frame.at < REVIEW_AT)
+    recorded_runs = recording.read(lambda store: list(reversed(store.agent_runs(limit=-1))))
+    review = recorded_runs[-1]
+    assert (review.started_at, review.symbols, review.lane) == (REVIEW_AT, (SYMBOL,), 1)
+    assert [(run.started_at, run.symbols, run.lane) for run in replayed.runs] == [
+        (run.started_at, run.symbols, run.lane) for run in recorded_runs
+    ]
+    _assert_reproduces(result, recording.activity())
 
 
 def _edit_frame(
