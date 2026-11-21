@@ -28,10 +28,10 @@ from qoder_agent_sdk import SdkMcpTool
 
 from drover.agent.decision import SUBMIT_PLAN
 from drover.agent.runtime import AgentRole, AgentRun
-from drover.broker.base import BrokerApiError
+from drover.broker.base import BrokerAdapter, BrokerApiError
 from drover.broker.fake import FakeBroker
 from drover.core import market_calendar
-from drover.core.ingestion import DEFAULT_REGIME_SYMBOLS, IngestionConfig, Ingestor
+from drover.core.ingestion import DEFAULT_REGIME_SYMBOLS, IngestionConfig, Ingestor, TickUpdate
 from drover.core.models import (
     AgentRunRecord,
     Bar,
@@ -55,6 +55,9 @@ from drover.core.store import StateStore
 from drover.risk.config import DEFAULT_RISK_CONFIG, RiskConfig
 
 type UsSymbol = Annotated[str, Field(pattern=r"^US\.[A-Z0-9][A-Z0-9.-]*$")]
+
+# The intraday bars a tick polls, live and in replay, which both run the default interval.
+BAR_TICK_INTERVAL = IngestionConfig().bar_interval
 
 
 class ReplayError(ValueError):
@@ -213,18 +216,23 @@ class ReplayNewsTrigger(_ReplayModel):
 
 
 class ReplayFrame(_ReplayModel):
-    """One core tick. Market inputs and fills become available at this receipt time.
+    """One core tick, or a receipt inside one. Market inputs and fills arrive at this time.
 
     A restart frame is where a new core starts on the same store and broker, instead of a
     tick; it carries what that core received while starting, and no agent output. `news`
     holds the recorded `NEWS` triggers, enqueued after the frame's tick or restart, since
     replay polls no headlines. `tick_at`, when known, is the time the live tick that polled
-    the frame's quotes started, before its receipt; that tick stamped its trigger detection
-    and Lane 0 checks with it.
+    the frame's quotes, or the last of a bar tick's bars, started, before its receipt; that
+    tick stamped its trigger detection and Lane 0 checks with it. `tick_open` marks a frame
+    inside a live bar tick that a later frame with bars closes: its bars are stored at this
+    receipt, as that tick's poll stored them, but its tick polls and reports nothing and only
+    advances the session, so the closing frame's tick reports every bar the poll closed at
+    once.
     """
 
     at: AwareDatetime
     tick_at: AwareDatetime | None = None
+    tick_open: bool = False
     quotes: tuple[Quote, ...] = ()
     bars: tuple[Bar, ...] = ()
     fills: tuple[ReplayFill, ...] = ()
@@ -234,11 +242,28 @@ class ReplayFrame(_ReplayModel):
     restart: bool = False
 
     @model_validator(mode="after")
+    def _validate_tick_open(self) -> Self:
+        if not self.tick_open:
+            return self
+        if self.restart:
+            raise ValueError(f"the frame at {self.at} inside a bar tick cannot be a restart")
+        if self.tick_at is not None:
+            raise ValueError(f"the frame at {self.at} inside a bar tick cannot carry a tick start")
+        if self.quotes and not self.screens:
+            # A screen primes its quotes from the scheduler's side; any other quotes are a tick's.
+            raise ValueError(
+                f"the frame at {self.at} inside a bar tick can only carry quotes a screen primed"
+            )
+        return self
+
+    @model_validator(mode="after")
     def _validate_tick_start(self) -> Self:
         if self.tick_at is None:
             return self
-        if not self.quotes:
-            raise ValueError(f"the frame at {self.at} has no quotes, so it has no tick start")
+        if not self.quotes and not self.bars:
+            raise ValueError(
+                f"the frame at {self.at} has neither quotes nor bars, so it has no tick start"
+            )
         if self.restart or self.screens:
             # Their quotes come from a core's rebuild or a screen's priming, not from a tick.
             raise ValueError(f"the restart or screen frame at {self.at} cannot carry a tick start")
@@ -323,7 +348,10 @@ class ReplaySession(_ReplayModel):
             raise ValueError("the startup frame can only contain market data")
         if startup.tick_at is not None:
             raise ValueError("the startup frame cannot carry a tick start")
+        if startup.tick_open:
+            raise ValueError("the startup frame cannot be inside a bar tick")
         self._validate_tick_starts()
+        self._validate_bar_ticks()
         if not self.discovery and any(frame.screens for frame in self.frames):
             raise ValueError("only a discovery-mode session can replay screens")
         self._validate_turns()
@@ -345,18 +373,49 @@ class ReplaySession(_ReplayModel):
         return self
 
     def _validate_tick_starts(self) -> None:
-        """Each tick starts after the previous quote receipt, which an earlier tick polled."""
+        """Each tick starts after the previous tick's last receipt, of quotes or of bars."""
         previous_receipt = self.frames[0].at
         for frame in self.frames[1:]:
             if frame.tick_at is not None and frame.tick_at <= previous_receipt:
                 raise ValueError(
                     f"the tick received at {frame.at.isoformat()} starts at "
-                    f"{frame.tick_at.isoformat()}, not after the previous quote receipt at "
+                    f"{frame.tick_at.isoformat()}, not after the previous tick's last receipt at "
                     f"{previous_receipt.isoformat()}"
                 )
-            # A screen primes its quotes while a tick may be in flight.
-            if frame.quotes and not frame.screens:
+            if frame.tick_open:
+                continue
+            # A screen primes its quotes while a tick may be in flight, and a Decision turn
+            # refreshes daily bars at any time.
+            if (frame.quotes and not frame.screens) or any(
+                bar.interval is BAR_TICK_INTERVAL for bar in frame.bars
+            ):
                 previous_receipt = frame.at
+
+    def _validate_bar_ticks(self) -> None:
+        """Each run of frames inside a bar tick is closed by the next frame, which has bars."""
+        opened: ReplayFrame | None = None
+        for frame in self.frames:
+            if frame.tick_open:
+                opened = opened or frame
+                continue
+            if opened is None:
+                continue
+            if not frame.bars or frame.restart:
+                raise ValueError(
+                    f"the bar tick open at {opened.at.isoformat()} must be closed by the next "
+                    f"frame, but the frame at {frame.at.isoformat()} is a restart or has no bars"
+                )
+            if frame.tick_at is not None and frame.tick_at >= opened.at:
+                raise ValueError(
+                    f"the bar tick received at {frame.at.isoformat()} starts at "
+                    f"{frame.tick_at.isoformat()}, not before its frame at "
+                    f"{opened.at.isoformat()}"
+                )
+            opened = None
+        if opened is not None:
+            raise ValueError(
+                f"the bar tick open at {opened.at.isoformat()} has no later frame to close it"
+            )
 
     def _validate_turns(self) -> None:
         """Each turn starts at a frame after a startup, one at a time, and not across a restart."""
@@ -865,19 +924,47 @@ def _enqueue_news(store: StateStore, frame: ReplayFrame) -> None:
         store.add_trigger(news.pending())
 
 
+class _ReplayIngestor(Ingestor):
+    """An ingestor whose tick polls and reports nothing while `in_bar_tick` says so.
+
+    Live, ingestion is still inside a bar poll then, so the core's tick for such a frame
+    only advances the session, as the live session loop keeps doing during the poll.
+    """
+
+    def __init__(
+        self,
+        broker: BrokerAdapter,
+        store: StateStore,
+        watchlist: Collection[str],
+        config: IngestionConfig,
+        clock: Callable[[], datetime],
+        *,
+        in_bar_tick: Callable[[], bool],
+    ) -> None:
+        super().__init__(broker, store, watchlist, config, clock)
+        self._in_bar_tick = in_bar_tick
+
+    async def tick(self) -> TickUpdate:
+        if self._in_bar_tick():
+            # No data and no failure, so `DroverCore.tick` processes nothing for it.
+            return TickUpdate(at=self._clock())
+        return await super().tick()
+
+
 def _ingestor_tick_starts(frames: Sequence[ReplayFrame]) -> dict[datetime, datetime]:
     """The time the ingestor's tick starts on each frame where that is before the frame.
 
     A frame between a recorded tick start and that tick's receipt, such as a turn's start,
     had no tick of its own live. Its tick here starts no later than the one in flight, or the
-    ingestor would count the in-flight tick's quote poll as not yet due.
+    ingestor would count the in-flight tick's quote poll as not yet due. A frame inside a bar
+    tick polls nothing, so it has no start.
     """
     starts: dict[datetime, datetime] = {}
     in_flight: datetime | None = None
     for frame in reversed(frames):
         if frame.tick_at is not None:
             in_flight = frame.tick_at
-        if in_flight is not None and in_flight < frame.at:
+        if in_flight is not None and in_flight < frame.at and not frame.tick_open:
             starts[frame.at] = in_flight
     return starts
 
@@ -955,6 +1042,7 @@ async def run_replay(session: ReplaySession, *, initial_state: Path | None = Non
     initial = session.frames[0]
     now = initial.at
     tick_start: datetime | None = None
+    tick_open = False
 
     def clock() -> datetime:
         return now
@@ -970,6 +1058,9 @@ async def run_replay(session: ReplaySession, *, initial_state: Path | None = Non
         start, tick_start = tick_start, None
         return now if start is None else start
 
+    def in_bar_tick() -> bool:
+        return tick_open
+
     work = _RecordedWork()
     turns = _recorded_turns(session.frames)
     tick_starts = _ingestor_tick_starts(session.frames)
@@ -984,12 +1075,13 @@ async def run_replay(session: ReplaySession, *, initial_state: Path | None = Non
 
         def build_core() -> tuple[DroverCore, Ingestor]:
             """A core as the live process builds one at each startup, with no in-memory state."""
-            ingestor = Ingestor(
+            ingestor = _ReplayIngestor(
                 broker,
                 store,
                 session.watchlist,
                 IngestionConfig(quote_every_s=0, account_every_s=0),
                 clock=ingestor_clock,
+                in_bar_tick=in_bar_tick,
             )
             core = DroverCore.build(
                 store=store,
@@ -1025,6 +1117,10 @@ async def run_replay(session: ReplaySession, *, initial_state: Path | None = Non
                 if frame.bars:
                     await ingestor.receive_bars(frame.bars, at=now)
                 # Agent work runs only at recorded starts; other frames tick under a turn in flight.
+                # Inside a bar tick the ingestor polls and reports nothing, so the bars' closes
+                # stay queued until the frame that ends the poll, and the tick only advances the
+                # session, as the live session loop does while the poll runs.
+                tick_open = frame.tick_open
                 tick_start = tick_starts.get(now)
                 await core.tick()
                 assert tick_start is None, "Ingestor.tick did not read its start from its clock"

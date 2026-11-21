@@ -8,10 +8,13 @@ startup's frame at the time of those quotes. The first startup's frame also take
 revision of each bar an earlier session left in the store, and each later startup on the
 date becomes a restart frame. A recorded `NEWS` trigger enters the start frame of the run
 that consumed it, or else the first frame at or after it. A quote frame whose tick fired a
-`PRICE_BREAK` or `STOP_EXIT` also keeps that tick's start, which the trigger carries. An
-order whose cancel the broker rejected enters `rejected_cancels`, which the replay broker
-honours; a cancel with an unknown outcome is refused. Whatever replay cannot model is
-refused with a `ReplayError` rather than approximated.
+`PRICE_BREAK` or `STOP_EXIT` also keeps that tick's start, which the trigger carries. A bar
+tick, which stores each symbol's bars at their own receipt, marks the frames from its start
+up to its last bar receipt as inside it, and that receipt keeps the start that its
+`BAR_CLOSE` and `VOL_SPIKE` triggers carry. An order whose cancel the broker rejected
+enters `rejected_cancels`, which the replay broker honours; a cancel with an unknown outcome
+is refused. Whatever replay cannot model is refused with a `ReplayError` rather than
+approximated.
 
 A session after the database's first one starts from the pre-session database, the copy of
 the store taken before the session's startup. The export names it by digest and checks that
@@ -49,6 +52,7 @@ from drover.core.models import (
 )
 from drover.core.store import StateStore
 from drover.research.replay import (
+    BAR_TICK_INTERVAL,
     ReplayDecision,
     ReplayError,
     ReplayFill,
@@ -67,6 +71,8 @@ _OPEN_STATUSES = (OrderStatus.SUBMITTED, OrderStatus.PARTIALLY_FILLED)
 _SHORTLIST_ROLE = "shortlist"
 # The triggers a tick stamps with its start; other types carry broker, bar or poll times.
 _TICK_TRIGGERS = (TriggerType.PRICE_BREAK, TriggerType.STOP_EXIT)
+# The triggers a tick stamps with its start once its bar poll has ended.
+_BAR_TICK_TRIGGERS = (TriggerType.BAR_CLOSE, TriggerType.VOL_SPIKE)
 
 # A record that changes trading state: the time it was written, and what identifies it.
 # A record's time and its whole content as JSON, so two records match only when every field does.
@@ -84,6 +90,7 @@ class _FrameRecords:
     news: list[ReplayNewsTrigger] = field(default_factory=list[ReplayNewsTrigger])
     restart: bool = False
     tick_at: datetime | None = None
+    tick_open: bool = False
 
 
 @dataclass(frozen=True)
@@ -242,6 +249,7 @@ def export_session(
     for startup in startups[1:]:
         frames[startup.first_at].restart = True
     _add_news(frames, store.trigger_history(TriggerType.NEWS), turn_starts, started_at, window_end)
+    _add_bar_ticks(frames, store, startups, screens, started_at, window_end)
 
     return ReplaySession(
         version=1,
@@ -301,27 +309,15 @@ def _add_tick_starts(
 
     The trigger detector and Lane 0 stamp a `PRICE_BREAK` or `STOP_EXIT` with the start of
     the tick that found it, which precedes the receipt of the quotes that tick polled: the
-    first tick receipt after the trigger. A startup's first quotes come from its rebuild, and
-    the quotes a screen primes for the symbols it added arrive on the scheduler's side, at
-    any point of a tick, so neither receipt is a tick's.
+    first tick receipt after the trigger. A startup's first quotes come from its rebuild, so
+    that receipt is not a tick's.
 
     Raises:
         ReplayError: the triggers before one receipt carry different tick starts.
     """
-    tick_starts = sorted(
-        {
-            trigger.ts
-            for trigger_type in _TICK_TRIGGERS
-            for trigger, _ in store.trigger_history(trigger_type)
-        }
-    )
+    tick_starts = _trigger_times(store, _TICK_TRIGGERS)
     startup_receipts = {startup.first_at for startup in startups}
-    primed = {screen.output_at for screen in screens if screen.added}
-    receipts = sorted(
-        at
-        for at, records in frames.items()
-        if records.quotes and at < window_end and at not in primed
-    )
+    receipts = _tick_quote_receipts(frames, screens, window_end)
     for previous, receipt in pairwise(receipts):
         if receipt in startup_receipts:
             continue
@@ -335,6 +331,105 @@ def _add_tick_starts(
             )
         if starts:
             frames[receipt].tick_at = starts[0]
+
+
+def _add_bar_ticks(
+    frames: Mapping[datetime, _FrameRecords],
+    store: StateStore,
+    startups: Sequence[_Startup],
+    screens: Sequence[_Screen],
+    started_at: datetime,
+    window_end: datetime,
+) -> None:
+    """Mark the frames inside each bar tick, and give its last bar receipt the tick's start.
+
+    A tick polls each symbol's bars in turn and stores them at their own receipt, but reports
+    the bars that closed only once the poll ends, and the trigger detector stamps their
+    `BAR_CLOSE` and `VOL_SPIKE` triggers with the tick's start. Intraday bar receipts with no
+    tick quote receipt between them are one tick's. Every frame after the tick's start, or
+    from its first bar receipt when no trigger names the start, up to its last bar receipt is
+    inside it, so replay polls and reports nothing there, only advancing the session, and a
+    turn starting mid-poll sees none of the tick's triggers. A startup's bars come from its
+    rebuild, so they belong to no tick.
+
+    Raises:
+        ReplayError: the triggers around one bar tick carry different starts, or a start
+            showing that the tick also polled quotes or that its bar poll failed part-way.
+    """
+    tick_starts = _trigger_times(store, _BAR_TICK_TRIGGERS)
+    quote_receipts = _tick_quote_receipts(frames, screens, window_end)
+    excluded = {*quote_receipts, *(startup.first_at for startup in startups)}
+    times = sorted(at for at in frames if at < window_end)
+    # Bar receipts keyed by how many tick quote receipts precede them, which names their tick.
+    ticks: defaultdict[int, list[datetime]] = defaultdict(list)
+    for at in times:
+        if at not in excluded and any(
+            interval is BAR_TICK_INTERVAL for _, interval, _ in frames[at].bars
+        ):
+            ticks[bisect_right(quote_receipts, at)].append(at)
+    for index, receipts in ticks.items():
+        assert index > 0  # The startup's first quotes precede every bar receipt.
+        first, last = receipts[0], receipts[-1]
+        previous = quote_receipts[index - 1]
+        before_previous = quote_receipts[index - 2] if index > 1 else started_at
+        following = quote_receipts[index] if index < len(quote_receipts) else window_end
+        # Starts from the receipt before `previous` on count, so that one at or before
+        # `previous`, which shows the tick also polled those quotes, is refused.
+        starts = tick_starts[
+            bisect_right(tick_starts, before_previous) : bisect_left(tick_starts, following)
+        ]
+        tick = f"the bar tick received from {first.isoformat()} to {last.isoformat()}"
+        if len(starts) > 1:
+            raise ReplayError(
+                f"{tick} follows triggers stamped with different tick starts: "
+                f"{', '.join(start.isoformat() for start in starts)}"
+            )
+        if not starts:
+            opened = bisect_left(times, first)
+        else:
+            [start] = starts
+            if start <= previous:
+                raise ReplayError(
+                    f"{tick} started at {start.isoformat()}, before the quotes received at "
+                    f"{previous.isoformat()}; replay cannot reproduce a tick that polled quotes "
+                    "and bars together"
+                )
+            if start >= first:
+                raise ReplayError(
+                    f"{tick} has triggers stamped at {start.isoformat()}, not before its first "
+                    "bar receipt, so its bar poll failed part-way; replay cannot reproduce that"
+                )
+            frames[last].tick_at = start
+            opened = bisect_right(times, start)
+        for at in times[opened : bisect_left(times, last)]:
+            frames[at].tick_open = True
+
+
+def _trigger_times(store: StateStore, trigger_types: Iterable[TriggerType]) -> list[datetime]:
+    """The distinct times, sorted, that the recorded triggers of these types carry."""
+    return sorted(
+        {
+            trigger.ts
+            for trigger_type in trigger_types
+            for trigger, _ in store.trigger_history(trigger_type)
+        }
+    )
+
+
+def _tick_quote_receipts(
+    frames: Mapping[datetime, _FrameRecords], screens: Sequence[_Screen], window_end: datetime
+) -> list[datetime]:
+    """The window's quote receipts, sorted, except those of the quotes a screen primed.
+
+    A screen primes quotes for the symbols it added from the scheduler's side, at any point
+    of a tick, so that receipt is not a tick's.
+    """
+    primed = {screen.output_at for screen in screens if screen.added}
+    return sorted(
+        at
+        for at, records in frames.items()
+        if records.quotes and at < window_end and at not in primed
+    )
 
 
 def _add_turns(
@@ -409,6 +504,7 @@ def _replay_frame(at: datetime, records: _FrameRecords) -> ReplayFrame:
     return ReplayFrame(
         at=at,
         tick_at=records.tick_at,
+        tick_open=records.tick_open,
         quotes=tuple(records.quotes.values()),
         bars=tuple(
             _replayed_bar(revision, at, "startup frame") for revision in records.bars.values()

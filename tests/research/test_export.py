@@ -9,6 +9,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Literal
 
@@ -756,6 +757,68 @@ def test_restart_takes_no_tick_start(tmp_path: Path) -> None:
     assert (restart.at, restart.restart, restart.tick_at) == (_RECEIPT, True, None)
 
 
+_FIRST_BARS = SESSION_OPEN + timedelta(seconds=6)
+_LAST_BARS = SESSION_OPEN + timedelta(seconds=8)
+_AFTER_TICK = SESSION_OPEN + timedelta(seconds=10)
+
+
+def _record_bar_tick(store: StateStore, stamps: Sequence[tuple[TriggerType, datetime]]) -> None:
+    """Record a bar tick's two bar receipts between quote receipts, and the given triggers.
+
+    A turn starts at 14:30:05 and delivers at 14:30:07, between the bar receipts.
+    """
+    _record_startup(store)
+    for trigger_type, at in stamps:
+        _record_trigger(store, trigger_type, at)
+    _record_turn(
+        store,
+        started_at=SESSION_OPEN + timedelta(seconds=5),
+        available_at=SESSION_OPEN + timedelta(seconds=7),
+    )
+    bar = _bar(SESSION_OPEN)
+    store.upsert_bars([bar], _FIRST_BARS)
+    store.upsert_bars([bar.model_copy(update={"symbol": "US.SPY"})], _LAST_BARS)
+    store.upsert_quotes([_quote(_AFTER_TICK)], received_at=_AFTER_TICK)
+
+
+@pytest.mark.parametrize(
+    ("stamps", "inside", "tick_at"),
+    [
+        (
+            ((TriggerType.BAR_CLOSE, _TICK_AT), (TriggerType.VOL_SPIKE, _TICK_AT)),
+            (True, True, True),
+            _TICK_AT,
+        ),
+        # Without a stamp the tick is known to have started only by its first bar receipt.
+        ((), (False, True, True), None),
+    ],
+)
+def test_bar_tick_frames(
+    tmp_path: Path,
+    stamps: Sequence[tuple[TriggerType, datetime]],
+    inside: tuple[bool, ...],
+    tick_at: datetime | None,
+) -> None:
+    """Frames inside the tick, a turn's among them, are marked; its last receipt is not."""
+    session = _export_recording(tmp_path, partial(_record_bar_tick, stamps=stamps))
+
+    *_, opened, started, first, output, last, after = session.frames
+    assert [frame.at for frame in (opened, first, last, after)] == [
+        SESSION_OPEN,
+        _FIRST_BARS,
+        _LAST_BARS,
+        _AFTER_TICK,
+    ]
+    [decision] = output.decisions
+    assert decision.started_at == started.at == SESSION_OPEN + timedelta(seconds=5)
+    assert tuple(frame.tick_open for frame in (started, first, output)) == inside
+    assert [(frame.tick_open, frame.tick_at) for frame in (opened, last, after)] == [
+        (False, None),
+        (False, tick_at),
+        (False, None),
+    ]
+
+
 def _disagreeing_tick_starts(store: StateStore) -> None:
     _record_startup(store)
     _record_trigger(store, TriggerType.PRICE_BREAK, _TICK_AT - timedelta(seconds=1))
@@ -931,6 +994,34 @@ def test_rejection_follows_tick_receipt(
         ),
         (_unknown_cancel, r"cancel of plan-1:1 at .* cannot know that outcome"),
         (_cancel_both_ways, "both rejected and accepted"),
+        (
+            partial(
+                _record_bar_tick,
+                stamps=(
+                    (TriggerType.BAR_CLOSE, _TICK_AT - timedelta(seconds=1)),
+                    (TriggerType.VOL_SPIKE, _TICK_AT),
+                ),
+            ),
+            r"bar tick received from 2026-11-16T14:30:06\+00:00 to 2026-11-16T14:30:08\+00:00 "
+            r"follows triggers stamped with different tick starts: 2026-11-16T14:30:03\+00:00, "
+            r"2026-11-16T14:30:04\+00:00",
+        ),
+        (
+            partial(
+                _record_bar_tick,
+                stamps=((TriggerType.BAR_CLOSE, SESSION_OPEN - timedelta(seconds=1)),),
+            ),
+            r"started at 2026-11-16T14:29:59\+00:00, before the quotes received at "
+            r"2026-11-16T14:30:00\+00:00; replay cannot reproduce a tick that polled quotes",
+        ),
+        (
+            partial(
+                _record_bar_tick,
+                stamps=((TriggerType.VOL_SPIKE, _FIRST_BARS + timedelta(seconds=1)),),
+            ),
+            r"stamped at 2026-11-16T14:30:07\+00:00, not before its first bar receipt, so its "
+            "bar poll failed part-way",
+        ),
     ],
 )
 def test_unsupported_recording_is_refused(
