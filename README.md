@@ -243,7 +243,7 @@ For a supervised local session, run the read-only API alongside the core:
 
 ```bash
 # In one terminal; reads the same SQLite file as scripts/run_core.py
-uv run python scripts/run_dashboard.py --db data/drover.db
+uv run python scripts/run_dashboard.py --db data/drover.db --config data/session.json
 
 # In another terminal
 cd web
@@ -258,10 +258,11 @@ access needs an authenticated HTTPS proxy and is outside this local-session setu
 
 `GET /api/snapshot` and `GET /api/stream` serve the same versioned full snapshot every two
 seconds by default. `/healthz` checks the API; `/readyz` returns 503 unless core telemetry
-is fresh. Default age limits are 30 seconds for quote receipts, 60 seconds for account
-refreshes, and 150 seconds for the core heartbeat (written every 60 seconds). These are
-dashboard indicators, not trading safety gates. A fresh receipt does not prove a recent
-exchange trade; market-session classification currently remains unknown.
+is fresh. Default age limits are 15 seconds for quote receipts, 45 seconds for account
+refreshes, and 150 seconds for the core heartbeat (written every 60 seconds).
+The **New buys** strip independently reports the market session, portfolio risk and
+input checks for current tradable symbols. Use the same session config as the core to
+match freshness limits. Individual plans and order limits still apply.
 
 Drover Live keeps last-known values on disconnection, marks them stale, and reconnects
 with bounded backoff. Live views show recorded equity/exposure, plans, working orders,

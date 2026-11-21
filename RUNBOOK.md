@@ -169,12 +169,17 @@ Check the first lines of the log:
 In a second and third terminal, start the dashboard:
 
 ```bash
-uv run python scripts/run_dashboard.py --db data/drover.db
+uv run python scripts/run_dashboard.py --db data/drover.db --config data/session.json
 cd web && PUBLIC_API_URL=http://127.0.0.1:8000 npx astro dev --background
 ```
 
 Open <http://localhost:4321>. `curl -s http://127.0.0.1:8000/readyz` returns 200 once quote
 receipts, the account refresh and the core heartbeat are fresh.
+
+The **New buys** strip shows whether the market, portfolio and input checks permit a new buy.
+Open **Blocked symbols** when some tracked symbols have stale or missing prices. Use the core's
+session config for matching freshness thresholds. A clear strip means the displayed checks
+pass. Individual plans and order limits still apply.
 
 ## During the session
 

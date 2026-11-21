@@ -1046,10 +1046,15 @@ class StateStore:
         """When a complete account refresh (orders, positions and cash) was last stored."""
         return self._read_sync_time(_ACCOUNT_SYNC_KEY)
 
-    def quote_receipts(self) -> dict[str, datetime]:
+    def quote_receipts(self, symbols: Sequence[str] | None = None) -> dict[str, datetime]:
         """When the latest quote for each symbol was received from the broker."""
         with self._lock:
-            rows = self._db.execute("SELECT symbol, received_us FROM quote_receipts").fetchall()
+            query = "SELECT symbol, received_us FROM quote_receipts"
+            if symbols is not None:
+                if not symbols:
+                    return {}
+                query += " WHERE symbol IN (" + ",".join("?" for _ in symbols) + ")"
+            rows = self._db.execute(query, tuple(symbols or ())).fetchall()
         return {row["symbol"]: _dt(row["received_us"]) for row in rows}
 
     def record_heartbeat(self, at: datetime) -> None:
@@ -1356,8 +1361,8 @@ class StateStore:
 
     # Portfolio risk state
 
-    def risk_inputs(self) -> RiskInputs:
-        """Read the complete valuation inputs from the same SQLite snapshot."""
+    def risk_inputs(self, *, quote_symbols: Sequence[str] | None = None) -> RiskInputs:
+        """Read valuation inputs from one snapshot, optionally limiting the quote universe."""
         with self._transaction() as db:
             cash = db.execute("SELECT * FROM cash WHERE id=1").fetchone()
             risk = self.risk_state()
@@ -1365,8 +1370,8 @@ class StateStore:
                 cash=_row_to_cash(cash) if cash is not None else None,
                 cash_received_at=_dt(cash["ts_us"]) if cash is not None else None,
                 positions=tuple(self.positions()),
-                quotes=tuple(self.quotes()),
-                quote_receipts=self.quote_receipts(),
+                quotes=tuple(self.quotes(quote_symbols)),
+                quote_receipts=self.quote_receipts(quote_symbols),
                 account_received_at=self.last_account_update(),
                 day_start_provisional=risk is not None and risk.day_start_provisional,
             )
@@ -1805,12 +1810,29 @@ class StateStore:
                 receipts = self._db.execute(
                     "SELECT * FROM quote_receipts ORDER BY symbol LIMIT ?", (limit,)
                 ).fetchall()
+                positions = self.positions(limit=limit + 1)
+                watchlist = self.watchlist(limit=limit + 1)
+                # A fixed or seed startup watchlist can supersede the last screen without
+                # updating the watchlist table. Older databases may only have that table.
+                revision = self._db.execute(
+                    "SELECT symbols_json FROM watchlist_history ORDER BY revision_id DESC LIMIT 1"
+                ).fetchone()
+                active = (
+                    _decode_strings(revision["symbols_json"])
+                    if revision is not None
+                    else tuple(entry.symbol for entry in watchlist)
+                )
+                tradable = tuple(sorted(set(active) | {p.symbol for p in positions}))
                 return DashboardState(
+                    tradable_symbols=tradable[:limit],
+                    buy_inputs=self.risk_inputs(quote_symbols=tradable)
+                    if len(tradable) <= limit
+                    else None,
                     cash=self.cash(),
-                    positions=tuple(self.positions(limit=limit)),
+                    positions=tuple(positions[:limit]),
                     quotes=tuple(self.quotes(limit=limit)),
                     plans=tuple(self.plans(limit=limit)),
-                    watchlist=tuple(self.watchlist(limit=limit)),
+                    watchlist=tuple(watchlist[:limit]),
                     risk_state=self.risk_state(),
                     orders=tuple(self.orders(limit=limit, current_first=True)),
                     open_order_count=self._db.execute(

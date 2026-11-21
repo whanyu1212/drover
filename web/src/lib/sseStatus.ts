@@ -14,6 +14,12 @@ import type {
 
 export type SseConnectionState = 'mock' | 'connecting' | 'live' | 'fallback';
 
+export interface BuyStatus {
+  status: 'clear' | 'partial' | 'blocked' | 'unavailable';
+  reason: string;
+  blockedSymbols: readonly { symbol: string; reason: string }[];
+}
+
 export interface TerminalSnapshot {
   schemaVersion: 1;
   streamId: string;
@@ -22,6 +28,7 @@ export interface TerminalSnapshot {
   generatedAt: string;
   coreInstanceId: string | null;
   health: { status: 'live' | 'stale' | 'unavailable'; reasons: string[]; coreHeartbeatAt: string | null; quoteSyncAt: string | null; accountSyncAt: string | null; marketSession: 'regular' | 'closed' | 'unknown' };
+  buyStatus?: BuyStatus;
   orders: readonly { id: string; symbol: string; side: string; quantity: number; status: string; orderType: string; limitPrice: number | null; stopPrice: number | null; filledQuantity: number }[];
   issues: readonly { id: string; severity: 'warning' | 'error' | 'info'; message: string; symbol: string | null; createdAt: string | null }[];
   mode: RiskMode | null;
@@ -52,6 +59,8 @@ export interface TerminalSnapshot {
   series5d: ChartSeries | null;
   series1d: ChartSeries | null;
 }
+
+const SNAPSHOT_TIMEOUT_MS = 15_000;
 
 const VALID_STANCES = new Set<PlanStance>(['TARGET', 'KEEP', 'WATCH', 'EXIT']);
 const VALID_URGENCIES = new Set(['PASSIVE', 'NORMAL', 'IMMEDIATE']);
@@ -201,6 +210,16 @@ function isValidHealth(value: unknown): value is TerminalSnapshot['health'] {
     ['coreHeartbeatAt', 'quoteSyncAt', 'accountSyncAt'].every((key) => value[key] === null || isTimestamp(value[key]));
 }
 
+function isValidBuyStatus(value: unknown): value is BuyStatus {
+  return isObject(value) && isStr(value.status) &&
+    ['clear', 'partial', 'blocked', 'unavailable'].includes(value.status) &&
+    isStr(value.reason) && checkArray(
+      value.blockedSymbols,
+      (item): item is BuyStatus['blockedSymbols'][number] =>
+        isObject(item) && hasStrings(item, ['symbol', 'reason']),
+    );
+}
+
 function isValidOrder(value: unknown): value is TerminalSnapshot['orders'][number] {
   return isObject(value) && hasStrings(value, ['id', 'symbol', 'side', 'status', 'orderType']) &&
     hasNumbers(value, ['quantity', 'filledQuantity']) &&
@@ -217,6 +236,7 @@ function isValidIssue(value: unknown): value is TerminalSnapshot['issues'][numbe
 export function parseTerminalSnapshot(raw: unknown): TerminalSnapshot | null {
   if (!isObject(raw) || !hasValidCoreFields(raw)) return null;
   if (!hasValidMetadata(raw) || !isValidHealth(raw.health)) return null;
+  if (raw.buyStatus !== undefined && !isValidBuyStatus(raw.buyStatus)) return null;
   const optionalStrings = ['clockLabel', 'alphaText', 'drawdownText', 'sessionLowText', 'sessionHighText', 'stopsSummary', 'runsSummary', 'lane0Summary', 'lane0Badge', 'lane1Summary', 'lane1Badge', 'lane2Summary', 'lane2Badge'];
   if (!optionalStrings.every((key) => raw[key] === undefined || isStr(raw[key]))) return null;
   if (!checkArray(raw.orders, isValidOrder) || !checkArray(raw.issues, isValidIssue)) return null;
@@ -240,16 +260,21 @@ export interface StreamRuntime {
   cancel(timer: ReturnType<typeof setTimeout>): void;
 }
 
+export function isCurrentSnapshot(snapshot: TerminalSnapshot, now: number): boolean {
+  const age = now - Date.parse(snapshot.generatedAt);
+  return age >= -5000 && age <= SNAPSHOT_TIMEOUT_MS;
+}
+
 /** Connect with bounded retries; only accepted snapshots refresh the silence deadline. */
 export function connectOptionalSse(
   apiUrl: string,
-  onStatus: (state: SseConnectionState, detail: string) => void,
+  onStatus: (state: SseConnectionState, detail: string, currentSnapshot: boolean) => void,
   onSnapshot: (snapshot: TerminalSnapshot) => boolean,
   runtime: StreamRuntime = { createSource: (url) => new EventSource(url), now: () => Date.now(), schedule: (callback, delay) => globalThis.setTimeout(callback, delay), cancel: (timer) => globalThis.clearTimeout(timer) },
 ): () => void {
   const base = apiUrl.trim().replace(/\/$/, '');
   if (!base) {
-    onStatus('mock', 'Demo data');
+    onStatus('mock', 'Demo data', false);
     return () => {};
   }
   let stopped = false;
@@ -262,7 +287,7 @@ export function connectOptionalSse(
   let silence: ReturnType<typeof setTimeout> | undefined;
   const connect = () => {
     if (stopped) return;
-    onStatus(accepted ? 'fallback' : 'connecting', accepted ? 'Reconnecting · stale data' : 'Demo data · connecting');
+    onStatus(accepted ? 'fallback' : 'connecting', accepted ? 'Reconnecting · stale data' : 'Demo data · connecting', false);
     const current = runtime.createSource(`${base}/api/stream`);
     source = current;
     const reconnect = () => {
@@ -270,12 +295,12 @@ export function connectOptionalSse(
       current.close();
       source = null;
       if (silence !== undefined) runtime.cancel(silence);
-      onStatus('fallback', accepted ? 'Disconnected · stale data' : 'Demo data · offline');
+      onStatus('fallback', accepted ? 'Disconnected · stale data' : 'Demo data · offline', false);
       retry = runtime.schedule(connect, Math.min(1000 * 2 ** attempt++, 30000));
     };
-    const armSilence = () => {
+    const armSilence = (delay = SNAPSHOT_TIMEOUT_MS) => {
       if (silence !== undefined) runtime.cancel(silence);
-      silence = runtime.schedule(reconnect, 15000);
+      silence = runtime.schedule(reconnect, delay);
     };
     armSilence();
     current.onopen = () => {};
@@ -290,12 +315,13 @@ export function connectOptionalSse(
       sequence = snap.sequence;
       accepted = true;
       attempt = 0;
-      armSilence();
-      const age = runtime.now() - Date.parse(snap.generatedAt);
-      const old = age > 15000 || age < -5000;
-      const live = snap.health.status === 'live' && !old;
+      const now = runtime.now();
+      const currentSnapshot = isCurrentSnapshot(snap, now);
+      const remaining = Date.parse(snap.generatedAt) + SNAPSHOT_TIMEOUT_MS - now;
+      armSilence(currentSnapshot ? Math.min(SNAPSHOT_TIMEOUT_MS, remaining) : SNAPSHOT_TIMEOUT_MS);
+      const live = snap.health.status === 'live' && currentSnapshot;
       const reasons = snap.health.reasons.join(' · ');
-      onStatus(live ? 'live' : 'fallback', live ? 'Live data' : `${snap.health.status === 'unavailable' ? 'Unavailable' : 'Stale data'}${reasons ? ` · ${reasons}` : ''}`);
+      onStatus(live ? 'live' : 'fallback', live ? 'Live data' : `${snap.health.status === 'unavailable' ? 'Unavailable' : 'Stale data'}${reasons ? ` · ${reasons}` : ''}`, currentSnapshot);
     };
   };
   connect();

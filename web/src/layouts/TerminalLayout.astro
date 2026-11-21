@@ -207,7 +207,8 @@ const apiUrl = import.meta.env.PUBLIC_API_URL || '';
           .join('');
       }
 
-      function setConnectionPill(state: SseConnectionState, detail: string): void {
+      function setConnectionPill(state: SseConnectionState, detail: string, currentSnapshot: boolean): void {
+        window.dispatchEvent(new CustomEvent('drover:snapshotcurrent', { detail: currentSnapshot }));
         const sseText = document.getElementById('sse-status-text');
         const sseDot = document.getElementById('sse-status-dot');
         if (sseText) sseText.textContent = detail;

@@ -13,13 +13,27 @@ class ResponseModel(BaseModel):
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, frozen=True)
 
 
+class BlockedSymbol(ResponseModel):
+    symbol: str
+    reason: str
+
+
+class BuyStatus(ResponseModel):
+    status: Literal["clear", "partial", "blocked", "unavailable"]
+    reason: str
+    blocked_symbols: tuple[BlockedSymbol, ...] = ()
+
+
+type MarketSession = Literal["regular", "closed", "unknown"]
+
+
 class Health(ResponseModel):
     status: Literal["live", "stale", "unavailable"]
     reasons: tuple[str, ...] = ()
     core_heartbeat_at: datetime | None = None
     quote_sync_at: datetime | None = None
     account_sync_at: datetime | None = None
-    market_session: Literal["regular", "closed", "unknown"] = "unknown"
+    market_session: MarketSession = "unknown"
 
 
 class RegimeQuote(ResponseModel):
@@ -135,6 +149,7 @@ class TerminalSnapshot(ResponseModel):
     session_date: str
     generated_at: datetime
     health: Health
+    buy_status: BuyStatus = BuyStatus(status="unavailable", reason="Buy checks unavailable")
     core_instance_id: str | None = None
     mode: PortfolioRiskMode | None = None
     clock_label: str

@@ -813,6 +813,9 @@ class SessionReport(_Model):
 
 
 class DashboardState(_Model):
+    # Buy checks cover the active universe, independently of the display row limits.
+    tradable_symbols: tuple[str, ...]
+    buy_inputs: RiskInputs | None
     cash: CashBalance | None
     positions: tuple[Position, ...]
     quotes: tuple[Quote, ...]

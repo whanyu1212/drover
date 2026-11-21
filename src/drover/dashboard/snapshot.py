@@ -3,20 +3,24 @@
 import sqlite3
 from datetime import datetime
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 from drover.core.ingestion import DEFAULT_REGIME_SYMBOLS
+from drover.core.market_calendar import NEW_YORK, UnsupportedCalendarDateError, session_at
 from drover.core.models import (
     AgentRunRecord,
     DashboardState,
     EquitySnapshot,
     OrderStatus,
+    PortfolioRiskMode,
     Position,
     Quote,
+    RiskInputs,
     SymbolPlan,
 )
 from drover.core.store import STATE_SCHEMA_VERSION, StateStore
 from drover.dashboard.models import (
+    BlockedSymbol,
+    BuyStatus,
     ChartSeries,
     ChartTick,
     ConsoleLogItem,
@@ -24,14 +28,16 @@ from drover.dashboard.models import (
     ExecutionRecord,
     Health,
     Issue,
+    MarketSession,
     RegimeQuote,
     SymbolPlanItem,
     TerminalSnapshot,
     WorkingOrder,
 )
-from drover.risk.config import DEFAULT_RISK_CONFIG
+from drover.risk.config import DEFAULT_RISK_CONFIG, RiskConfig
+from drover.risk.engine import mark_equity
+from drover.risk.freshness import InputFreshness
 
-NEW_YORK = ZoneInfo("America/New_York")
 _OPEN = {OrderStatus.SUBMITTED, OrderStatus.PARTIALLY_FILLED}
 _ALERTS = {
     "OUTCOME_UNKNOWN",
@@ -61,6 +67,7 @@ def read_snapshot(
         session_date=at.astimezone(NEW_YORK).date().isoformat(),
         clock_label=at.astimezone(NEW_YORK).strftime("%H:%M:%S ET"),
         health=Health(status="unavailable", reasons=("Core database unavailable",)),
+        buy_status=BuyStatus(status="unavailable", reason="Core database unavailable"),
     )
     try:
         store = StateStore(path, read_only=True)
@@ -71,7 +78,10 @@ def read_snapshot(
                         "health": Health(
                             status="unavailable",
                             reasons=("Database schema mismatch; start the matching core",),
-                        )
+                        ),
+                        "buy_status": BuyStatus(
+                            status="unavailable", reason="Database schema mismatch"
+                        ),
                     }
                 )
             state = store.dashboard_state()
@@ -93,19 +103,33 @@ def _is_recent(value: datetime | None, at: datetime, limit: float) -> bool:
     return value is not None and -5 <= (at - value).total_seconds() <= limit
 
 
+def _core_problems(state: DashboardState, at: datetime, core_stale_seconds: float) -> list[str]:
+    reasons: list[str] = []
+    if state.runtime is None or state.runtime.status != "running":
+        reasons.append("Core is not reporting running status")
+    if not _is_recent(state.heartbeat_at, at, core_stale_seconds):
+        reasons.append("Core heartbeat unavailable or stale")
+    return reasons
+
+
+def _market_session(at: datetime) -> MarketSession:
+    try:
+        session = session_at(at)
+    except UnsupportedCalendarDateError:
+        return "unknown"
+    return "regular" if session is not None and session.open <= at < session.close else "closed"
+
+
 def _health(
     state: DashboardState,
     at: datetime,
     *,
     quote_stale_seconds: float,
     account_stale_seconds: float,
-    core_stale_seconds: float,
+    core_problems: list[str],
+    market_session: MarketSession,
 ) -> Health:
-    reasons: list[str] = []
-    if state.runtime is None or state.runtime.status != "running":
-        reasons.append("Core is not reporting running status")
-    if not _is_recent(state.heartbeat_at, at, core_stale_seconds):
-        reasons.append("Core heartbeat unavailable or stale")
+    reasons = core_problems.copy()
     if not _is_recent(state.account_updated_at, at, account_stale_seconds):
         reasons.append("Account refresh unavailable or stale")
     if not _is_recent(state.quotes_received_at, at, quote_stale_seconds):
@@ -122,9 +146,69 @@ def _health(
     return Health(
         status="unavailable" if state.cash is None else "stale" if reasons else "live",
         reasons=tuple(reasons),
+        market_session=market_session,
         core_heartbeat_at=state.heartbeat_at,
         quote_sync_at=state.quotes_received_at,
         account_sync_at=state.account_updated_at,
+    )
+
+
+def _buy_status(
+    state: DashboardState,
+    core_problems: list[str],
+    market_session: MarketSession,
+    config: RiskConfig,
+    at: datetime,
+) -> BuyStatus:
+    if core_problems:
+        return BuyStatus(status="unavailable", reason=core_problems[0])
+    if state.risk_state is None:
+        return BuyStatus(status="unavailable", reason="Risk state unavailable")
+    if state.risk_state.mode is not PortfolioRiskMode.NORMAL:
+        return BuyStatus(status="blocked", reason=f"{state.risk_state.mode} blocks open buy orders")
+    if market_session == "unknown":
+        return BuyStatus(status="unavailable", reason="Date outside market calendar coverage")
+    if market_session == "closed":
+        return BuyStatus(status="blocked", reason="Regular market session is closed")
+    if state.buy_inputs is None:
+        return BuyStatus(status="unavailable", reason="Tradable symbols exceed dashboard limit")
+    return _input_buy_status(state.tradable_symbols, state.buy_inputs, config, at)
+
+
+def _input_buy_status(
+    symbols: tuple[str, ...], inputs: RiskInputs, config: RiskConfig, at: datetime
+) -> BuyStatus:
+    if inputs.cash is None:
+        return BuyStatus(status="unavailable", reason="Account balance unavailable")
+    freshness = InputFreshness.from_inputs(inputs, config, at=at)
+    if reason := freshness.account_stale_reason:
+        return BuyStatus(status="blocked", reason=reason)
+    quotes = {q.symbol: q for q in inputs.quotes}
+    equity = mark_equity(inputs.cash, inputs.positions, quotes)
+    if equity <= 0:
+        return BuyStatus(status="blocked", reason=f"non-positive portfolio equity {equity:.2f}")
+    if not symbols:
+        return BuyStatus(status="unavailable", reason="No tradable symbols recorded")
+    return _quote_buy_status(symbols, quotes, freshness)
+
+
+def _quote_buy_status(
+    symbols: tuple[str, ...], quotes: dict[str, Quote], freshness: InputFreshness
+) -> BuyStatus:
+    blocked: list[BlockedSymbol] = []
+    for symbol in symbols:
+        reason = freshness.quote_stale_reason(symbol)
+        quote = quotes.get(symbol)
+        if reason is None and (quote is None or quote.last_price <= 0):
+            reason = f"no usable price for {symbol}"
+        if reason is not None:
+            blocked.append(BlockedSymbol(symbol=symbol, reason=reason))
+    if not blocked:
+        return BuyStatus(status="clear", reason="Portfolio and quote checks pass")
+    return BuyStatus(
+        status="blocked" if len(blocked) == len(symbols) else "partial",
+        reason=f"Quote checks block {len(blocked)} of {len(symbols)} tradable symbols",
+        blocked_symbols=tuple(blocked),
     )
 
 
@@ -274,16 +358,27 @@ def project_snapshot(
     today = tuple(
         p for p in history if p.at.astimezone(NEW_YORK).date() == at.astimezone(NEW_YORK).date()
     )
+    core_problems = _core_problems(state, at, core_stale_seconds)
+    market_session = _market_session(at)
     health = _health(
         state,
         at,
         quote_stale_seconds=quote_stale_seconds,
         account_stale_seconds=account_stale_seconds,
-        core_stale_seconds=core_stale_seconds,
+        core_problems=core_problems,
+        market_session=market_session,
+    )
+    buy_status = _buy_status(
+        state,
+        core_problems,
+        market_session,
+        RiskConfig(max_quote_age_s=quote_stale_seconds, max_account_age_s=account_stale_seconds),
+        at,
     )
     snapshot = envelope.model_copy(
         update={
             "health": health,
+            "buy_status": buy_status,
             "core_instance_id": state.runtime.instance_id if state.runtime else None,
             "mode": risk.mode if risk else None,
             "nlv": equity,
