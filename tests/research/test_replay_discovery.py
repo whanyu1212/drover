@@ -1,0 +1,449 @@
+"""Export and replay discovery-mode sessions, restarts and windows that end early."""
+
+import sqlite3
+import subprocess
+import sys
+from collections.abc import Callable, Sequence
+from contextlib import closing
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from drover.core.models import (
+    AgentRunRecord,
+    Bar,
+    BarInterval,
+    Fill,
+    PendingTrigger,
+    SessionActivity,
+    SymbolPlan,
+    WatchlistRevision,
+)
+from drover.core.store import StateStore
+from drover.research import replay
+from drover.research.export import export_database
+from drover.research.replay import ReplayError, ReplayFrame, ReplayResult, ReplaySession, run_replay
+from tests.core.discovery_session import (
+    ADDED,
+    ENTRY_AT,
+    FILL_AT,
+    PRIMED_BAR_CLOSE,
+    RESTART_AT,
+    SCREEN_AT,
+    SHORTLIST_DURATION,
+    ScreenOutcome,
+    record_discovery_session,
+)
+from tests.core.fixed_session import (
+    FIRST_BAR_CLOSE,
+    SESSION_CLOSE,
+    SESSION_OPEN,
+    SYMBOL,
+    paper_account,
+    record_session,
+)
+
+SESSION_DATE = SESSION_OPEN.date()
+NEXT_DAY = timedelta(days=1)  # 17 Nov 2026 is a Tuesday.
+SCREEN_OUTPUT = SCREEN_AT + SHORTLIST_DURATION
+REPLAY_CLI = Path(__file__).parents[2] / "scripts" / "replay_session.py"
+
+
+@dataclass
+class ReplayedStore:
+    """What the replay's store held when it closed."""
+
+    watchlists: list[WatchlistRevision] = field(default_factory=list[WatchlistRevision])
+    plans: list[SymbolPlan] = field(default_factory=list[SymbolPlan])
+    runs: list[AgentRunRecord] = field(default_factory=list[AgentRunRecord])
+    pending: list[PendingTrigger] = field(default_factory=list[PendingTrigger])
+    added_bars: list[Bar] = field(default_factory=list[Bar])
+
+
+@pytest.fixture
+def replayed(monkeypatch: pytest.MonkeyPatch) -> ReplayedStore:
+    captured = ReplayedStore()
+
+    class RecordingStore(StateStore):
+        def close(self) -> None:
+            captured.watchlists = self.watchlist_history()
+            captured.plans = self.plans()
+            captured.runs = list(reversed(self.agent_runs(limit=-1)))
+            captured.pending = self.pending_triggers()
+            captured.added_bars = self.bars(ADDED, BarInterval.M15, 10)
+            super().close()
+
+    monkeypatch.setattr(replay, "StateStore", RecordingStore)
+    return captured
+
+
+@dataclass(frozen=True)
+class Recording:
+    """A recorded session date, and the pre-session database it starts from, if any."""
+
+    path: Path
+    session_date: date
+    pre_session: Path | None = None
+
+    def export(self) -> ReplaySession:
+        return export_database(self.path, self.session_date, initial_state=self.pre_session)
+
+    async def replay(self, session: ReplaySession) -> ReplayResult:
+        return await run_replay(session, initial_state=self.pre_session)
+
+    def read[T](self, query: Callable[[StateStore], T]) -> T:
+        with closing(StateStore(self.path, read_only=True)) as store:
+            return query(store)
+
+    def activity(self) -> SessionActivity:
+        shift = self.session_date - SESSION_DATE
+        return self.read(
+            lambda store: store.session_activity(
+                SESSION_OPEN + shift - timedelta(hours=1),
+                SESSION_CLOSE + shift + timedelta(microseconds=1),
+            )
+        )
+
+
+async def _record_discovery(tmp_path: Path, screen: ScreenOutcome = "replace") -> Recording:
+    path = tmp_path / f"discovery-{screen}.db"
+    await record_discovery_session(path, screen=screen)
+    return Recording(path, SESSION_DATE)
+
+
+@pytest.fixture
+async def discovery(tmp_path: Path) -> Recording:
+    return await _record_discovery(tmp_path)
+
+
+@pytest.fixture
+async def carried_discovery(tmp_path: Path) -> Recording:
+    """Day one holds US.NVDA overnight; day two screens in discovery mode and restarts."""
+    path = tmp_path / "paper.db"
+    account = paper_account()
+    await record_session(path, account=account, scenario="hold_overnight")
+    pre_session = tmp_path / "pre-session.db"
+    with closing(sqlite3.connect(path)) as db, closing(sqlite3.connect(pre_session)) as copy:
+        db.backup(copy)
+    await record_discovery_session(path, account=account, days_later=1, restart=True)
+    return Recording(path, SESSION_DATE + NEXT_DAY, pre_session)
+
+
+def _assert_reproduces(result: ReplayResult, recorded: SessionActivity) -> None:
+    assert [intent.ref for intent in result.order_intents] == [
+        order.ref for order in recorded.orders
+    ]
+    assert result.plan_revisions == recorded.plan_revisions
+
+
+def _restamped(fills: Sequence[Fill], broker_at: datetime, seen_at: datetime) -> tuple[Fill, ...]:
+    """The fills, with those the broker made at `broker_at` stamped when first seen.
+
+    The broker fake stamps a fill when replay applies it, at the frame that first saw it.
+    """
+    assert any(fill.ts == broker_at for fill in fills)
+    return tuple(
+        fill.model_copy(update={"ts": seen_at}) if fill.ts == broker_at else fill for fill in fills
+    )
+
+
+def _trigger_lines(run: AgentRunRecord) -> list[str]:
+    return [line for line in run.prompt.splitlines() if line.startswith("Triggers")]
+
+
+def _screen_frame(session: ReplaySession) -> ReplayFrame:
+    [frame] = [frame for frame in session.frames if frame.screens]
+    return frame
+
+
+def _restart_frame(session: ReplaySession) -> ReplayFrame:
+    [frame] = [frame for frame in session.frames if frame.restart]
+    return frame
+
+
+async def test_screen_replaces_watchlist(discovery: Recording, replayed: ReplayedStore) -> None:
+    """The core enters the symbol the screen added and drops the seed symbol's plan."""
+    session = discovery.export()
+    result = await discovery.replay(session)
+
+    recorded = discovery.activity()
+    assert (session.discovery, session.watchlist) == (True, (SYMBOL,))
+    _assert_reproduces(result, recorded)
+    assert [(intent.symbol, intent.ref) for intent in result.order_intents] == [
+        (ADDED, "plan-2:1"),
+        (ADDED, "plan-3:1"),
+    ]
+    assert result.fills == recorded.fills
+    assert [(revision.source, revision.symbols) for revision in replayed.watchlists] == [
+        ("startup", (SYMBOL,)),
+        ("screen", (ADDED,)),
+    ]
+    assert result.plan_revisions[0].symbol == SYMBOL
+    assert [plan.symbol for plan in replayed.plans] == [ADDED]
+    assert discovery.read(lambda store: [plan.symbol for plan in store.plans()]) == [ADDED]
+    recorded_report = discovery.read(lambda store: store.session_report(SESSION_DATE))
+    assert recorded_report is not None and result.report is not None
+    assert (result.report.agent_runs, result.report.agent_credits) == (
+        recorded_report.agent_runs,
+        pytest.approx(recorded_report.agent_credits),
+    )
+
+
+async def test_primed_bars_fire_nothing(discovery: Recording, replayed: ReplayedStore) -> None:
+    """The screen's backfill reaches the store directly, never the core as bar closes."""
+    session = discovery.export()
+    frame = _screen_frame(session)
+    [screen] = frame.screens
+
+    await discovery.replay(session)
+
+    assert (frame.at, {quote.symbol for quote in frame.quotes}, frame.bars) == (
+        SCREEN_OUTPUT,
+        {ADDED},
+        (),
+    )
+    assert [bar.end for bar in screen.primed_bars] == [FIRST_BAR_CLOSE, PRIMED_BAR_CLOSE]
+    recorded_runs = discovery.read(lambda store: list(reversed(store.agent_runs(limit=-1))))
+    assert [(run.role, run.symbols, run.started_at) for run in replayed.runs] == [
+        (run.role, run.symbols, run.started_at) for run in recorded_runs
+    ]
+    # A primed bar delivered as a close would add its trigger to the entry turn's prompt.
+    assert [_trigger_lines(run) for run in replayed.runs] == [
+        _trigger_lines(run) for run in recorded_runs
+    ]
+    assert replayed.pending == []
+
+
+async def test_empty_screen_keeps_watchlist(tmp_path: Path, replayed: ReplayedStore) -> None:
+    recording = await _record_discovery(tmp_path, screen="keep")
+
+    session = recording.export()
+    result = await recording.replay(session)
+
+    frame = _screen_frame(session)
+    assert (frame.at, frame.screens[0].entries) == (SCREEN_OUTPUT, None)
+    _assert_reproduces(result, recording.activity())
+    assert {intent.symbol for intent in result.order_intents} == {SYMBOL}
+    assert [(revision.source, revision.symbols) for revision in replayed.watchlists] == [
+        ("startup", (SYMBOL,))
+    ]
+    assert [run.role for run in replayed.runs].count("shortlist") == 1
+
+
+async def test_restart_rebuilds_fill(tmp_path: Path) -> None:
+    """The entry fills while the core is down; the restarted core places only the exit."""
+    path = tmp_path / "paper.db"
+    await record_session(path, restart=True)
+    recording = Recording(path, SESSION_DATE)
+
+    session = recording.export()
+    result = await recording.replay(session)
+
+    fill_at = FIRST_BAR_CLOSE + timedelta(seconds=11)
+    restart = _restart_frame(session)
+    assert restart.at == fill_at + timedelta(seconds=5)
+    assert [(fill.ref, fill.qty) for fill in restart.fills] == [("plan-1:1", 100)]
+    recorded = recording.activity()
+    _assert_reproduces(result, recorded)
+    assert [intent.ref for intent in result.order_intents] == ["plan-1:1", "plan-2:1"]
+    assert result.fills == _restamped(recorded.fills, fill_at, restart.at)
+
+
+async def test_carried_discovery_restart(
+    carried_discovery: Recording, replayed: ReplayedStore
+) -> None:
+    """A carried-in position, a screen and a restart replay from the pre-session database."""
+    session = carried_discovery.export()
+    result = await carried_discovery.replay(session)
+
+    [held] = session.starting_positions
+    assert (held.symbol, session.discovery) == (SYMBOL, True)
+    assert _screen_frame(session).screens[0].symbols == (SYMBOL, ADDED)
+    restart = _restart_frame(session)
+    assert restart.at == RESTART_AT + NEXT_DAY
+    recorded = carried_discovery.activity()
+    _assert_reproduces(result, recorded)
+    assert {intent.symbol for intent in result.order_intents} == {SYMBOL, ADDED}
+    assert result.fills == _restamped(recorded.fills, FILL_AT + NEXT_DAY, restart.at)
+    assert [
+        revision.source
+        for revision in replayed.watchlists
+        if revision.updated_at >= SESSION_OPEN + NEXT_DAY
+    ] == ["startup", "screen", "startup"]
+
+
+async def test_restart_keeps_primed_bars(
+    carried_discovery: Recording, replayed: ReplayedStore
+) -> None:
+    """The restart's rebuild reads the primed revision of a bar the broker already served."""
+    session = carried_discovery.export()
+    [screen] = _screen_frame(session).screens
+    primed = screen.primed_bars[0].model_copy(update={"end": SESSION_OPEN + NEXT_DAY})
+    earlier = primed.model_copy(update={"close": primed.close - 0.05})
+    session = _edit_frame(
+        session,
+        session.frames[0].at,
+        lambda frame: frame.model_copy(update={"bars": (*frame.bars, earlier)}),
+    )
+    reprimed = screen.model_copy(update={"primed_bars": (primed, *screen.primed_bars)})
+    session = _edit_frame(
+        session,
+        SCREEN_OUTPUT + NEXT_DAY,
+        lambda frame: frame.model_copy(update={"screens": (reprimed,)}),
+    )
+    session = ReplaySession.model_validate(session.model_dump())
+
+    await carried_discovery.replay(session)
+
+    assert replayed.added_bars[0] == primed
+
+
+async def test_restart_replay_repeats(carried_discovery: Recording) -> None:
+    session = carried_discovery.export()
+
+    first = await carried_discovery.replay(session)
+    second = await carried_discovery.replay(session)
+
+    assert first.model_dump_json() == second.model_dump_json()
+
+
+async def test_window_ends_early(tmp_path: Path) -> None:
+    """The turn that starts at the entry delivers after the window, so it is dropped."""
+    path = tmp_path / "paper.db"
+    await record_session(path, turn_duration=timedelta(seconds=3))
+    exported = tmp_path / "window.json"
+    entry_at = FIRST_BAR_CLOSE + timedelta(seconds=6)
+
+    subprocess.run(
+        [
+            sys.executable,
+            str(REPLAY_CLI),
+            "export",
+            str(path),
+            SESSION_DATE.isoformat(),
+            "--until",
+            "09:45:07",
+            "--output",
+            str(exported),
+        ],
+        capture_output=True,
+        check=True,
+        timeout=60,
+    )
+    session = ReplaySession.model_validate_json(exported.read_bytes())
+    result = await run_replay(session)
+
+    whole = export_database(path, SESSION_DATE)
+    assert any(
+        decision.started_at == entry_at for frame in whole.frames for decision in frame.decisions
+    )
+    assert session.frames[-1].at == entry_at
+    assert session.frames == tuple(
+        frame for frame in whole.frames if frame.at <= entry_at + timedelta(seconds=1)
+    )
+    assert not any(frame.decisions for frame in session.frames)
+    assert (result.report, result.order_intents) == (None, ())
+
+
+def _edit_frame(
+    session: ReplaySession, at: datetime, edit: Callable[[ReplayFrame], ReplayFrame]
+) -> ReplaySession:
+    frames = tuple(edit(frame) if frame.at == at else frame for frame in session.frames)
+    return session.model_copy(update={"frames": frames})
+
+
+def _move_screen(session: ReplaySession, to: datetime, **update: object) -> ReplaySession:
+    [screen] = _screen_frame(session).screens
+    moved = screen.model_copy(update=update)
+    session = _edit_frame(
+        session, SCREEN_OUTPUT, lambda frame: frame.model_copy(update={"screens": ()})
+    )
+    return _edit_frame(
+        session, to, lambda frame: frame.model_copy(update={"screens": (*frame.screens, moved)})
+    )
+
+
+def _unframed_screen(session: ReplaySession) -> ReplaySession:
+    return _move_screen(session, SCREEN_OUTPUT, started_at=SCREEN_AT - timedelta(seconds=1))
+
+
+def _screen_over_turn(session: ReplaySession) -> ReplaySession:
+    """The screen delivers with the fill, after the entry turn starts."""
+    return _move_screen(session, FILL_AT)
+
+
+def _screen_across_restart(session: ReplaySession) -> ReplaySession:
+    return _edit_frame(session, SCREEN_AT, lambda frame: frame.model_copy(update={"restart": True}))
+
+
+def _restart_with_decision(session: ReplaySession) -> ReplaySession:
+    return _edit_frame(session, ENTRY_AT, lambda frame: frame.model_copy(update={"restart": True}))
+
+
+def _untracked_quote(session: ReplaySession) -> ReplaySession:
+    [quote] = _screen_frame(session).quotes
+    other = quote.model_copy(update={"symbol": "US.MSFT"})
+    return _edit_frame(
+        session, SCREEN_OUTPUT, lambda frame: frame.model_copy(update={"quotes": (quote, other)})
+    )
+
+
+def _fixed_watchlist(session: ReplaySession) -> ReplaySession:
+    return session.model_copy(update={"discovery": False})
+
+
+@pytest.mark.parametrize(
+    ("edit", "message"),
+    [
+        (_unframed_screen, r"post_open screen starts at .*, which has no frame"),
+        (_screen_over_turn, "recorded turns must not overlap"),
+        (_screen_across_restart, r"post_open screen runs from .* across the restart at"),
+        (_restart_with_decision, r"restart frame at .* cannot carry agent output"),
+        (_untracked_quote, r"market data has untracked symbols: US\.MSFT"),
+        (_fixed_watchlist, "only a discovery-mode session can replay screens"),
+    ],
+)
+def test_rejects_unreplayable_screens(
+    discovery: Recording, edit: Callable[[ReplaySession], ReplaySession], message: str
+) -> None:
+    edited = edit(discovery.export())
+    with pytest.raises(ValidationError, match=message):
+        ReplaySession.model_validate(edited.model_dump())
+
+
+def _early_screen(session: ReplaySession) -> ReplaySession:
+    """The screen starts at the first bar close, before the post-open window enqueues it."""
+    return _move_screen(session, SCREEN_OUTPUT, started_at=FIRST_BAR_CLOSE + timedelta(seconds=6))
+
+
+def _unrecorded_screen(session: ReplaySession) -> ReplaySession:
+    return _edit_frame(
+        session, SCREEN_OUTPUT, lambda frame: frame.model_copy(update={"screens": ()})
+    )
+
+
+@pytest.mark.parametrize(
+    ("screen", "edit", "message"),
+    [
+        ("replace", _early_screen, "unused recorded post_open screen at .*: the core had no work"),
+        (
+            "keep",
+            _unrecorded_screen,
+            "core requested a post_open screen, but decision SYMBOL_EVAL for US.NVDA is recorded",
+        ),
+    ],
+)
+async def test_screen_mismatch_fails(
+    tmp_path: Path,
+    screen: ScreenOutcome,
+    edit: Callable[[ReplaySession], ReplaySession],
+    message: str,
+) -> None:
+    recording = await _record_discovery(tmp_path, screen)
+    edited = ReplaySession.model_validate(edit(recording.export()).model_dump())
+
+    with pytest.raises(ReplayError, match=message):
+        await recording.replay(edited)

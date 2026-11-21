@@ -15,6 +15,7 @@ from typing import Literal
 import pytest
 from pydantic import ValidationError
 
+from drover.core.market_calendar import NEW_YORK
 from drover.core.models import (
     AgentRunRecord,
     Bar,
@@ -83,13 +84,12 @@ def _publish_account(
 def _record_startup(
     store: StateStore,
     *,
-    fixed: bool = True,
     account: bool = True,
     positions: tuple[Position, ...] = (),
     quotes_at: datetime = STARTED,
 ) -> None:
     """Write what a starting core records, then the quotes of one later poll."""
-    store.record_startup_watchlist((SYMBOL,), at=STARTED, fixed=fixed)
+    store.record_startup_watchlist((SYMBOL,), at=STARTED, fixed=True)
     if account:
         _publish_account(store, STARTED, positions=positions)
     store.upsert_quotes([_quote(quotes_at)], received_at=quotes_at)
@@ -635,15 +635,6 @@ def _started_the_day_before(store: StateStore) -> None:
     store.upsert_quotes([_quote(SESSION_OPEN)], received_at=SESSION_OPEN)
 
 
-def _discovery_startup(store: StateStore) -> None:
-    _record_startup(store, fixed=False)
-
-
-def _restart(store: StateStore) -> None:
-    _record_startup(store)
-    store.record_startup_watchlist((SYMBOL,), at=SESSION_OPEN, fixed=True)
-
-
 def _carried_order(store: StateStore) -> None:
     previous_day = STARTED - timedelta(days=3)
     _publish_account(store, previous_day, orders=(_order(previous_day),))
@@ -676,8 +667,6 @@ def _bar_closing_during_startup(store: StateStore) -> None:
         (_interrupted_turn, "run 1 interrupted before applying its proposals"),
         (_account_only_after_first_quotes, "no account history between the startup"),
         (_started_the_day_before, "no core startup was recorded on 2026-11-16"),
-        (_discovery_startup, "only fixed-watchlist sessions can be exported"),
-        (_restart, "the core started 2 times on 2026-11-16"),
         (_carried_order, "orders order-1 were open before the startup"),
         (_order_first_seen_by_sync, "order order-1 was first seen through a broker sync"),
         (_unmapped_order_status, "order order-1 has unmapped broker status code 99"),
@@ -689,6 +678,30 @@ def test_unsupported_recording_is_refused(
 ) -> None:
     with pytest.raises(ReplayError, match=message):
         _export_recording(tmp_path, record)
+
+
+def test_window_drops_later_failure(tmp_path: Path) -> None:
+    """A turn that fails after the window leaves no output inside it to refuse."""
+    path = tmp_path / "recording.db"
+    with closing(StateStore(path)) as store:
+        _record_startup(store)
+        _record_turn(
+            store,
+            started_at=SESSION_OPEN,
+            available_at=SESSION_OPEN + timedelta(seconds=5),
+            outcome="failed",
+        )
+        store.upsert_quotes(
+            [_quote(SESSION_OPEN + timedelta(seconds=5))],
+            received_at=SESSION_OPEN + timedelta(seconds=5),
+        )
+
+    session = export_database(path, SESSION_DATE, until=SESSION_OPEN.astimezone(NEW_YORK).time())
+
+    assert session.frames[-1].at == SESSION_OPEN
+    assert not any(frame.decisions for frame in session.frames)
+    with pytest.raises(ReplayError, match="run 1 failed before applying its proposals"):
+        export_database(path, SESSION_DATE)
 
 
 def test_refuses_older_schema(tmp_path: Path) -> None:
