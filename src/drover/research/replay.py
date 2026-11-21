@@ -412,6 +412,17 @@ class ReplayBroker(FakeBroker):
                 bar=bar, received_at=frame.at, closed=bar.end <= frame.at
             )
 
+    def prime_bars(self, bars: Sequence[Bar], *, at: datetime) -> None:
+        """Expose the bars a screen backfilled at `at` to later broker reads.
+
+        A restart's rebuild and the daily-bar poll read bars back from the broker, and would
+        otherwise overwrite a primed bar in the store with the revision cached before it.
+        """
+        for bar in bars:
+            self._bar_versions[(bar.symbol, bar.interval)][bar.end] = ReceivedBar(
+                bar=bar, received_at=at, closed=bar.end <= at
+            )
+
     async def get_quotes(self, symbols: Sequence[str]) -> list[Quote]:
         # Serving a cached quote on a frame without a receipt would reset the core's freshness.
         if self._receipt != self._replay_clock():
@@ -681,7 +692,9 @@ async def _commit_screen(
         consumed_trigger_ids=() if trigger.trigger_id is None else (trigger.trigger_id,),
     )
     if screen.primed_bars:
+        # Stored directly, as the screen did, so that no bar-close trigger fires for them.
         store.upsert_bars(screen.primed_bars, at)
+        broker.prime_bars(screen.primed_bars, at=at)
     added = [symbol for symbol in screen.symbols if symbol not in prior]
     if added and (quotes := await broker.get_quotes(added)):
         store.upsert_quotes(quotes, received_at=at)

@@ -14,6 +14,8 @@ from pydantic import ValidationError
 
 from drover.core.models import (
     AgentRunRecord,
+    Bar,
+    BarInterval,
     Fill,
     PendingTrigger,
     SessionActivity,
@@ -58,6 +60,7 @@ class ReplayedStore:
     plans: list[SymbolPlan] = field(default_factory=list[SymbolPlan])
     runs: list[AgentRunRecord] = field(default_factory=list[AgentRunRecord])
     pending: list[PendingTrigger] = field(default_factory=list[PendingTrigger])
+    added_bars: list[Bar] = field(default_factory=list[Bar])
 
 
 @pytest.fixture
@@ -70,6 +73,7 @@ def replayed(monkeypatch: pytest.MonkeyPatch) -> ReplayedStore:
             captured.plans = self.plans()
             captured.runs = list(reversed(self.agent_runs(limit=-1)))
             captured.pending = self.pending_triggers()
+            captured.added_bars = self.bars(ADDED, BarInterval.M15, 10)
             super().close()
 
     monkeypatch.setattr(replay, "StateStore", RecordingStore)
@@ -269,6 +273,32 @@ async def test_carried_discovery_restart(
         for revision in replayed.watchlists
         if revision.updated_at >= SESSION_OPEN + NEXT_DAY
     ] == ["startup", "screen", "startup"]
+
+
+async def test_restart_keeps_primed_bars(
+    carried_discovery: Recording, replayed: ReplayedStore
+) -> None:
+    """The restart's rebuild reads the primed revision of a bar the broker already served."""
+    session = carried_discovery.export()
+    [screen] = _screen_frame(session).screens
+    primed = screen.primed_bars[0].model_copy(update={"end": SESSION_OPEN + NEXT_DAY})
+    earlier = primed.model_copy(update={"close": primed.close - 0.05})
+    session = _edit_frame(
+        session,
+        session.frames[0].at,
+        lambda frame: frame.model_copy(update={"bars": (*frame.bars, earlier)}),
+    )
+    reprimed = screen.model_copy(update={"primed_bars": (primed, *screen.primed_bars)})
+    session = _edit_frame(
+        session,
+        SCREEN_OUTPUT + NEXT_DAY,
+        lambda frame: frame.model_copy(update={"screens": (reprimed,)}),
+    )
+    session = ReplaySession.model_validate(session.model_dump())
+
+    await carried_discovery.replay(session)
+
+    assert replayed.added_bars[0] == primed
 
 
 async def test_restart_replay_repeats(carried_discovery: Recording) -> None:

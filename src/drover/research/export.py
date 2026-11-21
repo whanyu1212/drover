@@ -285,11 +285,17 @@ def _add_turns(
     for run in reversed(store.agent_runs(limit=-1)):
         if run.role == _SHORTLIST_ROLE or not started_at <= run.started_at < window_end:
             continue
+        turn = run.decision_turn
+        # Checked before the turn itself, so one that failed after the window is not refused.
+        if (
+            turn is not None
+            and turn.available_at is not None
+            and _frame_at(startups, turn.available_at) >= window_end
+        ):
+            continue
         decision = ReplayDecision.from_run(run)
         assert decision.available_at is not None  # Only interrupted turns have none.
         output_at = _frame_at(startups, decision.available_at)
-        if output_at >= window_end:
-            continue
         frames[output_at].decisions.append(decision)
         frames.setdefault(_frame_at(startups, run.started_at), _FrameRecords())
     for screen in screens:
