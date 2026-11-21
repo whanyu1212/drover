@@ -1,4 +1,9 @@
-"""Replay a fixed-watchlist session offline, or export one from a recorded database."""
+"""Replay a fixed-watchlist session offline, or export one from a recorded database.
+
+A session after the database's first one starts from the backup taken before its startup:
+pass it as `--initial-db` to both `export` and `replay`. Pass the session's config JSON to
+`export` as `--config` to replay the session's risk limits rather than the defaults.
+"""
 
 import argparse
 import asyncio
@@ -10,16 +15,20 @@ from pydantic import ValidationError
 
 from drover.research.export import export_database
 from drover.research.replay import ReplayError, ReplaySession, run_replay
+from drover.risk.config import RiskConfig
 
 
 def _replay(args: argparse.Namespace) -> None:
     session = ReplaySession.model_validate_json(args.fixture.read_bytes())
-    result = asyncio.run(run_replay(session))
+    result = asyncio.run(run_replay(session, initial_state=args.initial_db))
     print(result.model_dump_json(indent=2))
 
 
 def _export(args: argparse.Namespace) -> None:
-    session = export_database(args.database, args.session_date)
+    config = None if args.config is None else RiskConfig.from_json_file(args.config)
+    session = export_database(
+        args.database, args.session_date, initial_state=args.initial_db, risk_config=config
+    )
     output = f"{session.model_dump_json(indent=2, exclude_defaults=True)}\n"
     if args.output is None:
         sys.stdout.write(output)
@@ -34,6 +43,9 @@ def main() -> None:
         "replay", help="replay a session and print the core's observed outputs"
     )
     replay.add_argument("fixture", type=Path, help="versioned replay session in JSON")
+    replay.add_argument(
+        "--initial-db", type=Path, help="pre-session database the fixture starts from"
+    )
     replay.set_defaults(run=_replay, source="fixture")
     export = commands.add_parser(
         "export", help="write the replay session recorded in a state database"
@@ -43,6 +55,12 @@ def main() -> None:
         "session_date", type=date.fromisoformat, help="New York session date (YYYY-MM-DD)"
     )
     export.add_argument("-o", "--output", type=Path, help="write the JSON here, not to stdout")
+    export.add_argument(
+        "--initial-db",
+        type=Path,
+        help="backup of the database taken before the session's startup",
+    )
+    export.add_argument("--config", type=Path, help="the session's risk config JSON")
     export.set_defaults(run=_export, source="database")
     args = parser.parse_args()
     source: Path = getattr(args, args.source)

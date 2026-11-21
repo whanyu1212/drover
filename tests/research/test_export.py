@@ -1,11 +1,13 @@
 """Export recorded sessions from a state database and replay them."""
 
+import json
 import shutil
 import sqlite3
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Literal
@@ -24,21 +26,32 @@ from drover.core.models import (
     OrderStatus,
     Position,
     Quote,
+    SessionActivity,
 )
 from drover.core.store import StateStore
 from drover.research.export import export_database
-from drover.research.replay import ReplayError, ReplayFrame, ReplaySession, run_replay
+from drover.research.replay import (
+    ReplayError,
+    ReplayFrame,
+    ReplaySession,
+    file_sha256,
+    run_replay,
+)
+from drover.risk.config import DEFAULT_RISK_CONFIG, RiskConfig
 from tests.core.fixed_session import (
     SESSION_CLOSE,
     SESSION_OPEN,
     STARTING_CASH,
     SYMBOL,
+    Scenario,
+    paper_account,
     record_session,
 )
 
 SESSION_DATE = SESSION_OPEN.date()
 STARTED = SESSION_OPEN - timedelta(minutes=30)
 REPLAY_CLI = Path(__file__).parents[2] / "scripts" / "replay_session.py"
+NEXT_DAY = timedelta(days=1)  # 17 Nov 2026 is a Tuesday.
 
 
 def _quote(at: datetime, *, ts: datetime | None = None) -> Quote:
@@ -149,6 +162,263 @@ def _export_recording(tmp_path: Path, record: Callable[[StateStore], None]) -> R
     with closing(StateStore(path)) as store:
         record(store)
     return export_database(path, SESSION_DATE)
+
+
+@dataclass(frozen=True)
+class TwoDays:
+    """Two sessions recorded on one database, and its backup from between them."""
+
+    recorded: Path
+    pre_session: Path
+
+
+def _backup(source: Path, target: Path) -> Path:
+    """Copy a database the way the runbook's `.backup` does."""
+    with closing(sqlite3.connect(source)) as db, closing(sqlite3.connect(target)) as copy:
+        db.backup(copy)
+    return target
+
+
+async def _record_two_days(
+    tmp_path: Path, first: Scenario = "stop_exit", second: Scenario = "stop_exit"
+) -> TwoDays:
+    path = tmp_path / "paper.db"
+    account = paper_account()
+    await record_session(path, account=account, scenario=first)
+    pre_session = _backup(path, tmp_path / "pre-session.db")
+    await record_session(path, account=account, days_later=1, scenario=second)
+    return TwoDays(path, pre_session)
+
+
+@pytest.fixture
+async def two_days(tmp_path: Path) -> TwoDays:
+    return await _record_two_days(tmp_path)
+
+
+def _second_day_activity(path: Path) -> SessionActivity:
+    with closing(StateStore(path, read_only=True)) as store:
+        return store.session_activity(
+            STARTED + NEXT_DAY, SESSION_CLOSE + NEXT_DAY + timedelta(microseconds=1)
+        )
+
+
+def _export_second_day(days: TwoDays, initial_state: Path | None = None) -> ReplaySession:
+    return export_database(
+        days.recorded, SESSION_DATE + NEXT_DAY, initial_state=initial_state or days.pre_session
+    )
+
+
+async def test_second_day_replays(two_days: TwoDays) -> None:
+    """Day two's plan IDs continue from day one's, and the replay numbers them the same."""
+    session = _export_second_day(two_days)
+    result = await run_replay(session, initial_state=two_days.pre_session)
+
+    recorded = _second_day_activity(two_days.recorded)
+    assert session.initial_state_sha256 == file_sha256(two_days.pre_session)
+    assert [order.ref for order in recorded.orders] == ["plan-3:1", "plan-4:1"]
+    assert [intent.ref for intent in result.order_intents] == [
+        order.ref for order in recorded.orders
+    ]
+    assert result.plan_revisions == recorded.plan_revisions
+    assert result.fills == recorded.fills
+    assert result.report is not None
+
+
+async def test_second_day_without_pre_session(two_days: TwoDays) -> None:
+    with pytest.raises(
+        ReplayError, match=r"plan revision 2 at .* precedes the startup .* pre-session database"
+    ):
+        export_database(two_days.recorded, SESSION_DATE + NEXT_DAY)
+
+
+async def test_carried_position_exits_at_stop(tmp_path: Path) -> None:
+    """Day one holds its entry overnight; day two's stop sells the carried quantity."""
+    days = await _record_two_days(tmp_path, "hold_overnight", "carried_stop")
+
+    session = _export_second_day(days)
+    result = await run_replay(session, initial_state=days.pre_session)
+
+    recorded = _second_day_activity(days.recorded)
+    [held] = session.starting_positions
+    assert (held.symbol, held.avg_cost) == (SYMBOL, 142.20)
+    assert held.qty > 100
+    [exit_order] = result.order_intents
+    assert (exit_order.side, exit_order.qty) == (OrderSide.SELL, held.qty)
+    assert [(fill.ref, fill.qty) for fill in result.fills] == [(exit_order.ref, held.qty)]
+    assert result.fills == recorded.fills
+    assert result.plan_revisions == recorded.plan_revisions
+
+
+async def _taken_after_startup(days: TwoDays, tmp_path: Path) -> Path:
+    return _backup(days.recorded, tmp_path / "late.db")
+
+
+async def _taken_mid_first_day(_: TwoDays, tmp_path: Path) -> Path:
+    """A recording of day one up to its entry: the same records, without the stop exit."""
+    path = tmp_path / "early.db"
+    await record_session(path, until=SESSION_OPEN + timedelta(minutes=16))
+    return _backup(path, tmp_path / "early-backup.db")
+
+
+def _edited_copy(days: TwoDays, path: Path, *statements: str) -> Path:
+    """A copy of the pre-session database with the same record keys and edited contents."""
+    _backup(days.pre_session, path)
+    with closing(sqlite3.connect(path)) as db:
+        # Leave no -wal beside the copy, which the exporter would refuse first.
+        db.execute("PRAGMA journal_mode = DELETE")
+        for statement in statements:
+            db.execute(statement)
+        db.commit()
+    return path
+
+
+async def _changed_plan_contents(days: TwoDays, tmp_path: Path) -> Path:
+    return _edited_copy(
+        days,
+        tmp_path / "other-plans.db",
+        "UPDATE plan_history SET stop_price = stop_price - 1",
+        "UPDATE symbol_plans SET stop_price = stop_price - 1",
+    )
+
+
+async def _changed_active_plan(days: TwoDays, tmp_path: Path) -> Path:
+    return _edited_copy(
+        days, tmp_path / "other-active.db", "UPDATE symbol_plans SET thesis = 'another thesis'"
+    )
+
+
+async def _beside_wal(days: TwoDays, _: Path) -> Path:
+    days.pre_session.with_name(f"{days.pre_session.name}-wal").touch()
+    return days.pre_session
+
+
+@pytest.mark.parametrize(
+    ("pre_session", "message"),
+    [
+        (_beside_wal, "has a -wal file beside it"),
+        (_taken_after_startup, "holds a plan revision at .* it was taken after the session"),
+        (_taken_mid_first_day, "missing the plan revision at .* taken before the session"),
+        (_changed_plan_contents, "holds a plan revision at .* whose content differs"),
+        (_changed_active_plan, "active plan for .* not its latest recorded plan revision"),
+    ],
+)
+async def test_wrong_pre_session_refused(
+    two_days: TwoDays,
+    tmp_path: Path,
+    pre_session: Callable[[TwoDays, Path], Awaitable[Path]],
+    message: str,
+) -> None:
+    initial_state = await pre_session(two_days, tmp_path)
+    with pytest.raises(ReplayError, match=message):
+        _export_second_day(two_days, initial_state)
+
+
+type _ReplayInput = tuple[ReplaySession, Path | None]
+
+
+def _other_file(days: TwoDays, session: ReplaySession) -> _ReplayInput:
+    return session, days.recorded
+
+
+def _no_file(_: TwoDays, session: ReplaySession) -> _ReplayInput:
+    return session, None
+
+
+def _unexpected_file(days: TwoDays, session: ReplaySession) -> _ReplayInput:
+    return session.model_copy(update={"initial_state_sha256": None}), days.pre_session
+
+
+@pytest.mark.parametrize(
+    ("replay_input", "message"),
+    [
+        (_other_file, r"has SHA-256 [0-9a-f]{12}, but the fixture expects [0-9a-f]{12}"),
+        (_no_file, "starts from a pre-session database .* but none was given"),
+        (_unexpected_file, "starts from an empty store, but pre-session database"),
+    ],
+)
+async def test_initial_state_mismatch_fails(
+    two_days: TwoDays,
+    replay_input: Callable[[TwoDays, ReplaySession], _ReplayInput],
+    message: str,
+) -> None:
+    session, initial_state = replay_input(two_days, _export_second_day(two_days))
+    with pytest.raises(ReplayError, match=message):
+        await run_replay(session, initial_state=initial_state)
+
+
+async def test_second_day_replay_repeats(two_days: TwoDays) -> None:
+    """Replaying leaves the pre-session database as it was."""
+    session = _export_second_day(two_days)
+    digest = file_sha256(two_days.pre_session)
+
+    first = await run_replay(session, initial_state=two_days.pre_session)
+    second = await run_replay(session, initial_state=two_days.pre_session)
+
+    assert first.model_dump_json() == second.model_dump_json()
+    assert file_sha256(two_days.pre_session) == digest
+
+
+async def test_session_config_replays(tmp_path: Path) -> None:
+    """The session's config reaches the replayed plans; its kill switch path does not."""
+    config = RiskConfig(max_daily_credits=200)
+    path = tmp_path / "paper.db"
+    await record_session(path, risk_config=config)
+
+    with_kill_switch = config.model_copy(update={"kill_switch_path": tmp_path / "KILL"})
+    session = export_database(path, SESSION_DATE, risk_config=with_kill_switch)
+    result = await run_replay(session)
+
+    assert session.risk_config == config
+    assert config.config_hash() != DEFAULT_RISK_CONFIG.config_hash()
+    assert {plan.config_hash for plan in result.plan_revisions} == {config.config_hash()}
+    # The CLI drops defaults from the fixture; the config must still be written in full.
+    written = json.loads(session.model_dump_json(exclude_defaults=True))["risk_config"]
+    assert written["max_symbol_weight"] == config.max_symbol_weight
+    assert "kill_switch_path" not in written
+    assert (
+        ReplaySession.model_validate_json(session.model_dump_json(exclude_defaults=True)) == session
+    )
+
+
+async def test_mismatched_config_refused(tmp_path: Path) -> None:
+    path = tmp_path / "paper.db"
+    await record_session(path)
+    config = RiskConfig(max_daily_credits=200)
+
+    with pytest.raises(
+        ReplayError,
+        match=f"hash {config.config_hash()} matches none .* {DEFAULT_RISK_CONFIG.config_hash()}",
+    ):
+        export_database(path, SESSION_DATE, risk_config=config)
+
+
+async def test_cli_replays_second_day(two_days: TwoDays, tmp_path: Path) -> None:
+    config = tmp_path / "session.json"
+    config.write_text('{"kill_switch_path": "data/KILL"}')
+    exported = tmp_path / "second-day.json"
+
+    def run(*args: str) -> bytes:
+        completed = subprocess.run(
+            [sys.executable, str(REPLAY_CLI), *args], capture_output=True, check=True, timeout=60
+        )
+        return completed.stdout
+
+    run(
+        "export",
+        str(two_days.recorded),
+        (SESSION_DATE + NEXT_DAY).isoformat(),
+        "--initial-db",
+        str(two_days.pre_session),
+        "--config",
+        str(config),
+        "--output",
+        str(exported),
+    )
+    replayed = run("replay", str(exported), "--initial-db", str(two_days.pre_session))
+
+    session = ReplaySession.model_validate_json(exported.read_bytes())
+    assert session.risk_config == RiskConfig()
+    assert b'"ref": "plan-3:1"' in replayed
 
 
 async def test_export_replays_recorded_session(tmp_path: Path) -> None:

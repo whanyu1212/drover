@@ -1,17 +1,28 @@
 """Replay one fixed-watchlist session from a versioned, point-in-time fixture."""
 
 import asyncio
+import hashlib
+import shutil
 from collections import defaultdict, deque
-from collections.abc import Callable, Coroutine, Sequence
-from contextlib import closing
+from collections.abc import Callable, Collection, Coroutine, Generator, Sequence
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from itertools import pairwise
+from itertools import count, pairwise
 from math import isfinite
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Annotated, Any, Literal, Self
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, FiniteFloat, model_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    FiniteFloat,
+    field_serializer,
+    model_validator,
+)
 from qoder_agent_sdk import SdkMcpTool
 
 from drover.agent.decision import SUBMIT_PLAN
@@ -36,6 +47,7 @@ from drover.core.models import (
 )
 from drover.core.scheduler import DroverCore
 from drover.core.store import StateStore
+from drover.risk.config import DEFAULT_RISK_CONFIG, RiskConfig
 
 type UsSymbol = Annotated[str, Field(pattern=r"^US\.[A-Z0-9][A-Z0-9.-]*$")]
 
@@ -44,8 +56,28 @@ class ReplayError(ValueError):
     """The fixture cannot reproduce the core's requested input."""
 
 
+def file_sha256(path: Path) -> str:
+    """The SHA-256 hex digest of a file's bytes."""
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
 class _ReplayModel(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+
+
+class ReplayPosition(_ReplayModel):
+    """A position held when the session starts. A negative quantity is a short."""
+
+    symbol: UsSymbol
+    qty: int
+    avg_cost: FiniteFloat = Field(gt=0)
+
+    @model_validator(mode="after")
+    def _held(self) -> Self:
+        if self.qty == 0:
+            raise ValueError(f"{self.symbol} starting position must have a non-zero quantity")
+        return self
 
 
 class ReplayFill(_ReplayModel):
@@ -142,13 +174,28 @@ class ReplayFrame(_ReplayModel):
 
 
 class ReplaySession(_ReplayModel):
-    """One New York trading date, with a flat initial account and an explicit time line."""
+    """One New York trading date, its starting account and state, and an explicit time line.
+
+    The core starts from an empty store, or from the pre-session database whose SHA-256 is
+    `initial_state_sha256`. It runs the session's `risk_config`, or the default without one.
+    """
 
     version: Literal[1]
     session_date: date
     watchlist: tuple[UsSymbol, ...] = Field(min_length=1)
     starting_cash: FiniteFloat = Field(default=1_000_000.0, gt=0)
+    starting_positions: tuple[ReplayPosition, ...] = ()
+    initial_state_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    risk_config: RiskConfig | None = None
     frames: tuple[ReplayFrame, ...] = Field(min_length=2)
+
+    @field_serializer("risk_config")
+    def _whole_risk_config(self, config: RiskConfig | None) -> dict[str, object] | None:
+        # Written in full even when defaults are excluded, so a later change to a
+        # `RiskConfig` default cannot alter what an existing fixture replays.
+        if config is None:
+            return None
+        return config.model_dump(mode="json", exclude={"kill_switch_path"})
 
     @model_validator(mode="after")
     def _validate_session(self) -> Self:
@@ -157,6 +204,11 @@ class ReplaySession(_ReplayModel):
             raise ValueError(f"{self.session_date} is not a trading session")
         if len(self.watchlist) != len(set(self.watchlist)):
             raise ValueError("watchlist symbols must be unique")
+        held = [position.symbol for position in self.starting_positions]
+        if len(held) != len(set(held)):
+            raise ValueError("starting position symbols must be unique")
+        if self.risk_config is not None and self.risk_config.kill_switch_path is not None:
+            raise ValueError("risk_config cannot set kill_switch_path; replay never reads one")
         if any(
             frame.at.astimezone(market_calendar.NEW_YORK).date() != self.session_date
             for frame in self.frames
@@ -167,10 +219,11 @@ class ReplaySession(_ReplayModel):
         if self.frames[0].fills or self.frames[0].decisions:
             raise ValueError("the startup frame can only contain market data")
         self._validate_turns()
-        missing = set(self.watchlist) - {quote.symbol for quote in self.frames[0].quotes}
+        # The broker marks held positions from the latest quote, so they need one from startup.
+        missing = {*self.watchlist, *held} - {quote.symbol for quote in self.frames[0].quotes}
         if missing:
             raise ValueError(f"startup frame is missing quotes for {', '.join(sorted(missing))}")
-        tracked = {*self.watchlist, *DEFAULT_REGIME_SYMBOLS}
+        tracked = {*self.watchlist, *held, *DEFAULT_REGIME_SYMBOLS}
         observed = {item.symbol for frame in self.frames for item in (*frame.quotes, *frame.bars)}
         if untracked := observed - tracked:
             raise ValueError(f"market data has untracked symbols: {', '.join(sorted(untracked))}")
@@ -234,10 +287,31 @@ class ReplayResult(_ReplayModel):
 
 
 class ReplayBroker(FakeBroker):
-    """Serve recorded market data and apply only the explicitly supplied fills."""
+    """Serve recorded market data and apply only the explicitly supplied fills.
 
-    def __init__(self, cash: float, clock: Callable[[], datetime]) -> None:
+    The account starts with `cash` and the `positions` held at the session's start. Order IDs
+    skip `used_order_ids`, the orders an initial store already holds, so a new order never
+    takes over an earlier session's order record.
+    """
+
+    def __init__(
+        self,
+        cash: float,
+        clock: Callable[[], datetime],
+        *,
+        positions: Sequence[ReplayPosition] = (),
+        used_order_ids: Collection[str] = (),
+    ) -> None:
         super().__init__(cash=cash, clock=clock)
+        self._order_ids = (order_id for n in count(1) if (order_id := str(n)) not in used_order_ids)
+        for held in positions:
+            # get_positions marks the value from the latest quote.
+            self._positions[held.symbol] = Position(
+                symbol=held.symbol,
+                qty=held.qty,
+                avg_cost=held.avg_cost,
+                market_value=held.qty * held.avg_cost,
+            )
         self._replay_clock = clock
         self._receipt: datetime | None = None
         self._frame_quotes: dict[str, Quote] = {}
@@ -486,8 +560,53 @@ async def _run_due_turns(
             return
 
 
-async def run_replay(session: ReplaySession) -> ReplayResult:
-    """Drive the real core offline with a fresh SQLite store and a virtual clock."""
+@contextmanager
+def _replay_store(expected_sha256: str | None, initial_state: Path | None) -> Generator[StateStore]:
+    """An empty in-memory store, or a private copy of the pre-session database.
+
+    Raises:
+        ReplayError: the fixture names a pre-session database and none was given, names none
+            and one was given, or names another digest.
+        OSError: the pre-session database cannot be copied.
+    """
+    if initial_state is None:
+        if expected_sha256 is not None:
+            raise ReplayError(
+                f"the fixture starts from a pre-session database with SHA-256 "
+                f"{expected_sha256[:12]}, but none was given"
+            )
+        with closing(StateStore(Path(":memory:"))) as store:
+            yield store
+        return
+    if expected_sha256 is None:
+        raise ReplayError(
+            f"the fixture starts from an empty store, but pre-session database {initial_state} "
+            "was given"
+        )
+    with TemporaryDirectory(prefix="drover-replay-") as directory:
+        # The store migrates and writes its file, so it only ever opens this copy.
+        copy = Path(shutil.copyfile(initial_state, Path(directory) / "initial.db"))
+        actual = file_sha256(copy)
+        if actual != expected_sha256:
+            raise ReplayError(
+                f"pre-session database {initial_state} has SHA-256 {actual[:12]}, but the "
+                f"fixture expects {expected_sha256[:12]}"
+            )
+        with closing(StateStore(copy)) as store:
+            yield store
+
+
+async def run_replay(session: ReplaySession, *, initial_state: Path | None = None) -> ReplayResult:
+    """Drive the real core offline with a virtual clock.
+
+    Args:
+        session: the replay input.
+        initial_state: the pre-session database the fixture names by digest, if any. The core
+            runs on a temporary copy of it; without one it runs on an empty store.
+
+    Raises:
+        ReplayError: the core diverged from the recording, or `initial_state` does not match.
+    """
     market_session = market_calendar.session_for(session.session_date)
     assert market_session is not None  # ReplaySession validates the exchange date.
     initial = session.frames[0]
@@ -496,10 +615,15 @@ async def run_replay(session: ReplaySession) -> ReplayResult:
     def clock() -> datetime:
         return now
 
-    broker = ReplayBroker(session.starting_cash, clock)
     decisions = _RecordedDecisions()
     turns = _recorded_turns(session.frames)
-    with closing(StateStore(Path(":memory:"))) as store:
+    with _replay_store(session.initial_state_sha256, initial_state) as store:
+        broker = ReplayBroker(
+            session.starting_cash,
+            clock,
+            positions=session.starting_positions,
+            used_order_ids={order.order_id for order in store.orders()},
+        )
         ingestor = Ingestor(
             broker,
             store,
@@ -512,6 +636,7 @@ async def run_replay(session: ReplaySession) -> ReplayResult:
             broker=broker,
             ingestor=ingestor,
             decision_runner=decisions,
+            risk_config=session.risk_config or DEFAULT_RISK_CONFIG,
             clock=clock,
         )
         broker.apply_market_data(initial)
