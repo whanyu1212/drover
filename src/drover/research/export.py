@@ -8,8 +8,10 @@ startup's frame at the time of those quotes. The first startup's frame also take
 revision of each bar an earlier session left in the store, and each later startup on the
 date becomes a restart frame. A recorded `NEWS` trigger enters the start frame of the run
 that consumed it, or else the first frame at or after it. A quote frame whose tick fired a
-`PRICE_BREAK` or `STOP_EXIT` also keeps that tick's start, which the trigger carries.
-Whatever replay cannot model is refused with a `ReplayError` rather than approximated.
+`PRICE_BREAK` or `STOP_EXIT` also keeps that tick's start, which the trigger carries. An
+order whose cancel the broker rejected enters `rejected_cancels`, which the replay broker
+honours; a cancel with an unknown outcome is refused. Whatever replay cannot model is
+refused with a `ReplayError` rather than approximated.
 
 A session after the database's first one starts from the pre-session database, the copy of
 the store taken before the session's startup. The export names it by digest and checks that
@@ -256,6 +258,13 @@ def export_session(
             None
             if risk_config is None
             else risk_config.model_copy(update={"kill_switch_path": None})
+        ),
+        rejected_cancels=_rejected_cancels(
+            store,
+            sorted({received.received_at for received in quotes}),
+            started_at,
+            window_end,
+            day_end,
         ),
         frames=tuple(
             _replay_frame(at, records) for at, records in sorted(frames.items()) if at < window_end
@@ -883,3 +892,55 @@ def _session_fills(
             )
         fills.append((event.seen_at, ReplayFill(ref=fill.ref, qty=fill.qty, price=fill.price)))
     return fills
+
+
+def _rejected_cancels(
+    store: StateStore,
+    receipts: Sequence[datetime],
+    started_at: datetime,
+    window_end: datetime,
+    day_end: datetime,
+) -> tuple[str, ...]:
+    """The refs of orders whose cancel the broker rejected in the window, sorted.
+
+    The replay broker rejects every cancel of a ref here, which only matches a recording
+    where every cancel of that order failed. A cancel whose outcome was unknown, or an
+    order cancelled both ways, cannot be modelled that way.
+
+    A cancel made during a tick carries the tick's start, so a cancel belongs to the window
+    only when the next of the sorted quote `receipts` is inside it. A cancel made while
+    applying a Decision turn is stamped after its output frame, so this only matters at the
+    cut. Cancels after the window are not checked; without a cut, every cancel of the date is.
+
+    Raises:
+        ReplayError: a cancel's outcome was unknown, a rejected cancel names no ref, or a
+            ref saw both a rejected and an accepted cancel.
+    """
+    rejected: set[str] = set()
+    cancelled: set[str] = set()
+    for event in store.session_activity(started_at, day_end).events:
+        tick = bisect_left(receipts, event.at)
+        next_receipt = receipts[tick] if tick < len(receipts) else day_end
+        if next_receipt >= window_end and window_end < day_end:
+            continue
+        if event.kind == "CANCELLED":
+            if event.ref is not None:
+                cancelled.add(event.ref)
+        elif event.kind == "CANCEL_FAILED":
+            if event.ref is None:
+                raise ReplayError(
+                    f"a cancel failed at {event.at.isoformat()} names no order ref; "
+                    "replay cannot model it"
+                )
+            if event.detail != "broker rejected cancellation":
+                raise ReplayError(
+                    f"cancel of {event.ref} at {event.at.isoformat()} ended "
+                    f"'{event.detail}'; replay cannot know that outcome"
+                )
+            rejected.add(event.ref)
+    if both := rejected & cancelled:
+        raise ReplayError(
+            f"cancel of {', '.join(sorted(both))} was both rejected and accepted in the "
+            "window; a per-order answer cannot model that"
+        )
+    return tuple(sorted(rejected))

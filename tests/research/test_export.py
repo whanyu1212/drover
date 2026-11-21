@@ -22,6 +22,7 @@ from drover.core.models import (
     BarInterval,
     CashBalance,
     DecisionTurn,
+    ExecutionEvent,
     Order,
     OrderSide,
     OrderStatus,
@@ -48,6 +49,7 @@ from tests.core.fixed_session import (
     SYMBOL,
     Scenario,
     paper_account,
+    record_rejected_cancel,
     record_session,
 )
 
@@ -465,6 +467,37 @@ async def test_export_replays_recorded_session(tmp_path: Path) -> None:
     assert result.fills == recorded.fills
 
 
+async def test_rejected_cancel_replays(tmp_path: Path) -> None:
+    """A cancel the live broker rejected replays as rejected; the hidden fill still lands."""
+    path = tmp_path / "paper.db"
+    await record_rejected_cancel(path)
+
+    session = export_database(path, SESSION_DATE)
+    assert session.rejected_cancels == ("plan-1:1",)
+    result = await run_replay(session)
+
+    with closing(StateStore(path, read_only=True)) as store:
+        recorded = store.session_activity(STARTED, SESSION_CLOSE + timedelta(microseconds=1))
+    failed = [event for event in recorded.events if event.kind == "CANCEL_FAILED"]
+    assert failed
+    assert {(event.ref, event.detail) for event in failed} == {
+        ("plan-1:1", "broker rejected cancellation")
+    }
+    assert [
+        (order.symbol, order.side, order.qty, order.limit_price, order.ref)
+        for order in recorded.orders
+    ] == [
+        (intent.symbol, intent.side, intent.qty, intent.limit_price, intent.ref)
+        for intent in result.order_intents
+    ]
+    assert result.plan_revisions == recorded.plan_revisions
+    assert result.fills == recorded.fills
+
+    stripped = session.model_copy(update={"rejected_cancels": ()})
+    with pytest.raises(ReplayError, match="cannot apply fill"):
+        await run_replay(stripped)
+
+
 async def test_cli_export_replay_is_byte_identical(tmp_path: Path) -> None:
     """A copied database file, with no WAL beside it, exports and replays to the same bytes."""
     path = tmp_path / "paper.db"
@@ -791,6 +824,93 @@ def _bar_closing_during_startup(store: StateStore) -> None:
     store.upsert_bars([forming], STARTED)
 
 
+def _cancel_event(store: StateStore, kind: str, detail: str, ref: str, at: datetime) -> None:
+    store.record_execution_event(
+        ExecutionEvent(kind=kind, symbol=SYMBOL, detail=detail, order_id="order-1", ref=ref, at=at)
+    )
+
+
+def _record_tick_receipt(store: StateStore, at: datetime) -> None:
+    """Record the quotes of the tick whose start stamped the cancels before `at`."""
+    store.upsert_quotes([_quote(at)], received_at=at)
+
+
+def _unknown_cancel(store: StateStore) -> None:
+    _record_startup(store)
+    _cancel_event(
+        store,
+        "CANCEL_FAILED",
+        "cancel outcome unknown; awaiting broker sync",
+        "plan-1:1",
+        SESSION_OPEN,
+    )
+
+
+def _cancel_both_ways(store: StateStore) -> None:
+    _record_startup(store)
+    _cancel_event(store, "CANCEL_FAILED", "broker rejected cancellation", "plan-1:1", SESSION_OPEN)
+    _cancel_event(
+        store,
+        "CANCELLED",
+        "superseded plan revision",
+        "plan-1:1",
+        SESSION_OPEN + timedelta(seconds=5),
+    )
+    _record_tick_receipt(store, SESSION_OPEN + timedelta(seconds=10))
+
+
+def test_rejected_cancels_export_sorted(tmp_path: Path) -> None:
+    """Rejected cancels export sorted and unique; an accepted cancel alone exports none."""
+
+    def record(store: StateStore) -> None:
+        _record_startup(store)
+        _cancel_event(store, "CANCELLED", "superseded plan revision", "plan-2:1", SESSION_OPEN)
+        for seconds, ref in (
+            (1, "plan-9:1"),
+            (2, "plan-1:1"),
+            (3, "plan-9:1"),
+        ):
+            _cancel_event(
+                store,
+                "CANCEL_FAILED",
+                "broker rejected cancellation",
+                ref,
+                SESSION_OPEN + timedelta(seconds=seconds),
+            )
+        _record_tick_receipt(store, SESSION_OPEN + timedelta(seconds=10))
+
+    assert _export_recording(tmp_path, record).rejected_cancels == ("plan-1:1", "plan-9:1")
+
+
+@pytest.mark.parametrize(
+    ("until_minutes", "expected"),
+    [(1, ()), (2, ("plan-1:1",)), (None, ("plan-1:1",))],
+)
+def test_rejection_follows_tick_receipt(
+    tmp_path: Path, until_minutes: int | None, expected: tuple[str, ...]
+) -> None:
+    """A cancel belongs to the tick whose quotes arrive next, not to its own stamp.
+
+    The cancel is stamped with its tick's start, exactly at the 09:31 cut, but the tick's
+    quotes arrive two seconds later, so a window ending at 09:31 leaves the tick out.
+    Without a cut, a cancel after the date's last receipt is still kept.
+    """
+    cut = SESSION_OPEN + timedelta(minutes=1)
+    path = tmp_path / "recording.db"
+    with closing(StateStore(path)) as store:
+        _record_startup(store)
+        _cancel_event(store, "CANCEL_FAILED", "broker rejected cancellation", "plan-1:1", cut)
+        if until_minutes is not None:
+            _record_tick_receipt(store, cut + timedelta(seconds=2))
+
+    until = (
+        None
+        if until_minutes is None
+        else (SESSION_OPEN + timedelta(minutes=until_minutes)).astimezone(NEW_YORK).time()
+    )
+    assert export_database(path, SESSION_DATE, until=until).rejected_cancels == expected
+
+
 @pytest.mark.parametrize(
     ("record", "message"),
     [
@@ -809,6 +929,8 @@ def _bar_closing_during_startup(store: StateStore) -> None:
             r"quotes received at 2026-11-16T14:30:05\+00:00 follow triggers stamped with "
             r"different tick starts: 2026-11-16T14:30:03\+00:00, 2026-11-16T14:30:04\+00:00",
         ),
+        (_unknown_cancel, r"cancel of plan-1:1 at .* cannot know that outcome"),
+        (_cancel_both_ways, "both rejected and accepted"),
     ],
 )
 def test_unsupported_recording_is_refused(
