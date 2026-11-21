@@ -7,13 +7,22 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from drover.core.models import AgentRunRecord, BarInterval, DecisionTurn, OrderSide, PlanStance
+from drover.core.models import (
+    AgentRunRecord,
+    BarInterval,
+    DecisionTurn,
+    OrderRequest,
+    OrderSide,
+    PlanStance,
+    Position,
+)
 from drover.core.store import StateStore
 from drover.research import replay
 from drover.research.replay import (
     ReplayBroker,
     ReplayDecision,
     ReplayError,
+    ReplayFill,
     ReplayFrame,
     ReplayNewsTrigger,
     ReplayPosition,
@@ -482,6 +491,28 @@ async def test_starting_position_marks_equity(session: ReplaySession) -> None:
     assert (position.qty, position.avg_cost) == (100, 130.0)
     assert position.market_value == pytest.approx(100 * quote.last_price)
     assert cash.total_assets == pytest.approx(session.starting_cash + 100 * quote.last_price)
+
+
+async def test_closed_position_zero_row(session: ReplaySession) -> None:
+    """A closed position stays as moomoo's zero row until a later fill reopens it."""
+    startup = session.frames[0]
+    [quote] = startup.quotes
+    held = ReplayPosition(symbol=SYMBOL, qty=100, avg_cost=130.0)
+    broker = ReplayBroker(session.starting_cash, lambda: startup.at, positions=(held,))
+    broker.apply_market_data(startup)
+
+    async def trade(side: OrderSide, ref: str) -> list[Position]:
+        price = quote.last_price
+        await broker.place_limit_order(
+            OrderRequest(symbol=SYMBOL, side=side, qty=100, limit_price=price, ref=ref)
+        )
+        await broker.apply_fill(ReplayFill(ref=ref, qty=100, price=price), since=startup.at)
+        return await broker.get_positions()
+
+    flat = Position(symbol=SYMBOL, qty=0, avg_cost=0.0, market_value=0.0)
+    assert await trade(OrderSide.SELL, "exit") == [flat]
+    [reopened] = await trade(OrderSide.BUY, "reentry")
+    assert (reopened.qty, reopened.avg_cost) == (100, quote.last_price)
 
 
 def _news(at: datetime, symbol: str = SYMBOL) -> ReplayNewsTrigger:

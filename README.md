@@ -265,6 +265,10 @@ The fixture's `rejected_cancels` names the orders whose cancel the live broker r
 typically one that had already filled before the core saw the fill; the replay broker
 rejects every cancel of them. A cancel whose outcome was unknown is refused at export.
 
+A position closed during the replay stays in the replay broker's positions with zero
+quantity for the rest of the day, as moomoo reports it, so a closed symbol stays tradable as
+it did live.
+
 Anything else stops the export with an error that names the record. That covers a core
 running across midnight, a restart in the other watchlist mode, open orders carried into
 the session from before its first startup, orders first seen through a broker sync,
