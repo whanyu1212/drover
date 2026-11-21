@@ -496,6 +496,37 @@ def test_rejects_misplaced_news(
         _revalidated(session, tuple(frames))
 
 
+_STARTUP_AT = datetime(2026, 11, 16, 14, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("update", "frame_index", "message"),
+    [
+        ({"tick_at": _STARTUP_AT}, 0, "the startup frame cannot carry a tick start"),
+        ({"tick_at": SESSION_OPEN}, 1, "has no quotes, so it has no tick start"),
+        (
+            {"tick_at": SESSION_OPEN + timedelta(minutes=16)},
+            2,
+            "tick start .* is after the frame's receipt",
+        ),
+        # The previous frame has no quotes, so the tick must start after the startup's.
+        ({"tick_at": _STARTUP_AT}, 2, "not after the previous quote receipt at 2026-11-16T14:00"),
+        (
+            {"tick_at": SESSION_CLOSE - timedelta(minutes=16), "restart": True, "decisions": ()},
+            4,
+            "the restart or screen frame at .* cannot carry a tick start",
+        ),
+    ],
+)
+def test_rejects_misplaced_tick_start(
+    session: ReplaySession, update: dict[str, object], frame_index: int, message: str
+) -> None:
+    frames = list(session.frames)
+    frames[frame_index] = frames[frame_index].model_copy(update=update)
+    with pytest.raises(ValidationError, match=message):
+        _revalidated(session, tuple(frames))
+
+
 def test_rejects_untracked_market_data(session: ReplaySession) -> None:
     start, opened, entry, *rest = session.frames
     [bar] = entry.bars

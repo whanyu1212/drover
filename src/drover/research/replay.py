@@ -217,10 +217,13 @@ class ReplayFrame(_ReplayModel):
     A restart frame is where a new core starts on the same store and broker, instead of a
     tick; it carries what that core received while starting, and no agent output. `news`
     holds the recorded `NEWS` triggers, enqueued after the frame's tick or restart, since
-    replay polls no headlines.
+    replay polls no headlines. `tick_at`, when known, is the time the live tick that polled
+    the frame's quotes started, before its receipt; that tick stamped its trigger detection
+    and Lane 0 checks with it.
     """
 
     at: AwareDatetime
+    tick_at: AwareDatetime | None = None
     quotes: tuple[Quote, ...] = ()
     bars: tuple[Bar, ...] = ()
     fills: tuple[ReplayFill, ...] = ()
@@ -228,6 +231,19 @@ class ReplayFrame(_ReplayModel):
     screens: tuple[ReplayScreen, ...] = ()
     news: tuple[ReplayNewsTrigger, ...] = ()
     restart: bool = False
+
+    @model_validator(mode="after")
+    def _validate_tick_start(self) -> Self:
+        if self.tick_at is None:
+            return self
+        if not self.quotes:
+            raise ValueError(f"the frame at {self.at} has no quotes, so it has no tick start")
+        if self.restart or self.screens:
+            # Their quotes come from a core's rebuild or a screen's priming, not from a tick.
+            raise ValueError(f"the restart or screen frame at {self.at} cannot carry a tick start")
+        if self.tick_at > self.at:
+            raise ValueError(f"tick start {self.tick_at} is after the frame's receipt at {self.at}")
+        return self
 
     @model_validator(mode="after")
     def _validate_receipts(self) -> Self:
@@ -298,6 +314,9 @@ class ReplaySession(_ReplayModel):
         startup = self.frames[0]
         if startup.fills or startup.decisions or startup.screens or startup.news or startup.restart:
             raise ValueError("the startup frame can only contain market data")
+        if startup.tick_at is not None:
+            raise ValueError("the startup frame cannot carry a tick start")
+        self._validate_tick_starts()
         if not self.discovery and any(frame.screens for frame in self.frames):
             raise ValueError("only a discovery-mode session can replay screens")
         self._validate_turns()
@@ -317,6 +336,20 @@ class ReplaySession(_ReplayModel):
         if untracked := observed - tracked:
             raise ValueError(f"market data has untracked symbols: {', '.join(sorted(untracked))}")
         return self
+
+    def _validate_tick_starts(self) -> None:
+        """Each tick starts after the previous quote receipt, which an earlier tick polled."""
+        previous_receipt = self.frames[0].at
+        for frame in self.frames[1:]:
+            if frame.tick_at is not None and frame.tick_at <= previous_receipt:
+                raise ValueError(
+                    f"the tick received at {frame.at.isoformat()} starts at "
+                    f"{frame.tick_at.isoformat()}, not after the previous quote receipt at "
+                    f"{previous_receipt.isoformat()}"
+                )
+            # A screen primes its quotes while a tick may be in flight.
+            if frame.quotes and not frame.screens:
+                previous_receipt = frame.at
 
     def _validate_turns(self) -> None:
         """Each turn starts at a frame after a startup, one at a time, and not across a restart."""
@@ -796,6 +829,23 @@ def _enqueue_news(store: StateStore, frame: ReplayFrame) -> None:
         store.add_trigger(news.pending())
 
 
+def _ingestor_tick_starts(frames: Sequence[ReplayFrame]) -> dict[datetime, datetime]:
+    """The time the ingestor's tick starts on each frame where that is before the frame.
+
+    A frame between a recorded tick start and that tick's receipt, such as a turn's start,
+    had no tick of its own live. Its tick here starts no later than the one in flight, or the
+    ingestor would count the in-flight tick's quote poll as not yet due.
+    """
+    starts: dict[datetime, datetime] = {}
+    in_flight: datetime | None = None
+    for frame in reversed(frames):
+        if frame.tick_at is not None:
+            in_flight = frame.tick_at
+        if in_flight is not None and in_flight < frame.at:
+            starts[frame.at] = in_flight
+    return starts
+
+
 async def _run_due_turns(
     work: _RecordedWork,
     turns: deque[_Turn],
@@ -868,12 +918,25 @@ async def run_replay(session: ReplaySession, *, initial_state: Path | None = Non
     assert market_session is not None  # ReplaySession validates the exchange date.
     initial = session.frames[0]
     now = initial.at
+    tick_start: datetime | None = None
 
     def clock() -> datetime:
         return now
 
+    def ingestor_clock() -> datetime:
+        """The frame's recorded tick start for the read `Ingestor.tick` begins with, then `now`.
+
+        Live, a tick reads its start before it polls and stamps its receipts after, and Lane 0
+        and the trigger detector run at that start. The rest of the core keeps reading `now`,
+        so its time never runs backwards past a frame between a tick's start and its receipt.
+        """
+        nonlocal tick_start
+        start, tick_start = tick_start, None
+        return now if start is None else start
+
     work = _RecordedWork()
     turns = _recorded_turns(session.frames)
+    tick_starts = _ingestor_tick_starts(session.frames)
     with _replay_store(session.initial_state_sha256, initial_state) as store:
         broker = ReplayBroker(
             session.starting_cash,
@@ -889,7 +952,7 @@ async def run_replay(session: ReplaySession, *, initial_state: Path | None = Non
                 store,
                 session.watchlist,
                 IngestionConfig(quote_every_s=0, account_every_s=0),
-                clock=clock,
+                clock=ingestor_clock,
             )
             core = DroverCore.build(
                 store=store,
@@ -925,7 +988,9 @@ async def run_replay(session: ReplaySession, *, initial_state: Path | None = Non
                 if frame.bars:
                     await ingestor.receive_bars(frame.bars, at=now)
                 # Agent work runs only at recorded starts; other frames tick under a turn in flight.
+                tick_start = tick_starts.get(now)
                 await core.tick()
+                assert tick_start is None, "Ingestor.tick did not read its start from its clock"
                 _enqueue_news(store, frame)
                 await _run_due_turns(work, turns, core, store, now)
             if (unfinished := work.in_flight or (turns[0] if turns else None)) is not None:

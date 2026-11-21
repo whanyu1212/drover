@@ -87,8 +87,10 @@ def set_price(broker: FakeBroker, at: datetime, price: float) -> None:
     )
 
 
-def publish_first_bar(broker: FakeBroker, at: datetime, *, end: datetime = FIRST_BAR_CLOSE) -> None:
-    set_price(broker, at, 142.20)
+def publish_first_bar(
+    broker: FakeBroker, at: datetime, *, end: datetime = FIRST_BAR_CLOSE, close: float = 142.20
+) -> None:
+    set_price(broker, at, close)
     broker.set_bars(
         SYMBOL,
         BarInterval.M15,
@@ -98,9 +100,9 @@ def publish_first_bar(broker: FakeBroker, at: datetime, *, end: datetime = FIRST
                 interval=BarInterval.M15,
                 end=end,
                 open=141,
-                high=142.20,
+                high=max(141, close),
                 low=141,
-                close=142.20,
+                close=close,
                 volume=100_000,
             )
         ],
@@ -254,6 +256,80 @@ async def record_session(
                 core = fixed_core(store, broker, clock, timed_decision, risk_config)
                 await core.startup()
                 continue
+            await core.step()
+    finally:
+        store.close()
+
+
+WATCH_LEVEL = 142.0
+BREAK_AT = SESSION_OPEN + timedelta(minutes=16)
+REARM_AT = BREAK_AT + timedelta(seconds=20)
+REBREAK_AT = BREAK_AT + timedelta(seconds=45.01)
+
+
+class DelayedQuotes(FakeBroker):
+    """A broker whose next quote poll returns `delay` after it starts, as a live poll does."""
+
+    def __init__(self, clock: Clock) -> None:
+        super().__init__(cash=STARTING_CASH, clock=clock)
+        self._delayed_clock = clock
+        self.delay = timedelta()
+
+    async def get_quotes(self, symbols: Sequence[str]) -> list[Quote]:
+        self._delayed_clock.now += self.delay
+        self.delay = timedelta()
+        return await super().get_quotes(symbols)
+
+
+async def _watch_level(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]) -> AgentRun:
+    """Watch `WATCH_LEVEL` after the first bar close, and change nothing on a break."""
+    if "BAR_CLOSE" in prompt:
+        submit = next(tool for tool in tools if tool.name == SUBMIT_PLAN)
+        await submit.handler(
+            {
+                "symbol": SYMBOL,
+                "stance": "KEEP",
+                "watch_levels": [WATCH_LEVEL],
+                "confidence": 0.6,
+                "thesis": "Watching the opening range high.",
+                "invalidation": "No break.",
+                "reason": "Wait for a break.",
+            }
+        )
+    return AgentRun(num_turns=1, credits=0.04)
+
+
+async def record_rebreak(path: Path) -> None:
+    """Record `WATCH_LEVEL` breaking up at `BREAK_AT` and, once re-armed, at `REBREAK_AT`.
+
+    Each time is a tick start. The first break's quotes arrive two seconds after its tick
+    starts and the second's 0.3 seconds after, so the breaks are 45.01 seconds apart by tick
+    start, just past the detector's cooldown, but under it by receipt.
+    """
+    clock = Clock(SESSION_OPEN - timedelta(minutes=30))
+    broker = DelayedQuotes(clock)
+    set_price(broker, clock.now, 141.0)
+    steps: list[tuple[datetime, Callable[[], None], timedelta]] = [
+        (SESSION_OPEN, lambda: None, timedelta()),
+        (
+            FIRST_BAR_CLOSE + timedelta(seconds=6),
+            lambda: publish_first_bar(broker, clock.now, close=141.5),
+            timedelta(),
+        ),
+        (BREAK_AT, lambda: set_price(broker, BREAK_AT, 142.1), timedelta(seconds=2)),
+        (REARM_AT, lambda: set_price(broker, REARM_AT, 141.5), timedelta()),
+        (REBREAK_AT, lambda: set_price(broker, REBREAK_AT, 142.1), timedelta(seconds=0.3)),
+        # The scheduler's own cooldown defers the second break's turn to this tick.
+        (REBREAK_AT + timedelta(seconds=5), lambda: None, timedelta()),
+    ]
+    store = StateStore(path)
+    try:
+        core = fixed_core(store, broker, clock, _watch_level)
+        await core.startup()
+        for at, broker_event, delay in steps:
+            clock.now = at
+            broker_event()
+            broker.delay = delay
             await core.step()
     finally:
         store.close()
