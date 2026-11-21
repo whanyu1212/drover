@@ -87,6 +87,68 @@
   font-size: 19px;
 }
 
+.ws-buy-status {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: baseline;
+  gap: 8px 16px;
+  padding: 12px 16px;
+}
+
+.ws-buy-status-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.ws-buy-status h2 {
+  color: var(--qt-fg);
+}
+
+.ws-buy-status .qt-pill {
+  border: 1px solid var(--qt-border);
+  background: var(--qt-well);
+  color: var(--qt-fg);
+}
+
+.ws-buy-status[data-status="clear"] .qt-pill {
+  border-color: var(--qt-emerald);
+  background: var(--qt-emerald-soft);
+}
+
+.ws-buy-status[data-status="partial"] .qt-pill {
+  border-color: var(--qt-amber-border);
+  background: var(--qt-amber-soft);
+}
+
+.ws-buy-status[data-status="blocked"] .qt-pill {
+  border-color: var(--qt-crimson);
+  background: var(--qt-crimson-soft);
+}
+
+.ws-buy-status p,
+.ws-buy-status li {
+  overflow-wrap: anywhere;
+}
+
+.ws-buy-status details {
+  grid-column: 2;
+  font-size: 12px;
+  color: var(--qt-muted);
+}
+
+.ws-buy-status summary {
+  width: fit-content;
+  color: var(--qt-fg);
+  cursor: pointer;
+}
+
+.ws-buy-status ul {
+  margin: 6px 0 0;
+  padding-left: 18px;
+}
+
 .ws-main-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 288px;
@@ -545,6 +607,14 @@
 }
 
 @media (max-width: 600px) {
+  .ws-buy-status {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .ws-buy-status details {
+    grid-column: 1;
+  }
+
   .workspace #qt-svg text {
     font-size: 18px;
   }

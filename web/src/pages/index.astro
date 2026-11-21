@@ -33,6 +33,17 @@ import '../styles/workspace.css';
         <span id="exp-books" class="ws-label">4 books · unlevered</span>
       </div>
     </section>
+    <section id="buy-status" class="qt-panel ws-buy-status" data-status="unavailable" aria-labelledby="buy-status-heading">
+      <div class="ws-buy-status-heading">
+        <h2 id="buy-status-heading">New buys</h2>
+        <strong id="buy-status-label" class="qt-pill">Unavailable</strong>
+      </div>
+      <p id="buy-status-reason" role="status">Waiting for live session data.</p>
+      <details id="buy-status-details" hidden>
+        <summary id="buy-status-summary">Blocked symbols</summary>
+        <ul id="buy-status-symbols"></ul>
+      </details>
+    </section>
     <div class="ws-main-grid">
       <section class="qt-panel ws-chart" aria-label="Portfolio performance">
         <div class="ws-chart-heading">
@@ -215,7 +226,7 @@ import '../styles/workspace.css';
   import { escapeHtml } from '../lib/htmlEscape';
   import { registerSnapshotConsumer } from '../lib/liveBridge';
   import { formatAvailablePriceLevels } from '../lib/priceLevels';
-  import type { TerminalSnapshot } from '../lib/sseStatus';
+  import { isCurrentSnapshot, type BuyStatus, type TerminalSnapshot } from '../lib/sseStatus';
   import { computeDonutArcs, computeRulerPositions, polylinePoints } from '../lib/svgGeometry';
 
   const app = document.getElementById('quant-app') as HTMLElement | null;
@@ -637,6 +648,45 @@ import '../styles/workspace.css';
     );
   }
 
+  const buyLabels = {
+    clear: 'Checks clear',
+    partial: 'Some symbols blocked',
+    blocked: 'Blocked',
+    unavailable: 'Unavailable',
+  } satisfies Record<BuyStatus['status'], string>;
+
+  function renderBuyStatus(status: BuyStatus): void {
+    const panel = document.getElementById('buy-status');
+    const reason = document.getElementById('buy-status-reason');
+    const details = document.getElementById('buy-status-details');
+    const symbols = document.getElementById('buy-status-symbols');
+    if (!panel || !reason || !details || !symbols) return;
+    panel.dataset.status = status.status;
+    setText('buy-status-label', buyLabels[status.status]);
+    if (reason.textContent !== status.reason) reason.textContent = status.reason;
+    details.hidden = status.blockedSymbols.length === 0;
+    setText('buy-status-summary', `Blocked symbols (${status.blockedSymbols.length})`);
+    symbols.replaceChildren(...status.blockedSymbols.map((blocked) => {
+      const item = document.createElement('li');
+      const symbol = document.createElement('strong');
+      symbol.textContent = blocked.symbol;
+      const prefix = blocked.symbol + ' ';
+      const message = blocked.reason.startsWith(prefix) ? blocked.reason.slice(prefix.length) : blocked.reason;
+      item.append(symbol, ` · ${message}`);
+      return item;
+    }));
+  }
+
+  function showBuyStatusUnavailable(reason: string): void {
+    renderBuyStatus({ status: 'unavailable', reason, blockedSymbols: [] });
+  }
+
+  window.addEventListener('drover:snapshotcurrent', (event) => {
+    if (!(event as CustomEvent<boolean>).detail) {
+      showBuyStatusUnavailable('Waiting for live session data.');
+    }
+  });
+
   function applyLiveSnapshot(snap: TerminalSnapshot, chartHandle: ReturnType<typeof mountEquityChart>): boolean {
     clearSimTimers();
     simActive = false;
@@ -692,6 +742,13 @@ import '../styles/workspace.css';
     plans = snap.plans.map((p) => ({ ...p, spark: [...(p.spark ?? [])] }));
     logs = snap.logs.map((l) => ({ ...l }));
 
+    if (!isCurrentSnapshot(snap, Date.now())) {
+      showBuyStatusUnavailable('Waiting for live session data.');
+    } else if (snap.buyStatus) {
+      renderBuyStatus(snap.buyStatus);
+    } else {
+      showBuyStatusUnavailable('This dashboard API does not report buy status.');
+    }
     setText('runtime-health', `${snap.health.status} · market ${snap.health.marketSession}`);
     const orders = document.getElementById('live-orders');
     if (orders) orders.innerHTML = snap.orders.map((order) => `<p><strong>${escapeHtml(order.symbol)}</strong> · ${escapeHtml(order.side)} ${order.quantity} · ${escapeHtml(order.orderType)} · ${escapeHtml(order.status)} · filled ${order.filledQuantity}${order.limitPrice === null ? '' : ` · limit $${order.limitPrice.toFixed(2)}`}${order.stopPrice === null ? '' : ` · stop $${order.stopPrice.toFixed(2)}`}</p>`).join('') || '<p class="text-muted">No open orders</p>';

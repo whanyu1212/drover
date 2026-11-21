@@ -94,3 +94,54 @@ test('waits for the view to accept', () => {
   h.send(value); assert.equal(h.received.length,0); assert.notEqual(h.statuses.at(-1)[0],'live');
   ready = true; h.send(value); assert.equal(h.received.length,1); assert.equal(h.statuses.at(-1)[0],'live'); h.stop();
 });
+
+test('accepts valid buy status', () => {
+  const buyStatus = {
+    status: 'partial', reason: 'Some quotes are stale',
+    blockedSymbols: [{ symbol: 'US.NVDA', reason: 'Quote expired' }],
+  };
+  assert.deepEqual(parseTerminalSnapshot(snapshot({ buyStatus }))?.buyStatus, buyStatus);
+  assert.equal(parseTerminalSnapshot(snapshot({ buyStatus: { ...buyStatus, status: 'yes' } })), null);
+  assert.equal(parseTerminalSnapshot(snapshot({ buyStatus: { ...buyStatus, blockedSymbols: [{}] } })), null);
+});
+
+test('distinguishes freshness from health', () => {
+  const h = harness();
+  h.send(snapshot({ health: { ...snapshot().health, status: 'stale' } }));
+  assert.equal(h.statuses.at(-1)[0], 'fallback');
+  assert.equal(h.statuses.at(-1)[2], true);
+  h.send(snapshot({
+    sequence: 2,
+    generatedAt: '2026-11-17T13:59:00Z',
+    health: { ...snapshot().health, status: 'live' },
+  }));
+  assert.equal(h.statuses.at(-1)[2], false);
+  h.send(snapshot({ sequence: 3, health: { ...snapshot().health, status: 'live' } }));
+  assert.equal(h.statuses.at(-1)[2], true);
+  h.fire(15000);
+  assert.equal(h.statuses.at(-1)[2], false);
+  h.stop();
+});
+
+test('expires a delayed snapshot on time', () => {
+  const h = harness();
+  h.send(snapshot({
+    generatedAt: '2026-11-17T13:59:46Z',
+    health: { ...snapshot().health, status: 'live' },
+  }));
+  assert.equal(h.statuses.at(-1)[2], true);
+  assert.ok([...h.timers.values()].some(({ delay }) => delay === 1000));
+  h.fire(1000);
+  assert.equal(h.statuses.at(-1)[2], false);
+  assert.equal(h.sources[0].closed, true);
+  h.stop();
+});
+
+test('accepts timestamp tolerance edges', () => {
+  for (const generatedAt of ['2026-11-17T13:59:45Z', '2026-11-17T14:00:05Z']) {
+    const h = harness();
+    h.send(snapshot({ generatedAt, health: { ...snapshot().health, status: 'live' } }));
+    assert.equal(h.statuses.at(-1)[2], true, generatedAt);
+    h.stop();
+  }
+});
