@@ -1,4 +1,4 @@
-"""Export and replay discovery-mode sessions, restarts and windows that end early."""
+"""Export and replay discovery-mode sessions, restarts, news and windows that end early."""
 
 import sqlite3
 import subprocess
@@ -39,6 +39,7 @@ from tests.core.discovery_session import (
 )
 from tests.core.fixed_session import (
     FIRST_BAR_CLOSE,
+    HEADLINE,
     SESSION_CLOSE,
     SESSION_OPEN,
     SYMBOL,
@@ -50,6 +51,7 @@ SESSION_DATE = SESSION_OPEN.date()
 NEXT_DAY = timedelta(days=1)  # 17 Nov 2026 is a Tuesday.
 SCREEN_OUTPUT = SCREEN_AT + SHORTLIST_DURATION
 REPLAY_CLI = Path(__file__).parents[2] / "scripts" / "replay_session.py"
+NEWS_AT = SESSION_OPEN + timedelta(hours=1)
 
 
 @dataclass
@@ -308,6 +310,53 @@ async def test_restart_replay_repeats(carried_discovery: Recording) -> None:
     second = await carried_discovery.replay(session)
 
     assert first.model_dump_json() == second.model_dump_json()
+
+
+@pytest.fixture
+async def news(tmp_path: Path) -> Recording:
+    """A fixed-watchlist session in which a headline starts a Decision turn mid-session."""
+    path = tmp_path / "news.db"
+    await record_session(path, news_at=NEWS_AT)
+    return Recording(path, SESSION_DATE)
+
+
+def _news_lines(run: AgentRunRecord) -> list[str]:
+    return [line for line in run.prompt.splitlines() if HEADLINE.title in line]
+
+
+async def test_news_starts_turn(news: Recording, replayed: ReplayedStore) -> None:
+    """Replay enqueues the recorded trigger, so the core runs the turn the headline started."""
+    session = news.export()
+    result = await news.replay(session)
+
+    [frame] = [frame for frame in session.frames if frame.news]
+    [trigger] = frame.news
+    [decision] = frame.decisions
+    assert (frame.at, trigger.ts, decision.started_at) == (NEWS_AT, NEWS_AT, NEWS_AT)
+    assert trigger.details == {"count": 1, "headline": HEADLINE.title, "source": HEADLINE.source}
+    _assert_reproduces(result, news.activity())
+    assert result.fills == news.activity().fills
+    recorded_runs = news.read(lambda store: list(reversed(store.agent_runs(limit=-1))))
+    assert [_trigger_lines(run) for run in replayed.runs] == [
+        _trigger_lines(run) for run in recorded_runs
+    ]
+    [news_run] = [run for run in replayed.runs if _news_lines(run)]
+    [recorded_news_run] = [run for run in recorded_runs if _news_lines(run)]
+    assert news_run.started_at == NEWS_AT
+    assert _news_lines(news_run) == _news_lines(recorded_news_run)
+    assert _trigger_lines(news_run) == ["Triggers (1): NEWS@Mon 16 Nov 10:30 ET {'count': 1}"]
+    assert replayed.pending == []
+
+
+async def test_missing_news_fails(news: Recording) -> None:
+    session = _edit_frame(
+        news.export(), NEWS_AT, lambda frame: frame.model_copy(update={"news": ()})
+    )
+
+    with pytest.raises(
+        ReplayError, match=r"unused recorded decision SYMBOL_EVAL for US\.NVDA at .*: the core had"
+    ):
+        await news.replay(session)
 
 
 async def test_window_ends_early(tmp_path: Path) -> None:

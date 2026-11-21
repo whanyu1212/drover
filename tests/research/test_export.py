@@ -5,7 +5,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -25,9 +25,11 @@ from drover.core.models import (
     Order,
     OrderSide,
     OrderStatus,
+    PendingTrigger,
     Position,
     Quote,
     SessionActivity,
+    TriggerType,
 )
 from drover.core.store import StateStore
 from drover.research.export import export_database
@@ -102,6 +104,7 @@ def _record_turn(
     started_at: datetime,
     available_at: datetime | None,
     outcome: Literal["returned", "timed_out", "failed", "interrupted"] = "returned",
+    consumed_trigger_ids: Sequence[int] = (),
 ) -> None:
     store.record_agent_run(
         AgentRunRecord(
@@ -115,8 +118,22 @@ def _record_turn(
             decision_turn=DecisionTurn(
                 label="SYMBOL_EVAL", available_at=available_at, outcome=outcome
             ),
+        ),
+        consumed_trigger_ids=consumed_trigger_ids,
+    )
+
+
+def _record_news(store: StateStore, at: datetime, *, symbol: str | None = SYMBOL) -> int:
+    trigger = store.add_trigger(
+        PendingTrigger(
+            type=TriggerType.NEWS,
+            symbol=symbol,
+            ts=at,
+            details={"count": 1, "headline": "Order win", "source": "Wire"},
         )
     )
+    assert trigger.trigger_id is not None
+    return trigger.trigger_id
 
 
 def _order(
@@ -531,6 +548,59 @@ def test_spanning_turn_exports(tmp_path: Path) -> None:
     assert (output.at, decision.started_at) == (available_at, started_at)
 
 
+_NEWS_AT = SESSION_OPEN + timedelta(seconds=2)
+_AFTER_NEWS = SESSION_OPEN + timedelta(seconds=5)
+_TURN_START = SESSION_OPEN + timedelta(seconds=10)
+
+
+@pytest.mark.parametrize(
+    ("consumer", "until", "expected_at"),
+    [
+        ("run", None, _TURN_START),
+        ("core", None, _AFTER_NEWS),
+        ("nobody", None, _AFTER_NEWS),
+        ("run", _TURN_START, None),
+    ],
+)
+def test_news_trigger_placement(
+    tmp_path: Path,
+    consumer: Literal["run", "core", "nobody"],
+    until: datetime | None,
+    expected_at: datetime | None,
+) -> None:
+    """A consuming run's start frame takes its news; otherwise the next frame does.
+
+    A window that ends before the consuming run's output drops the run and its news.
+    """
+    path = tmp_path / "recording.db"
+    with closing(StateStore(path)) as store:
+        _record_startup(store)
+        trigger_id = _record_news(store, _NEWS_AT)
+        for at in (_AFTER_NEWS, _TURN_START):
+            store.upsert_quotes([_quote(at)], received_at=at)
+        if consumer == "core":
+            store.consume_triggers([trigger_id])
+        _record_turn(
+            store,
+            started_at=_TURN_START,
+            available_at=_TURN_START + timedelta(seconds=2),
+            consumed_trigger_ids=(trigger_id,) if consumer == "run" else (),
+        )
+
+    session = export_database(
+        path, SESSION_DATE, until=None if until is None else until.astimezone(NEW_YORK).time()
+    )
+
+    placed = [(frame.at, news) for frame in session.frames for news in frame.news]
+    if expected_at is None:
+        assert session.frames[-1].at == _TURN_START
+        assert placed == []
+        return
+    [(at, news)] = placed
+    assert (at, news.symbol, news.ts) == (expected_at, SYMBOL, _NEWS_AT)
+    assert news.details == {"count": 1, "headline": "Order win", "source": "Wire"}
+
+
 async def test_spanning_session_replays(tmp_path: Path) -> None:
     """Each recorded turn delivers three seconds after the frame it starts at."""
     path = tmp_path / "paper.db"
@@ -653,6 +723,11 @@ def _unmapped_order_status(store: StateStore) -> None:
     _publish_account(store, later, orders=(_order(SESSION_OPEN, OrderStatus.UNKNOWN),))
 
 
+def _news_without_symbol(store: StateStore) -> None:
+    _record_startup(store)
+    _record_news(store, SESSION_OPEN, symbol=None)
+
+
 def _bar_closing_during_startup(store: StateStore) -> None:
     forming = _bar(STARTED + timedelta(seconds=30))
     _record_startup(store, quotes_at=STARTED + timedelta(minutes=1))
@@ -671,6 +746,7 @@ def _bar_closing_during_startup(store: StateStore) -> None:
         (_order_first_seen_by_sync, "order order-1 was first seen through a broker sync"),
         (_unmapped_order_status, "order order-1 has unmapped broker status code 99"),
         (_bar_closing_during_startup, "would replay it as closed"),
+        (_news_without_symbol, "NEWS trigger 1 at .* has no symbol"),
     ],
 )
 def test_unsupported_recording_is_refused(
