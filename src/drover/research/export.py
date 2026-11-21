@@ -7,11 +7,15 @@ records: everything the core received while starting, up to its first quotes, en
 startup frame at the time of those quotes, with the latest revision of each bar an earlier
 session left in the store. Whatever replay cannot model is refused with a `ReplayError`
 rather than approximated.
+
+A session after the database's first one starts from the pre-session database, the copy of
+the store taken before the session's startup. The export names it by digest and checks that
+it holds exactly the trading records the recorded database held before that startup.
 """
 
 import sqlite3
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Hashable, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
@@ -20,10 +24,12 @@ from pathlib import Path
 from drover.core.ingestion import DEFAULT_REGIME_SYMBOLS
 from drover.core.market_calendar import NEW_YORK
 from drover.core.models import (
+    AccountObservation,
     Bar,
     BarInterval,
     OrderEvent,
     OrderStatus,
+    Position,
     Quote,
     ReceivedBar,
 )
@@ -33,12 +39,18 @@ from drover.research.replay import (
     ReplayError,
     ReplayFill,
     ReplayFrame,
+    ReplayPosition,
     ReplaySession,
+    file_sha256,
 )
+from drover.risk.config import RiskConfig
 
 # Account history arrived in v9 and structured Decision turns in v10.
 MIN_SCHEMA_VERSION = 10
 _OPEN_STATUSES = (OrderStatus.SUBMITTED, OrderStatus.PARTIALLY_FILLED)
+
+# A record that changes trading state: the time it was written, and what identifies it.
+type _TradingRecord = tuple[datetime, Hashable]
 
 
 @dataclass
@@ -51,29 +63,54 @@ class _FrameRecords:
     decisions: list[ReplayDecision] = field(default_factory=list[ReplayDecision])
 
 
-def export_database(path: Path, session_date: date) -> ReplaySession:
+def export_database(
+    path: Path,
+    session_date: date,
+    *,
+    initial_state: Path | None = None,
+    risk_config: RiskConfig | None = None,
+) -> ReplaySession:
     """Open a state database read-only and export one New York session date.
 
     A file without a `-wal` beside it is read as a standalone copy, which is how a copied
     database opens at all. Copy a database that is still being written together with its
-    `-wal` and `-shm` files, or the copy can miss the latest records.
+    `-wal` and `-shm` files, or the copy can miss the latest records. See `export_session`
+    for `initial_state` and `risk_config`.
 
     Raises:
-        ReplayError: the file cannot be read, or the session cannot be exported.
+        ReplayError: a file cannot be read, or the session cannot be exported.
     """
     standalone = not path.with_name(f"{path.name}-wal").exists()
     try:
         with closing(StateStore(path, read_only=True, immutable=standalone)) as store:
-            return export_session(store, session_date)
+            return export_session(
+                store, session_date, initial_state=initial_state, risk_config=risk_config
+            )
     except sqlite3.Error as err:
         raise ReplayError(f"cannot read state database {path}: {err}") from err
 
 
-def export_session(store: StateStore, session_date: date) -> ReplaySession:
+def export_session(
+    store: StateStore,
+    session_date: date,
+    *,
+    initial_state: Path | None = None,
+    risk_config: RiskConfig | None = None,
+) -> ReplaySession:
     """Build the replay input for the session the core started on `session_date`.
 
+    Args:
+        store: the recorded database.
+        session_date: the New York session date.
+        initial_state: the pre-session database, a standalone copy of the store taken before
+            the session's startup. Required when earlier sessions left plans in the store or
+            the session starts with open positions.
+        risk_config: the config the session ran, which the fixture keeps without its
+            `kill_switch_path`. Without one, replay runs the default config.
+
     Raises:
-        ReplayError: the recording is incomplete, or holds something replay cannot model.
+        ReplayError: the recording is incomplete, holds something replay cannot model, or
+            does not match `initial_state` or `risk_config`.
         pydantic.ValidationError: the assembled session breaks a replay input rule.
     """
     if store.schema_version < MIN_SCHEMA_VERSION:
@@ -84,6 +121,13 @@ def export_session(store: StateStore, session_date: date) -> ReplaySession:
     day_start = datetime.combine(session_date, time(), tzinfo=NEW_YORK)
     day_end = datetime.combine(session_date + timedelta(days=1), time(), tzinfo=NEW_YORK)
     watchlist, started_at = _startup(store, session_date, day_start, day_end)
+    if initial_state is None:
+        initial_sha256 = None
+        _refuse_earlier_plans(store, started_at)
+    else:
+        initial_sha256 = _check_initial_state(initial_state, store, started_at)
+    if risk_config is not None:
+        _check_config_hash(store, risk_config, started_at, day_end)
 
     def in_session(at: datetime) -> bool:
         return started_at <= at < day_end
@@ -92,7 +136,8 @@ def export_session(store: StateStore, session_date: date) -> ReplaySession:
     if not quotes:
         raise ReplayError(f"no quotes were received after the startup at {started_at.isoformat()}")
     first_at = min(received.received_at for received in quotes)
-    starting_cash = _starting_cash(store, started_at, first_at)
+    start = _starting_account(store, started_at, first_at)
+    held = _carried_positions(start, has_initial_state=initial_state is not None)
     frames: defaultdict[datetime, _FrameRecords] = defaultdict(_FrameRecords)
 
     def frame_at(available_at: datetime) -> datetime:
@@ -110,7 +155,8 @@ def export_session(store: StateStore, session_date: date) -> ReplaySession:
     # The starting core also read the bars an earlier session left in the store, so the startup
     # frame takes the latest revision of every bar received up to the first quotes.
     startup_bars: dict[tuple[str, BarInterval, datetime], ReceivedBar] = {}
-    for symbol in dict.fromkeys((*watchlist, *DEFAULT_REGIME_SYMBOLS)):
+    tracked = (*watchlist, *(position.symbol for position in held), *DEFAULT_REGIME_SYMBOLS)
+    for symbol in dict.fromkeys(tracked):
         for interval in BarInterval:
             for revision in store.bar_history(symbol, interval):
                 key = (symbol, interval, revision.bar.end)
@@ -149,7 +195,17 @@ def export_session(store: StateStore, session_date: date) -> ReplaySession:
         version=1,
         session_date=session_date,
         watchlist=watchlist,
-        starting_cash=starting_cash,
+        starting_cash=start.cash.cash,
+        starting_positions=tuple(
+            ReplayPosition(symbol=position.symbol, qty=position.qty, avg_cost=position.avg_cost)
+            for position in held
+        ),
+        initial_state_sha256=initial_sha256,
+        risk_config=(
+            None
+            if risk_config is None
+            else risk_config.model_copy(update={"kill_switch_path": None})
+        ),
         frames=replay_frames,
     )
 
@@ -195,8 +251,10 @@ def _startup(
     return startup.symbols, startup.updated_at
 
 
-def _starting_cash(store: StateStore, started_at: datetime, first_at: datetime) -> float:
-    """Cash from the last account observation of the startup, which must be flat."""
+def _starting_account(
+    store: StateStore, started_at: datetime, first_at: datetime
+) -> AccountObservation:
+    """The last account observation of the startup, up to the first quotes."""
     observations = [
         observation
         for observation in store.account_history(as_of=first_at)
@@ -207,13 +265,118 @@ def _starting_cash(store: StateStore, started_at: datetime, first_at: datetime) 
             f"no account history between the startup at {started_at.isoformat()} and the first "
             f"quotes at {first_at.isoformat()}"
         )
-    start = observations[-1]
-    if start.positions:
-        held = ", ".join(position.symbol for position in start.positions)
+    return observations[-1]
+
+
+def _carried_positions(
+    start: AccountObservation, *, has_initial_state: bool
+) -> tuple[Position, ...]:
+    """The open positions at the start, which replay can only seed from a pre-session state."""
+    # Moomoo keeps reporting a closed position, with zero quantity, for the rest of the day.
+    held = tuple(position for position in start.positions if position.qty != 0)
+    if held and not has_initial_state:
         raise ReplayError(
-            f"the session starts with open positions in {held}; replay only models a flat start"
+            f"the session starts with open positions in "
+            f"{', '.join(position.symbol for position in held)}; replaying a carried-in "
+            "position needs the pre-session database"
         )
-    return start.cash.cash
+    return held
+
+
+def _refuse_earlier_plans(store: StateStore, started_at: datetime) -> None:
+    """Refuse a session that replay's empty store would number plans differently for."""
+    earlier = store.plan_history(limit=1, as_of=started_at - timedelta(microseconds=1))
+    if earlier:
+        [plan] = earlier
+        raise ReplayError(
+            f"plan revision {plan.plan_id} at {plan.updated_at.isoformat()} precedes the "
+            f"startup at {started_at.isoformat()}, so plans replayed on an empty store would "
+            "not match the recorded order references; export this session with its "
+            "pre-session database"
+        )
+
+
+def _check_config_hash(
+    store: StateStore, config: RiskConfig, started_at: datetime, day_end: datetime
+) -> None:
+    """Refuse a config whose hash none of the session's plan revisions carry."""
+    recorded = {
+        plan.config_hash for plan in store.session_activity(started_at, day_end).plan_revisions
+    }
+    if recorded and config.config_hash() not in recorded:
+        raise ReplayError(
+            f"risk config hash {config.config_hash()} matches none of the session's plan "
+            f"revisions, which carry {', '.join(sorted(recorded))}"
+        )
+
+
+def _check_initial_state(path: Path, store: StateStore, started_at: datetime) -> str:
+    """The pre-session database's SHA-256, once it is shown to be the session's start.
+
+    It must hold exactly the trading records the recorded database holds before the
+    startup. Startup watchlist revisions, quotes, bars and account observations are not
+    compared: a short startup between the backup and the session writes those without
+    changing trading state.
+
+    Raises:
+        ReplayError: the file cannot be read, or holds a different trading state.
+    """
+    if path.with_name(f"{path.name}-wal").exists():
+        raise ReplayError(
+            f"pre-session database {path} has a -wal file beside it; pass a standalone copy, "
+            "such as the backup taken before the session started"
+        )
+    digest = file_sha256(path)
+    try:
+        with closing(StateStore(path, read_only=True, immutable=True)) as initial:
+            if initial.schema_version < MIN_SCHEMA_VERSION:
+                raise ReplayError(
+                    f"pre-session database {path} is schema v{initial.schema_version}; "
+                    f"exporting needs v{MIN_SCHEMA_VERSION} or later"
+                )
+            before = _trading_records(initial)
+    except sqlite3.Error as err:
+        raise ReplayError(f"cannot read pre-session database {path}: {err}") from err
+    recorded = _trading_records(store)
+    for kind, records in before.items():
+        if late := [at for at, _ in records if at >= started_at]:
+            raise ReplayError(
+                f"pre-session database {path} holds a {kind} at {min(late).isoformat()}, at or "
+                f"after the session's startup at {started_at.isoformat()}; it was taken after "
+                "the session started"
+            )
+        expected = {record for record in recorded[kind] if record[0] < started_at}
+        if missing := [at for at, key in expected if (at, key) not in records]:
+            raise ReplayError(
+                f"pre-session database {path} is missing the {kind} at "
+                f"{min(missing).isoformat()} that the recorded database holds before the "
+                f"startup at {started_at.isoformat()}; it was taken before the session's start"
+            )
+        if extra := [at for at, key in records if (at, key) not in expected]:
+            raise ReplayError(
+                f"pre-session database {path} holds a {kind} at {min(extra).isoformat()} that "
+                "the recorded database does not; it is not a copy of this database"
+            )
+    return digest
+
+
+def _trading_records(store: StateStore) -> dict[str, set[_TradingRecord]]:
+    """Every record of each kind that changes trading state, by kind."""
+    return {
+        "plan revision": {(plan.updated_at, plan.plan_id) for plan in store.plan_history(limit=-1)},
+        "order event": {
+            (event.seen_at, (event.order_id, event.status, event.filled_qty))
+            for event in store.order_events()
+        },
+        "fill": {(fill.ts, (fill.order_id, fill.qty)) for fill in store.fills()},
+        "agent run": {(run.started_at, run.run_id) for run in store.agent_runs(limit=-1)},
+        # Core startups write "fixed" and "startup" revisions; only a screen changes what trades.
+        "watchlist revision": {
+            (revision.updated_at, revision.revision_id)
+            for revision in store.watchlist_history()
+            if revision.source == "screen"
+        },
+    }
 
 
 def _first_events(events: Sequence[OrderEvent], started_at: datetime) -> dict[str, OrderEvent]:

@@ -1,9 +1,10 @@
 """The offline fixed-watchlist paper session shared by acceptance and export tests."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from qoder_agent_sdk import SdkMcpTool
 
@@ -14,6 +15,7 @@ from drover.core.ingestion import IngestionConfig, Ingestor
 from drover.core.models import Bar, BarInterval, Quote
 from drover.core.scheduler import DecisionRunner, DroverCore
 from drover.core.store import StateStore
+from drover.risk.config import DEFAULT_RISK_CONFIG, RiskConfig
 
 SYMBOL = "US.NVDA"
 STARTING_CASH = 1_000_000.0
@@ -31,8 +33,25 @@ class Clock:
         return self.now
 
 
+@dataclass(frozen=True)
+class PaperAccount:
+    """A broker account that persists across the sessions recorded against it."""
+
+    clock: Clock
+    broker: FakeBroker
+
+
+def paper_account() -> PaperAccount:
+    clock = Clock(SESSION_OPEN - timedelta(minutes=30))
+    return PaperAccount(clock, FakeBroker(cash=STARTING_CASH, clock=clock))
+
+
 def fixed_core(
-    store: StateStore, broker: FakeBroker, clock: Clock, runner: DecisionRunner
+    store: StateStore,
+    broker: FakeBroker,
+    clock: Clock,
+    runner: DecisionRunner,
+    risk_config: RiskConfig = DEFAULT_RISK_CONFIG,
 ) -> DroverCore:
     return DroverCore.build(
         store=store,
@@ -46,6 +65,7 @@ def fixed_core(
             regime_symbols=("US.SPY",),
         ),
         decision_runner=runner,
+        risk_config=risk_config,
         clock=clock,
         enable_discovery=False,
     )
@@ -66,7 +86,7 @@ def set_price(broker: FakeBroker, at: datetime, price: float) -> None:
     )
 
 
-def publish_first_bar(broker: FakeBroker, at: datetime) -> None:
+def publish_first_bar(broker: FakeBroker, at: datetime, *, end: datetime = FIRST_BAR_CLOSE) -> None:
     set_price(broker, at, 142.20)
     broker.set_bars(
         SYMBOL,
@@ -75,7 +95,7 @@ def publish_first_bar(broker: FakeBroker, at: datetime) -> None:
             Bar(
                 symbol=SYMBOL,
                 interval=BarInterval.M15,
-                end=FIRST_BAR_CLOSE,
+                end=end,
                 open=141,
                 high=142.20,
                 low=141,
@@ -118,48 +138,95 @@ async def decision(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]
     return AgentRun(num_turns=1, credits=0.04)
 
 
-async def record_session(
-    path: Path, *, until: datetime = SESSION_CLOSE, turn_duration: timedelta = timedelta()
-) -> None:
-    """Run the whole session against a new store at `path`, stopping after the step at `until`.
+async def _keep_overnight(
+    role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]
+) -> AgentRun:
+    """`decision`, except that the pre-close review keeps the position overnight."""
+    if "Run: PORTFOLIO_REVIEW:PRE_CLOSE" not in prompt:
+        return await decision(role, prompt, tools)
+    submit = next(tool for tool in tools if tool.name == SUBMIT_PLAN)
+    await submit.handler(
+        {
+            "symbol": SYMBOL,
+            "stance": "KEEP",
+            "stop_price": 140.0,
+            "hold_overnight": True,
+            "confidence": 0.8,
+            "thesis": "The opening move held.",
+            "invalidation": "Below 140.",
+            "reason": "Hold through the close.",
+        }
+    )
+    return AgentRun(num_turns=1, credits=0.04)
 
-    The core enters on the first bar, is partially filled, exits at its stop before the
-    pre-close review and is flat at the close. Each Decision turn delivers its output
-    `turn_duration` after it starts.
+
+# "stop_exit": enter on the first bar, partially filled, exit at the stop, flat at the close.
+# "hold_overnight": enter on the first bar, fully filled, held through the close.
+# "carried_stop": no entry; a position held from the previous day exits at its stop.
+type Scenario = Literal["stop_exit", "hold_overnight", "carried_stop"]
+
+
+async def record_session(
+    path: Path,
+    *,
+    until: datetime | None = None,
+    turn_duration: timedelta = timedelta(),
+    account: PaperAccount | None = None,
+    days_later: int = 0,
+    scenario: Scenario = "stop_exit",
+    risk_config: RiskConfig = DEFAULT_RISK_CONFIG,
+) -> None:
+    """Run a whole session against the store at `path`, stopping after the step at `until`.
+
+    The session is `days_later` days after 16 Nov 2026 and runs `scenario`, against a new
+    paper account or `account`, kept from an earlier session. Each Decision turn delivers its
+    output `turn_duration` after it starts.
     """
-    clock = Clock(SESSION_OPEN - timedelta(minutes=30))
-    broker = FakeBroker(cash=STARTING_CASH, clock=clock)
+    shift = timedelta(days=days_later)
+    account = account or paper_account()
+    clock, broker = account.clock, account.broker
+    clock.now = SESSION_OPEN + shift - timedelta(minutes=30)
     set_price(broker, clock.now, 141.0)
     store = StateStore(path)
+    runner = _keep_overnight if scenario == "hold_overnight" else decision
 
     async def timed_decision(
         role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]
     ) -> AgentRun:
         clock.now += turn_duration
-        return await decision(role, prompt, tools)
+        return await runner(role, prompt, tools)
 
     try:
-        core = fixed_core(store, broker, clock, timed_decision)
+        core = fixed_core(store, broker, clock, timed_decision, risk_config)
         await core.startup()
 
-        entry_at = FIRST_BAR_CLOSE + timedelta(seconds=6)
-        stop_at = PRE_CLOSE - timedelta(seconds=5)
+        entry_at = FIRST_BAR_CLOSE + shift + timedelta(seconds=6)
+        stop_at = PRE_CLOSE + shift - timedelta(seconds=5)
 
         def fill_open_order(qty: int | None, price: float) -> None:
             [order] = store.orders(open_only=True)
             broker.fill(order.order_id, qty or order.qty - order.filled_qty, price)
 
-        steps = (
-            (SESSION_OPEN, lambda: None),
-            (entry_at, lambda: publish_first_bar(broker, entry_at)),
-            (entry_at + timedelta(seconds=5), lambda: fill_open_order(100, 142.20)),
-            (stop_at, lambda: set_price(broker, stop_at, 139.50)),
-            (PRE_CLOSE, lambda: None),
-            (PRE_CLOSE + timedelta(seconds=5), lambda: fill_open_order(None, 139.50)),
-            (SESSION_CLOSE, lambda: None),
-        )
+        steps: list[tuple[datetime, Callable[[], None]]] = [(SESSION_OPEN + shift, lambda: None)]
+        if scenario != "carried_stop":
+            entry_qty = 100 if scenario == "stop_exit" else None
+            steps += [
+                (
+                    entry_at,
+                    lambda: publish_first_bar(broker, entry_at, end=FIRST_BAR_CLOSE + shift),
+                ),
+                (entry_at + timedelta(seconds=5), lambda: fill_open_order(entry_qty, 142.20)),
+            ]
+        if scenario != "hold_overnight":
+            steps.append((stop_at, lambda: set_price(broker, stop_at, 139.50)))
+        steps.append((PRE_CLOSE + shift, lambda: None))
+        if scenario != "hold_overnight":
+            steps.append(
+                (PRE_CLOSE + shift + timedelta(seconds=5), lambda: fill_open_order(None, 139.50))
+            )
+        steps.append((SESSION_CLOSE + shift, lambda: None))
         for at, broker_event in steps:
-            if at > until:
+            if until is not None and at > until:
                 break
             clock.now = at
             broker_event()

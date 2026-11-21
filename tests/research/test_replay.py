@@ -15,6 +15,7 @@ from drover.research.replay import (
     ReplayDecision,
     ReplayError,
     ReplayFrame,
+    ReplayPosition,
     ReplaySession,
     run_replay,
 )
@@ -432,6 +433,45 @@ def test_rejects_nonfinite_quote(session: ReplaySession) -> None:
     broken = quote.model_copy(update={"last_price": float("nan")})
     with pytest.raises(ValidationError, match="quote prices must be finite"):
         ReplayFrame(at=startup.at, quotes=(broken,))
+
+
+_HELD = {"symbol": SYMBOL, "qty": 100, "avg_cost": 141.0}
+
+
+@pytest.mark.parametrize(
+    ("update", "message"),
+    [
+        ({"risk_config": {"kill_switch_path": "data/KILL"}}, "cannot set kill_switch_path"),
+        ({"starting_positions": [{**_HELD, "qty": 0}]}, "must have a non-zero quantity"),
+        ({"starting_positions": [_HELD, _HELD]}, "starting position symbols must be unique"),
+        (
+            {"starting_positions": [{**_HELD, "symbol": "US.AAPL"}]},
+            r"startup frame is missing quotes for US\.AAPL",
+        ),
+        ({"initial_state_sha256": "abc"}, "String should match pattern"),
+    ],
+)
+def test_rejects_invalid_start(
+    session: ReplaySession, update: dict[str, object], message: str
+) -> None:
+    with pytest.raises(ValidationError, match=message):
+        ReplaySession.model_validate({**session.model_dump(), **update})
+
+
+async def test_starting_position_marks_equity(session: ReplaySession) -> None:
+    """A carried-in position is reported at its cost and marked from the latest quote."""
+    startup = session.frames[0]
+    [quote] = startup.quotes
+    held = ReplayPosition(symbol=SYMBOL, qty=100, avg_cost=130.0)
+    broker = ReplayBroker(session.starting_cash, lambda: startup.at, positions=(held,))
+    broker.apply_market_data(startup)
+
+    [position] = await broker.get_positions()
+    cash = await broker.get_cash()
+
+    assert (position.qty, position.avg_cost) == (100, 130.0)
+    assert position.market_value == pytest.approx(100 * quote.last_price)
+    assert cash.total_assets == pytest.approx(session.starting_cash + 100 * quote.last_price)
 
 
 def test_rejects_untracked_market_data(session: ReplaySession) -> None:

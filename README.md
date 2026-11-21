@@ -126,22 +126,25 @@ Older runs retain their existing audit entries.
 uv run python scripts/replay_session.py replay tests/research/fixtures/fixed_watchlist_replay.json
 ```
 
-The replay runs the core against a fresh in-memory SQLite store and prints plan revisions,
-order intents, observed fills, and the session report as JSON. The example starts flat,
+The replay runs the core against a fresh in-memory SQLite store, or a copy of the
+pre-session database a fixture names, and prints plan revisions, order intents, observed
+fills, and the session report as JSON. The example starts flat,
 partially fills an entry, and exits at a stop before the close. Replay reads the JSON fixture
 without broker or agent credentials.
 
 Each frame's `at` is the receipt time for its quotes and bar revisions. Use one New York
 trading date covered by the project calendar and strictly increasing frame times. The first
-frame seeds market data and needs a quote for each watchlist symbol. Later frames may include
-15-minute bar observations, fills by order reference, and decision turns in invocation order.
-Market observations cover the fixed watchlist and the core's regime benchmarks.
+frame seeds market data and needs a quote for each watchlist symbol and starting position.
+Later frames may include 15-minute bar observations, fills by order reference, and decision
+turns in invocation order. Market observations cover the fixed watchlist, starting positions
+and the core's regime benchmarks.
 Each turn identifies its run label and evaluated symbols, including turns without a plan
 submission. A frame without a quote leaves the previous quote's receipt unchanged. A forming
 bar cannot become a closed bar until a closing observation arrives. Daily bars provide context.
 
-The fixture supplies starting cash, decision turns, and explicit fill quantities and prices.
-The broker fake derives account state from those fills. Structured Decision turns supply
+The fixture supplies starting cash and positions, decision turns, and explicit fill
+quantities and prices, and optionally the session's risk config. The broker fake derives
+account state from those fills. Structured Decision turns supply
 replay decisions, including timeouts that apply zero plans. Each decision keeps the time its
 turn started and the time its output became available. Replay runs a turn inside one frame
 and refuses a turn that started at or before the frame preceding its output, because the
@@ -153,6 +156,13 @@ close returns a null report.
 ```bash
 uv run python scripts/replay_session.py export copy-of-drover.db 2026-11-16 --output session.json
 uv run python scripts/replay_session.py replay session.json
+
+# A later session starts from the backup taken before its startup
+uv run python scripts/replay_session.py export copy-of-drover.db 2026-11-17 \
+  --initial-db data/backups/drover-20261117-0855.db --config data/session.json \
+  --output session.json
+uv run python scripts/replay_session.py replay session.json \
+  --initial-db data/backups/drover-20261117-0855.db
 ```
 
 `export` reads a state database read-only and writes the replay input for one New York
@@ -165,13 +175,34 @@ Every record enters at the time Drover received it: quotes and bar revisions at 
 receipt, fills when their order event was first seen, and decisions when their output
 became available. Records the core received while starting, up to its first quotes, form
 the startup frame, together with the latest revision of each bar an earlier session left
-in the store. Starting cash comes from the account observation of that startup.
+in the store. Starting cash and positions come from the account observation of that
+startup.
+
+`--initial-db` names the pre-session database: the copy of the state database taken before
+the session's startup, which is the backup the [runbook](RUNBOOK.md) takes before every
+session start. The core then replays on a temporary copy of it, so it starts with the plans,
+risk state, pending triggers and plan numbering that the earlier sessions left, and
+positions carried into the session start in the broker fake. The fixture records the file's
+SHA-256, and `replay` refuses a file with another digest, a missing file when the fixture
+names one, and a file when it names none. `export` refuses a pre-session database with a
+`-wal` beside it, one holding a plan revision, order event, fill, agent run or screen
+watchlist revision at or after the session's startup, and one missing any such record that
+the recorded database holds from before the startup. Startup watchlist revisions, quotes,
+bars and account observations are not compared, since a startup writes those without
+changing trading state.
+
+`--config` takes the session config JSON the core ran with. `export` refuses it when the
+session recorded plans and none carries its `config_hash`, and stores it in the fixture
+without `kill_switch_path`, so a replay never reads a kill switch file. Without it, replay
+runs the default risk config.
 
 A session can be exported when the database is schema v10 or later and holds, for that date:
 
 - exactly one core startup, with a fixed watchlist;
-- an account observation from that startup, with no positions;
-- quotes for every watchlist symbol in the first poll, and only 15-minute and daily bars;
+- an account observation from that startup; positions in it need `--initial-db`;
+- no plan revision from before the startup, unless `--initial-db` is given;
+- quotes for every watchlist symbol and held position in the first poll, and only
+  15-minute and daily bars;
 - orders placed by that session's core, each with its fills recorded;
 - only Decision turns that returned or timed out and finished processing, one at a time:
   no turn starts before the previous one delivered its output.
@@ -181,11 +212,12 @@ the frame of its recorded output time. Frames that arrive while a turn runs reac
 as they did live, so a stop can still supersede the turn's late output.
 
 Anything else stops the export with an error that names the record. That covers a core
-running across midnight, a restart, discovery mode and watchlist changes, open positions or
-orders carried into the session, orders first seen through a broker sync, unmapped order
-statuses, and failed or interrupted turns. Plans, risk state and pending triggers
-left by an earlier session are not checked. A replay starts from an empty store, so order
-references only match for a database whose first plans belong to the exported session.
+running across midnight, a restart, discovery mode and watchlist changes, open orders
+carried into the session, orders first seen through a broker sync, unmapped order
+statuses, and failed or interrupted turns. Without `--initial-db`, a replay starts from an
+empty store and a flat account, so an earlier session's plans would shift the plan IDs that
+order references name; `export` refuses such a session and asks for the pre-session
+database.
 
 ### Read-only polling measurements
 
