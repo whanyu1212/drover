@@ -142,6 +142,9 @@ regime benchmarks.
 Each turn identifies its run label and evaluated symbols, including turns without a plan
 submission. A frame without a quote leaves the previous quote's receipt unchanged. A forming
 bar cannot become a closed bar until a closing observation arrives. Daily bars provide context.
+A frame with quotes may also give `tick_at`, the time the live tick that polled them started:
+at or before `at`, after the previous frame with quotes, and never on the first frame or a
+restart frame.
 
 The fixture supplies starting cash and positions, decision turns, and explicit fill
 quantities and prices, and optionally the session's risk config. The broker fake derives
@@ -228,6 +231,15 @@ the turn; one the core retired or never consumed is enqueued at the first frame 
 its poll time. Enqueueing after the live poll changes no turn: news only raises its symbol's
 rank in the scheduler, so a turn that picked another symbol while it was pending picks the
 same one without it.
+
+A live tick reads the clock before it polls, and the trigger detector and Lane 0 stamp the
+`PRICE_BREAK` and `STOP_EXIT` triggers it finds with that start, a moment before its quotes
+arrive. When a tick fired such a trigger, `export` gives its quote frame that start as
+`tick_at`, and replay runs the frame's trigger detection and Lane 0 checks at it, so the
+45-second trigger cooldown and the scheduler's oldest-trigger order match the recording.
+`export` refuses a quote receipt preceded by such triggers with different times. A frame
+where no such trigger fired has no recorded tick start and runs at its receipt time, which
+is later: a break that fell just inside the cooldown live can then fire in replay.
 
 In a discovery session the core starts in discovery mode, and replay serves its screens
 from the recording without running the ranker, the broker screen or the Shortlist agent.

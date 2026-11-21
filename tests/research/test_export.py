@@ -673,6 +673,63 @@ def test_fills_follow_receipt_order(tmp_path: Path) -> None:
     ]
 
 
+_TICK_AT = SESSION_OPEN + timedelta(seconds=4)
+_RECEIPT = SESSION_OPEN + timedelta(seconds=5)
+
+
+def _record_trigger(store: StateStore, trigger_type: TriggerType, at: datetime) -> None:
+    store.add_trigger(PendingTrigger(type=trigger_type, symbol=SYMBOL, ts=at, details={}))
+
+
+@pytest.mark.parametrize(
+    ("trigger_type", "tick_at"),
+    [
+        (TriggerType.PRICE_BREAK, _TICK_AT),
+        (TriggerType.STOP_EXIT, _TICK_AT),
+        (TriggerType.FILL, None),
+        (TriggerType.BAR_CLOSE, None),
+        (TriggerType.NEWS, None),
+    ],
+)
+def test_tick_start_from_triggers(
+    tmp_path: Path, trigger_type: TriggerType, tick_at: datetime | None
+) -> None:
+    """Only the triggers a tick stamps with its start anchor the next quote receipt."""
+
+    def record(store: StateStore) -> None:
+        _record_startup(store)
+        _record_trigger(store, trigger_type, _TICK_AT)
+        store.upsert_quotes([_quote(_RECEIPT)], received_at=_RECEIPT)
+
+    *_, opened, received = _export_recording(tmp_path, record).frames
+
+    assert (opened.at, opened.tick_at) == (SESSION_OPEN, None)
+    assert (received.at, received.tick_at) == (_RECEIPT, tick_at)
+
+
+def test_restart_takes_no_tick_start(tmp_path: Path) -> None:
+    """A restart's first quotes come from its rebuild, not from a tick."""
+
+    def record(store: StateStore) -> None:
+        _record_startup(store)
+        store.record_startup_watchlist(
+            (SYMBOL,), at=SESSION_OPEN + timedelta(seconds=1), fixed=True
+        )
+        _record_trigger(store, TriggerType.PRICE_BREAK, _TICK_AT)
+        store.upsert_quotes([_quote(_RECEIPT)], received_at=_RECEIPT)
+
+    restart = _export_recording(tmp_path, record).frames[-1]
+
+    assert (restart.at, restart.restart, restart.tick_at) == (_RECEIPT, True, None)
+
+
+def _disagreeing_tick_starts(store: StateStore) -> None:
+    _record_startup(store)
+    _record_trigger(store, TriggerType.PRICE_BREAK, _TICK_AT - timedelta(seconds=1))
+    _record_trigger(store, TriggerType.STOP_EXIT, _TICK_AT)
+    store.upsert_quotes([_quote(_RECEIPT)], received_at=_RECEIPT)
+
+
 def _open_position(store: StateStore) -> None:
     held = Position(symbol=SYMBOL, qty=100, avg_cost=141, market_value=14_100)
     _record_startup(store, positions=(held,))
@@ -747,6 +804,11 @@ def _bar_closing_during_startup(store: StateStore) -> None:
         (_unmapped_order_status, "order order-1 has unmapped broker status code 99"),
         (_bar_closing_during_startup, "would replay it as closed"),
         (_news_without_symbol, "NEWS trigger 1 at .* has no symbol"),
+        (
+            _disagreeing_tick_starts,
+            r"quotes received at 2026-11-16T14:30:05\+00:00 follow triggers stamped with "
+            r"different tick starts: 2026-11-16T14:30:03\+00:00, 2026-11-16T14:30:04\+00:00",
+        ),
     ],
 )
 def test_unsupported_recording_is_refused(

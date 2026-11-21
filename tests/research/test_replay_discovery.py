@@ -1,4 +1,4 @@
-"""Export and replay discovery-mode sessions, restarts, news and windows that end early."""
+"""Export and replay discovery-mode sessions, restarts, news, tick starts and early ends."""
 
 import sqlite3
 import subprocess
@@ -20,6 +20,7 @@ from drover.core.models import (
     PendingTrigger,
     SessionActivity,
     SymbolPlan,
+    TriggerType,
     WatchlistRevision,
 )
 from drover.core.store import StateStore
@@ -38,12 +39,15 @@ from tests.core.discovery_session import (
     record_discovery_session,
 )
 from tests.core.fixed_session import (
+    BREAK_AT,
     FIRST_BAR_CLOSE,
     HEADLINE,
+    REBREAK_AT,
     SESSION_CLOSE,
     SESSION_OPEN,
     SYMBOL,
     paper_account,
+    record_rebreak,
     record_session,
 )
 
@@ -63,6 +67,11 @@ class ReplayedStore:
     runs: list[AgentRunRecord] = field(default_factory=list[AgentRunRecord])
     pending: list[PendingTrigger] = field(default_factory=list[PendingTrigger])
     added_bars: list[Bar] = field(default_factory=list[Bar])
+    price_breaks: list[datetime] = field(default_factory=list[datetime])
+
+
+def _price_breaks(store: StateStore) -> list[datetime]:
+    return [trigger.ts for trigger, _ in store.trigger_history(TriggerType.PRICE_BREAK)]
 
 
 @pytest.fixture
@@ -76,6 +85,7 @@ def replayed(monkeypatch: pytest.MonkeyPatch) -> ReplayedStore:
             captured.runs = list(reversed(self.agent_runs(limit=-1)))
             captured.pending = self.pending_triggers()
             captured.added_bars = self.bars(ADDED, BarInterval.M15, 10)
+            captured.price_breaks = _price_breaks(self)
             super().close()
 
     monkeypatch.setattr(replay, "StateStore", RecordingStore)
@@ -395,6 +405,58 @@ async def test_window_ends_early(tmp_path: Path) -> None:
     )
     assert not any(frame.decisions for frame in session.frames)
     assert (result.report, result.order_intents) == (None, ())
+
+
+@pytest.fixture
+async def rebreak(tmp_path: Path) -> Recording:
+    path = tmp_path / "rebreak.db"
+    await record_rebreak(path)
+    return Recording(path, SESSION_DATE)
+
+
+async def test_tick_starts_keep_cooldown(rebreak: Recording, replayed: ReplayedStore) -> None:
+    """The second break fires 45.01 s after the first by tick start, as it did live."""
+    session = rebreak.export()
+    result = await rebreak.replay(session)
+
+    recorded_breaks = rebreak.read(_price_breaks)
+    assert recorded_breaks == [BREAK_AT, REBREAK_AT]
+    assert [(frame.tick_at, frame.at) for frame in session.frames if frame.tick_at] == [
+        (BREAK_AT, BREAK_AT + timedelta(seconds=2)),
+        (REBREAK_AT, REBREAK_AT + timedelta(seconds=0.3)),
+    ]
+    assert replayed.price_breaks == recorded_breaks
+    _assert_reproduces(result, rebreak.activity())
+    recorded_runs = rebreak.read(lambda store: list(reversed(store.agent_runs(limit=-1))))
+    assert [(run.started_at, _trigger_lines(run)) for run in replayed.runs] == [
+        (run.started_at, _trigger_lines(run)) for run in recorded_runs
+    ]
+
+
+async def test_frame_inside_tick(rebreak: Recording, replayed: ReplayedStore) -> None:
+    """A frame between a tick's start and its receipt, like a turn's start, delays no poll."""
+    session = rebreak.export()
+    inside = ReplayFrame(at=REBREAK_AT + timedelta(seconds=0.1))
+    frames = tuple(sorted((*session.frames, inside), key=lambda frame: frame.at))
+    session = ReplaySession.model_validate(
+        session.model_copy(update={"frames": frames}).model_dump()
+    )
+
+    await rebreak.replay(session)
+
+    assert replayed.price_breaks == [BREAK_AT, REBREAK_AT]
+
+
+async def test_receipts_delay_rebreak(rebreak: Recording, replayed: ReplayedStore) -> None:
+    """By receipt time the second break is inside the cooldown, so it fires a frame late."""
+    session = rebreak.export()
+    first, second = [frame for frame in session.frames if frame.tick_at is not None]
+    following = session.frames[session.frames.index(second) + 1]
+    stripped = tuple(frame.model_copy(update={"tick_at": None}) for frame in session.frames)
+
+    await rebreak.replay(session.model_copy(update={"frames": stripped}))
+
+    assert replayed.price_breaks == [first.at, following.at]
 
 
 def _edit_frame(

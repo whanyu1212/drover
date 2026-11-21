@@ -7,8 +7,9 @@ records: everything a core received while starting, up to its first quotes, ente
 startup's frame at the time of those quotes. The first startup's frame also takes the latest
 revision of each bar an earlier session left in the store, and each later startup on the
 date becomes a restart frame. A recorded `NEWS` trigger enters the start frame of the run
-that consumed it, or else the first frame at or after it. Whatever replay cannot model is
-refused with a `ReplayError` rather than approximated.
+that consumed it, or else the first frame at or after it. A quote frame whose tick fired a
+`PRICE_BREAK` or `STOP_EXIT` also keeps that tick's start, which the trigger carries.
+Whatever replay cannot model is refused with a `ReplayError` rather than approximated.
 
 A session after the database's first one starts from the pre-session database, the copy of
 the store taken before the session's startup. The export names it by digest and checks that
@@ -16,7 +17,7 @@ it holds exactly the trading records the recorded database held before that star
 """
 
 import sqlite3
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from contextlib import closing
@@ -62,6 +63,8 @@ from drover.risk.config import RiskConfig
 MIN_SCHEMA_VERSION = 10
 _OPEN_STATUSES = (OrderStatus.SUBMITTED, OrderStatus.PARTIALLY_FILLED)
 _SHORTLIST_ROLE = "shortlist"
+# The triggers a tick stamps with its start; other types carry broker, bar or poll times.
+_TICK_TRIGGERS = (TriggerType.PRICE_BREAK, TriggerType.STOP_EXIT)
 
 # A record that changes trading state: the time it was written, and what identifies it.
 # A record's time and its whole content as JSON, so two records match only when every field does.
@@ -78,6 +81,7 @@ class _FrameRecords:
     screens: list[ReplayScreen] = field(default_factory=list[ReplayScreen])
     news: list[ReplayNewsTrigger] = field(default_factory=list[ReplayNewsTrigger])
     restart: bool = False
+    tick_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -214,6 +218,7 @@ def export_session(
     frames: defaultdict[datetime, _FrameRecords] = defaultdict(_FrameRecords)
 
     _add_quotes(frames, quotes, window_end)
+    _add_tick_starts(frames, store, startups, window_end)
     watchlists = [
         *(startup.revision.symbols for startup in startups if startup.first_at < window_end),
         *(screen.event.symbols for screen in kept_screens),
@@ -274,6 +279,46 @@ def _add_quotes(
                 f"receipt at {received.received_at.isoformat()}"
             )
         frames[received.received_at].quotes[quote.symbol] = quote
+
+
+def _add_tick_starts(
+    frames: Mapping[datetime, _FrameRecords],
+    store: StateStore,
+    startups: Sequence[_Startup],
+    window_end: datetime,
+) -> None:
+    """Give each tick's quote frame the start time that its recorded triggers carry.
+
+    The trigger detector and Lane 0 stamp a `PRICE_BREAK` or `STOP_EXIT` with the start of
+    the tick that found it, which precedes the receipt of the quotes that tick polled: the
+    first receipt after the trigger. A startup's first quotes come from its rebuild rather
+    than a tick, so they never take a tick start.
+
+    Raises:
+        ReplayError: the triggers before one receipt carry different tick starts.
+    """
+    tick_starts = sorted(
+        {
+            trigger.ts
+            for trigger_type in _TICK_TRIGGERS
+            for trigger, _ in store.trigger_history(trigger_type)
+        }
+    )
+    startup_receipts = {startup.first_at for startup in startups}
+    receipts = sorted(at for at, records in frames.items() if records.quotes and at < window_end)
+    for previous, receipt in pairwise(receipts):
+        if receipt in startup_receipts:
+            continue
+        starts = tick_starts[
+            bisect_right(tick_starts, previous) : bisect_right(tick_starts, receipt)
+        ]
+        if len(starts) > 1:
+            raise ReplayError(
+                f"the quotes received at {receipt.isoformat()} follow triggers stamped with "
+                f"different tick starts: {', '.join(start.isoformat() for start in starts)}"
+            )
+        if starts:
+            frames[receipt].tick_at = starts[0]
 
 
 def _add_turns(
@@ -347,6 +392,7 @@ def _add_news(
 def _replay_frame(at: datetime, records: _FrameRecords) -> ReplayFrame:
     return ReplayFrame(
         at=at,
+        tick_at=records.tick_at,
         quotes=tuple(records.quotes.values()),
         bars=tuple(
             _replayed_bar(revision, at, "startup frame") for revision in records.bars.values()
