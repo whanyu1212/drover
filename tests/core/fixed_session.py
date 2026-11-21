@@ -10,6 +10,7 @@ from qoder_agent_sdk import SdkMcpTool
 
 from drover.agent.decision import SUBMIT_PLAN
 from drover.agent.runtime import AgentRole, AgentRun
+from drover.broker.base import BrokerApiError
 from drover.broker.fake import FakeBroker
 from drover.core.ingestion import IngestionConfig, Ingestor
 from drover.core.models import Bar, BarInterval, NewsDigestItem, Quote
@@ -267,6 +268,35 @@ REARM_AT = BREAK_AT + timedelta(seconds=20)
 REBREAK_AT = BREAK_AT + timedelta(seconds=45.01)
 
 
+class DeferredFillBroker(FakeBroker):
+    """A broker whose `defer_fill` order fills only at `reveal`, rejecting its cancels until then.
+
+    Live, the broker had already filled the order when the core's cancel arrived, so the
+    cancel failed and the fill only reached the core at a later sync.
+    """
+
+    def __init__(self, clock: Clock) -> None:
+        super().__init__(cash=STARTING_CASH, clock=clock)
+        self._deferred: tuple[str, int, float] | None = None
+
+    def defer_fill(self, order_id: str, qty: int, price: float) -> None:
+        """Queue a fill the broker has made but does not report until `reveal`."""
+        self._deferred = (order_id, qty, price)
+
+    def reveal(self) -> None:
+        """Report the deferred fill now."""
+        assert self._deferred is not None
+        order_id, qty, price = self._deferred
+        self._deferred = None
+        super().fill(order_id, qty, price)
+
+    async def cancel_order(self, order_id: str) -> None:
+        if self._deferred is not None and order_id == self._deferred[0]:
+            # Mirrors moomoo, which answers a bad cancel with a generic business error.
+            raise BrokerApiError("sim_trade_cancel_order", -5, "backend business error")
+        await super().cancel_order(order_id)
+
+
 class DelayedQuotes(FakeBroker):
     """A broker whose next quote poll returns `delay` after it starts, as a live poll does."""
 
@@ -331,5 +361,43 @@ async def record_rebreak(path: Path) -> None:
             broker_event()
             broker.delay = delay
             await core.step()
+    finally:
+        store.close()
+
+
+async def record_rejected_cancel(path: Path) -> None:
+    """Record a session whose entry fills at the broker while hidden, then is cancel-rejected.
+
+    The first bar's TARGET fills the entry in full, but the broker keeps reporting it
+    SUBMITTED and rejecting its cancel until the reveal step. The second bar's TARGET
+    supersedes the first plan, so its cancel of the working order fails; the fill only
+    reaches the store at the reveal sync. The position is kept overnight.
+    """
+    clock = Clock(SESSION_OPEN - timedelta(minutes=30))
+    broker = DeferredFillBroker(clock)
+    set_price(broker, clock.now, 141.0)
+    store = StateStore(path)
+    try:
+        core = fixed_core(store, broker, clock, _keep_overnight)
+        await core.startup()
+
+        entry_at = FIRST_BAR_CLOSE + timedelta(seconds=6)
+        second_close = FIRST_BAR_CLOSE + timedelta(minutes=15)
+        revise_at = second_close + timedelta(seconds=6)
+        reveal_at = revise_at + timedelta(seconds=30)
+        for at in (SESSION_OPEN, entry_at, revise_at, reveal_at, PRE_CLOSE, SESSION_CLOSE):
+            clock.now = at
+            if at == entry_at:
+                publish_first_bar(broker, at)
+            elif at == revise_at:
+                publish_first_bar(broker, at, end=second_close)
+            elif at >= reveal_at:
+                set_price(broker, at, 142.20)
+            if at == reveal_at:
+                broker.reveal()
+            await core.step()
+            if at == entry_at:
+                [entry] = store.orders(open_only=True)
+                broker.defer_fill(entry.order_id, entry.qty, 142.20)
     finally:
         store.close()

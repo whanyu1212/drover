@@ -379,6 +379,13 @@ async def test_unused_decision_fails(session: ReplaySession) -> None:
         await run_replay(session.model_copy(update={"frames": (start, early, entry, *rest)}))
 
 
+async def test_unused_cancel_rejection_fails(session: ReplaySession) -> None:
+    """A recorded rejection the core never cancels for is a fixture error."""
+    rejected = session.model_copy(update={"rejected_cancels": ("plan-99:1",)})
+    with pytest.raises(ReplayError, match="unused recorded cancel rejection for plan-99:1"):
+        await run_replay(rejected)
+
+
 async def test_mismatched_decision_fails(session: ReplaySession) -> None:
     start, opened, entry, *rest = session.frames
     [edit] = entry.decisions
@@ -450,6 +457,8 @@ _HELD = {"symbol": SYMBOL, "qty": 100, "avg_cost": 141.0}
             r"startup frame is missing quotes for US\.AAPL",
         ),
         ({"initial_state_sha256": "abc"}, "String should match pattern"),
+        ({"rejected_cancels": ("plan-1:1", "plan-1:1")}, "rejected cancel refs must be unique"),
+        ({"rejected_cancels": ("",)}, "rejected cancel refs must be non-empty"),
     ],
 )
 def test_rejects_invalid_start(

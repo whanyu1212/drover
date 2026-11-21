@@ -28,6 +28,7 @@ from qoder_agent_sdk import SdkMcpTool
 
 from drover.agent.decision import SUBMIT_PLAN
 from drover.agent.runtime import AgentRole, AgentRun
+from drover.broker.base import BrokerApiError
 from drover.broker.fake import FakeBroker
 from drover.core import market_calendar
 from drover.core.ingestion import DEFAULT_REGIME_SYMBOLS, IngestionConfig, Ingestor
@@ -271,7 +272,8 @@ class ReplaySession(_ReplayModel):
     The core starts from an empty store, or from the pre-session database whose SHA-256 is
     `initial_state_sha256`. It runs the session's `risk_config`, or the default without one.
     `watchlist` is the watchlist at startup; a `discovery` session runs in discovery mode,
-    where recorded screens replace it.
+    where recorded screens replace it. `rejected_cancels` holds the refs of orders whose
+    cancellation the live broker rejected; the replay broker rejects every cancel of them.
     """
 
     version: Literal[1]
@@ -282,6 +284,7 @@ class ReplaySession(_ReplayModel):
     starting_positions: tuple[ReplayPosition, ...] = ()
     initial_state_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     risk_config: RiskConfig | None = None
+    rejected_cancels: tuple[str, ...] = ()
     frames: tuple[ReplayFrame, ...] = Field(min_length=2)
 
     @field_serializer("risk_config")
@@ -302,6 +305,10 @@ class ReplaySession(_ReplayModel):
         held = [position.symbol for position in self.starting_positions]
         if len(held) != len(set(held)):
             raise ValueError("starting position symbols must be unique")
+        if len(self.rejected_cancels) != len(set(self.rejected_cancels)):
+            raise ValueError("rejected cancel refs must be unique")
+        if any(not ref for ref in self.rejected_cancels):
+            raise ValueError("rejected cancel refs must be non-empty")
         if self.risk_config is not None and self.risk_config.kill_switch_path is not None:
             raise ValueError("risk_config cannot set kill_switch_path; replay never reads one")
         if any(
@@ -433,7 +440,9 @@ class ReplayBroker(FakeBroker):
 
     The account starts with `cash` and the `positions` held at the session's start. Order IDs
     skip `used_order_ids`, the orders an initial store already holds, so a new order never
-    takes over an earlier session's order record.
+    takes over an earlier session's order record. `rejected_cancels` names orders whose
+    cancellation the live broker rejected; every cancel of them fails here too, and `rejected`
+    collects the refs actually rejected.
     """
 
     def __init__(
@@ -443,9 +452,12 @@ class ReplayBroker(FakeBroker):
         *,
         positions: Sequence[ReplayPosition] = (),
         used_order_ids: Collection[str] = (),
+        rejected_cancels: Collection[str] = (),
     ) -> None:
         super().__init__(cash=cash, clock=clock)
         self._order_ids = (order_id for n in count(1) if (order_id := str(n)) not in used_order_ids)
+        self._rejected_cancels = frozenset(rejected_cancels)
+        self.rejected: set[str] = set()
         for held in positions:
             # get_positions marks the value from the latest quote.
             self._positions[held.symbol] = Position(
@@ -543,6 +555,15 @@ class ReplayBroker(FakeBroker):
         order_id = await super().place_limit_order(request)
         self.order_intents.append(request)
         return order_id
+
+    async def cancel_order(self, order_id: str) -> None:
+        order = self._orders.get(order_id)
+        ref = order.ref if order is not None else None
+        if ref is not None and ref in self._rejected_cancels:
+            self.rejected.add(ref)
+            # Mirrors moomoo, which answers a bad cancel with a generic business error.
+            raise BrokerApiError("sim_trade_cancel_order", -5, "backend business error")
+        await super().cancel_order(order_id)
 
     async def apply_fill(self, fill: ReplayFill, *, since: datetime) -> None:
         at = self._replay_clock()
@@ -943,6 +964,7 @@ async def run_replay(session: ReplaySession, *, initial_state: Path | None = Non
             clock,
             positions=session.starting_positions,
             used_order_ids={order.order_id for order in store.orders()},
+            rejected_cancels=session.rejected_cancels,
         )
 
         def build_core() -> tuple[DroverCore, Ingestor]:
@@ -1000,6 +1022,12 @@ async def run_replay(session: ReplaySession, *, initial_state: Path | None = Non
                 )
         finally:
             await work.stop()
+
+        if unused := sorted(set(session.rejected_cancels) - broker.rejected):
+            raise ReplayError(
+                f"unused recorded cancel rejection for {', '.join(unused)}: "
+                "the core never tried to cancel the order"
+            )
 
         report = store.session_report(session.session_date)
         if now >= market_session.close and report is None:
