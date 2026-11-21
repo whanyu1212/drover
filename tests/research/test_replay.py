@@ -514,7 +514,7 @@ _STARTUP_AT = datetime(2026, 11, 16, 14, tzinfo=UTC)
         (
             {"tick_at": SESSION_CLOSE - timedelta(minutes=16), "restart": True, "decisions": ()},
             4,
-            "the restart frame at .* cannot carry a tick start",
+            "the restart or screen frame at .* cannot carry a tick start",
         ),
     ],
 )

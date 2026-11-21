@@ -238,8 +238,9 @@ class ReplayFrame(_ReplayModel):
             return self
         if not self.quotes:
             raise ValueError(f"the frame at {self.at} has no quotes, so it has no tick start")
-        if self.restart:
-            raise ValueError(f"the restart frame at {self.at} cannot carry a tick start")
+        if self.restart or self.screens:
+            # Their quotes come from a core's rebuild or a screen's priming, not from a tick.
+            raise ValueError(f"the restart or screen frame at {self.at} cannot carry a tick start")
         if self.tick_at > self.at:
             raise ValueError(f"tick start {self.tick_at} is after the frame's receipt at {self.at}")
         return self
@@ -346,7 +347,8 @@ class ReplaySession(_ReplayModel):
                     f"{frame.tick_at.isoformat()}, not after the previous quote receipt at "
                     f"{previous_receipt.isoformat()}"
                 )
-            if frame.quotes:
+            # A screen primes its quotes while a tick may be in flight.
+            if frame.quotes and not frame.screens:
                 previous_receipt = frame.at
 
     def _validate_turns(self) -> None:

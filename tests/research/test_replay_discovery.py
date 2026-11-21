@@ -229,6 +229,22 @@ async def test_primed_bars_fire_nothing(discovery: Recording, replayed: Replayed
     assert replayed.pending == []
 
 
+def test_primed_quotes_take_no_tick(discovery: Recording) -> None:
+    """A tick in flight while the screen primes its quotes keeps its start for its own receipt."""
+    tick_at = SCREEN_OUTPUT - timedelta(seconds=1)
+    with closing(StateStore(discovery.path)) as store:
+        store.add_trigger(
+            PendingTrigger(type=TriggerType.PRICE_BREAK, symbol=SYMBOL, ts=tick_at, details={})
+        )
+
+    session = discovery.export()
+
+    screen_frame = _screen_frame(session)
+    tick_frame = next(frame for frame in session.frames if frame.at > screen_frame.at)
+    assert (screen_frame.tick_at, tick_frame.tick_at) == (None, tick_at)
+    assert tick_frame.quotes
+
+
 async def test_empty_screen_keeps_watchlist(tmp_path: Path, replayed: ReplayedStore) -> None:
     recording = await _record_discovery(tmp_path, screen="keep")
 
@@ -502,6 +518,12 @@ def _untracked_quote(session: ReplaySession) -> ReplaySession:
     )
 
 
+def _tick_on_screen(session: ReplaySession) -> ReplaySession:
+    return _edit_frame(
+        session, SCREEN_OUTPUT, lambda frame: frame.model_copy(update={"tick_at": frame.at})
+    )
+
+
 def _fixed_watchlist(session: ReplaySession) -> ReplaySession:
     return session.model_copy(update={"discovery": False})
 
@@ -514,6 +536,7 @@ def _fixed_watchlist(session: ReplaySession) -> ReplaySession:
         (_screen_across_restart, r"post_open screen runs from .* across the restart at"),
         (_restart_with_decision, r"restart frame at .* cannot carry agent output"),
         (_untracked_quote, r"market data has untracked symbols: US\.MSFT"),
+        (_tick_on_screen, r"restart or screen frame at .* cannot carry a tick start"),
         (_fixed_watchlist, "only a discovery-mode session can replay screens"),
     ],
 )

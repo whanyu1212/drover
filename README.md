@@ -143,8 +143,8 @@ Each turn identifies its run label and evaluated symbols, including turns withou
 submission. A frame without a quote leaves the previous quote's receipt unchanged. A forming
 bar cannot become a closed bar until a closing observation arrives. Daily bars provide context.
 A frame with quotes may also give `tick_at`, the time the live tick that polled them started:
-at or before `at`, after the previous frame with quotes, and never on the first frame or a
-restart frame.
+at or before `at`, after the previous tick's quotes, and never on the first frame, a restart
+frame or a frame that delivers a screen, whose quotes no tick polled.
 
 The fixture supplies starting cash and positions, decision turns, and explicit fill
 quantities and prices, and optionally the session's risk config. The broker fake derives

@@ -218,7 +218,7 @@ def export_session(
     frames: defaultdict[datetime, _FrameRecords] = defaultdict(_FrameRecords)
 
     _add_quotes(frames, quotes, window_end)
-    _add_tick_starts(frames, store, startups, window_end)
+    _add_tick_starts(frames, store, startups, screens, window_end)
     watchlists = [
         *(startup.revision.symbols for startup in startups if startup.first_at < window_end),
         *(screen.event.symbols for screen in kept_screens),
@@ -285,14 +285,16 @@ def _add_tick_starts(
     frames: Mapping[datetime, _FrameRecords],
     store: StateStore,
     startups: Sequence[_Startup],
+    screens: Sequence[_Screen],
     window_end: datetime,
 ) -> None:
     """Give each tick's quote frame the start time that its recorded triggers carry.
 
     The trigger detector and Lane 0 stamp a `PRICE_BREAK` or `STOP_EXIT` with the start of
     the tick that found it, which precedes the receipt of the quotes that tick polled: the
-    first receipt after the trigger. A startup's first quotes come from its rebuild rather
-    than a tick, so they never take a tick start.
+    first tick receipt after the trigger. A startup's first quotes come from its rebuild, and
+    the quotes a screen primes for the symbols it added arrive on the scheduler's side, at
+    any point of a tick, so neither receipt is a tick's.
 
     Raises:
         ReplayError: the triggers before one receipt carry different tick starts.
@@ -305,7 +307,12 @@ def _add_tick_starts(
         }
     )
     startup_receipts = {startup.first_at for startup in startups}
-    receipts = sorted(at for at, records in frames.items() if records.quotes and at < window_end)
+    primed = {screen.output_at for screen in screens if screen.added}
+    receipts = sorted(
+        at
+        for at, records in frames.items()
+        if records.quotes and at < window_end and at not in primed
+    )
     for previous, receipt in pairwise(receipts):
         if receipt in startup_receipts:
             continue
