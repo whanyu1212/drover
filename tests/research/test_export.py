@@ -830,6 +830,11 @@ def _cancel_event(store: StateStore, kind: str, detail: str, ref: str, at: datet
     )
 
 
+def _record_tick_receipt(store: StateStore, at: datetime) -> None:
+    """Record the quotes of the tick whose start stamped the cancels before `at`."""
+    store.upsert_quotes([_quote(at)], received_at=at)
+
+
 def _unknown_cancel(store: StateStore) -> None:
     _record_startup(store)
     _cancel_event(
@@ -851,6 +856,7 @@ def _cancel_both_ways(store: StateStore) -> None:
         "plan-1:1",
         SESSION_OPEN + timedelta(seconds=5),
     )
+    _record_tick_receipt(store, SESSION_OPEN + timedelta(seconds=10))
 
 
 def test_rejected_cancels_export_sorted(tmp_path: Path) -> None:
@@ -871,8 +877,38 @@ def test_rejected_cancels_export_sorted(tmp_path: Path) -> None:
                 ref,
                 SESSION_OPEN + timedelta(seconds=seconds),
             )
+        _record_tick_receipt(store, SESSION_OPEN + timedelta(seconds=10))
 
     assert _export_recording(tmp_path, record).rejected_cancels == ("plan-1:1", "plan-9:1")
+
+
+@pytest.mark.parametrize(
+    ("until_minutes", "expected"),
+    [(1, ()), (2, ("plan-1:1",)), (None, ("plan-1:1",))],
+)
+def test_rejection_follows_tick_receipt(
+    tmp_path: Path, until_minutes: int | None, expected: tuple[str, ...]
+) -> None:
+    """A cancel belongs to the tick whose quotes arrive next, not to its own stamp.
+
+    The cancel is stamped with its tick's start, exactly at the 09:31 cut, but the tick's
+    quotes arrive two seconds later, so a window ending at 09:31 leaves the tick out.
+    Without a cut, a cancel after the date's last receipt is still kept.
+    """
+    cut = SESSION_OPEN + timedelta(minutes=1)
+    path = tmp_path / "recording.db"
+    with closing(StateStore(path)) as store:
+        _record_startup(store)
+        _cancel_event(store, "CANCEL_FAILED", "broker rejected cancellation", "plan-1:1", cut)
+        if until_minutes is not None:
+            _record_tick_receipt(store, cut + timedelta(seconds=2))
+
+    until = (
+        None
+        if until_minutes is None
+        else (SESSION_OPEN + timedelta(minutes=until_minutes)).astimezone(NEW_YORK).time()
+    )
+    assert export_database(path, SESSION_DATE, until=until).rejected_cancels == expected
 
 
 @pytest.mark.parametrize(

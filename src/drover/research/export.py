@@ -259,7 +259,13 @@ def export_session(
             if risk_config is None
             else risk_config.model_copy(update={"kill_switch_path": None})
         ),
-        rejected_cancels=_rejected_cancels(store, started_at, window_end),
+        rejected_cancels=_rejected_cancels(
+            store,
+            sorted({received.received_at for received in quotes}),
+            started_at,
+            window_end,
+            day_end,
+        ),
         frames=tuple(
             _replay_frame(at, records) for at, records in sorted(frames.items()) if at < window_end
         ),
@@ -889,7 +895,11 @@ def _session_fills(
 
 
 def _rejected_cancels(
-    store: StateStore, started_at: datetime, window_end: datetime
+    store: StateStore,
+    receipts: Sequence[datetime],
+    started_at: datetime,
+    window_end: datetime,
+    day_end: datetime,
 ) -> tuple[str, ...]:
     """The refs of orders whose cancel the broker rejected in the window, sorted.
 
@@ -897,13 +907,22 @@ def _rejected_cancels(
     where every cancel of that order failed. A cancel whose outcome was unknown, or an
     order cancelled both ways, cannot be modelled that way.
 
+    A cancel made during a tick carries the tick's start, so a cancel belongs to the window
+    only when the next of the sorted quote `receipts` is inside it. A cancel made while
+    applying a Decision turn is stamped after its output frame, so this only matters at the
+    cut. Cancels after the window are not checked; without a cut, every cancel of the date is.
+
     Raises:
         ReplayError: a cancel's outcome was unknown, a rejected cancel names no ref, or a
             ref saw both a rejected and an accepted cancel.
     """
     rejected: set[str] = set()
     cancelled: set[str] = set()
-    for event in store.session_activity(started_at, window_end).events:
+    for event in store.session_activity(started_at, day_end).events:
+        tick = bisect_left(receipts, event.at)
+        next_receipt = receipts[tick] if tick < len(receipts) else day_end
+        if next_receipt >= window_end and window_end < day_end:
+            continue
         if event.kind == "CANCELLED":
             if event.ref is not None:
                 cancelled.add(event.ref)
