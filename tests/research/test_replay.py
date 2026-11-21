@@ -1,5 +1,6 @@
 """Exercise fixed-watchlist replay with a controlled, synthetic session."""
 
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -7,6 +8,8 @@ import pytest
 from pydantic import ValidationError
 
 from drover.core.models import AgentRunRecord, BarInterval, DecisionTurn, OrderSide, PlanStance
+from drover.core.store import StateStore
+from drover.research import replay
 from drover.research.replay import (
     ReplayBroker,
     ReplayDecision,
@@ -25,6 +28,40 @@ SESSION_CLOSE = datetime(2026, 11, 16, 21, tzinfo=UTC)
 def session() -> ReplaySession:
     path = Path(__file__).parent / "fixtures" / "fixed_watchlist_replay.json"
     return ReplaySession.model_validate_json(path.read_bytes())
+
+
+@pytest.fixture
+def stored_runs(monkeypatch: pytest.MonkeyPatch) -> list[AgentRunRecord]:
+    """The agent runs, oldest first, that the replay's store held when it closed."""
+    runs: list[AgentRunRecord] = []
+
+    class RecordingStore(StateStore):
+        def close(self) -> None:
+            runs.extend(reversed(self.agent_runs(limit=-1)))
+            super().close()
+
+    monkeypatch.setattr(replay, "StateStore", RecordingStore)
+    return runs
+
+
+def _revalidated(session: ReplaySession, frames: tuple[ReplayFrame, ...]) -> ReplaySession:
+    return ReplaySession.model_validate({**session.model_dump(), "frames": frames})
+
+
+def _spanning(session: ReplaySession) -> tuple[ReplaySession, ReplayFrame, ReplayFrame]:
+    """The entry turn starts at the entry frame, sees a quote frame, and delivers after it."""
+    start, opened, entry, *rest = session.frames
+    [quote] = entry.quotes
+    [decision] = entry.decisions
+    between_at = entry.at + timedelta(seconds=2)
+    between = ReplayFrame(at=between_at, quotes=(quote.model_copy(update={"ts": between_at}),))
+    output = ReplayFrame(
+        at=entry.at + timedelta(seconds=4),
+        decisions=(decision.model_copy(update={"started_at": entry.at}),),
+    )
+    started = entry.model_copy(update={"decisions": ()})
+    frames = (start, opened, started, between, output, *rest)
+    return _revalidated(session, frames), started, output
 
 
 async def test_replay_matches_across_runs(session: ReplaySession) -> None:
@@ -166,13 +203,15 @@ async def test_overnight_marks_closing_equity(session: ReplaySession) -> None:
 async def test_missing_decision_fails(session: ReplaySession) -> None:
     start, opened, entry, *rest = session.frames
     missing = entry.model_copy(update={"decisions": ()})
-    with pytest.raises(ReplayError, match="missing recorded decision for SYMBOL_EVAL"):
+    # Without the entry turn the core never places the order the next frame's fill names.
+    with pytest.raises(ReplayError, match="no earlier order with ref plan-1:1"):
         await run_replay(session.model_copy(update={"frames": (start, opened, missing, *rest)}))
 
 
 async def test_captured_timeout_skips_plans(session: ReplaySession) -> None:
     start, opened, entry, *_ = session.frames
     [proposal] = entry.decisions
+    output_at = entry.at + timedelta(seconds=30)
     recorded = AgentRunRecord(
         lane=2,
         role="decision",
@@ -181,10 +220,10 @@ async def test_captured_timeout_skips_plans(session: ReplaySession) -> None:
         accepted_count=0,
         duration_s=30.0,
         timed_out=True,
-        started_at=entry.at - timedelta(seconds=30),
+        started_at=entry.at,
         decision_turn=DecisionTurn(
             label=proposal.label,
-            available_at=entry.at,
+            available_at=output_at,
             outcome="timed_out",
             submissions=proposal.plans,
         ),
@@ -192,9 +231,10 @@ async def test_captured_timeout_skips_plans(session: ReplaySession) -> None:
     timed_out = ReplayDecision.from_run(recorded)
     assert timed_out.started_at == recorded.started_at
     with pytest.raises(ValidationError, match="unavailable"):
-        ReplayFrame(at=entry.at - timedelta(microseconds=1), decisions=(timed_out,))
-    replayed_entry = entry.model_copy(update={"decisions": (timed_out,)})
-    tape = session.model_copy(update={"frames": (start, opened, replayed_entry)})
+        ReplayFrame(at=output_at - timedelta(microseconds=1), decisions=(timed_out,))
+    started = entry.model_copy(update={"decisions": ()})
+    output = ReplayFrame(at=output_at, decisions=(timed_out,))
+    tape = _revalidated(session, (start, opened, started, output))
 
     result = await run_replay(tape)
 
@@ -202,15 +242,122 @@ async def test_captured_timeout_skips_plans(session: ReplaySession) -> None:
     assert result.plan_revisions == result.order_intents == ()
 
 
-async def test_refuses_turn_spanning_frames(session: ReplaySession) -> None:
-    """The turn started before the open frame but its output is in the entry frame."""
-    start, opened, entry, *rest = session.frames
-    [decision] = entry.decisions
-    early_start = decision.model_copy(update={"started_at": opened.at})
-    spanning = entry.model_copy(update={"decisions": (early_start,)})
+async def test_turn_spans_frames(session: ReplaySession, stored_runs: list[AgentRunRecord]) -> None:
+    spanning, started, output = _spanning(session)
 
-    with pytest.raises(ReplayError, match=r"SYMBOL_EVAL for US\.NVDA started at .* span frames"):
-        await run_replay(session.model_copy(update={"frames": (start, opened, spanning, *rest)}))
+    result = await run_replay(spanning)
+
+    entry_run = stored_runs[0]
+    assert entry_run.decision_turn is not None
+    assert (entry_run.started_at, entry_run.decision_turn.available_at) == (started.at, output.at)
+    assert result.plan_revisions[0].updated_at == output.at
+    assert result.order_intents[0].side is OrderSide.BUY
+
+
+async def test_order_waits_for_output(session: ReplaySession) -> None:
+    """Fills apply before the frame's delivery, so the entry order cannot exist yet."""
+    spanning, _, output = _spanning(session)
+    [fill] = next(frame for frame in spanning.frames if frame.fills).fills
+    frames = tuple(
+        frame.model_copy(update={"fills": (fill,)}) if frame.at == output.at else frame
+        for frame in spanning.frames
+    )
+
+    with pytest.raises(ReplayError, match=f"no earlier order with ref {fill.ref} for the fill"):
+        await run_replay(_revalidated(session, frames))
+
+
+async def test_spanning_replay_repeats(session: ReplaySession) -> None:
+    spanning, *_ = _spanning(session)
+
+    first = await run_replay(spanning)
+    second = await run_replay(spanning)
+
+    assert first.model_dump_json() == second.model_dump_json()
+
+
+async def test_stop_supersedes_inflight_turn(
+    session: ReplaySession, stored_runs: list[AgentRunRecord]
+) -> None:
+    """Lane 0 exits at the stop while the fill's turn runs; its TARGET then arrives late."""
+    start, opened, entry, fill_frame, stop_frame, *_ = session.frames
+    [target] = entry.decisions[0].plans
+    [fill_decision] = fill_frame.decisions
+    [stop_quote] = stop_frame.quotes
+    crossed_at = fill_frame.at + timedelta(seconds=5)
+    crossed = ReplayFrame(at=crossed_at, quotes=(stop_quote.model_copy(update={"ts": crossed_at}),))
+    late = fill_decision.model_copy(update={"started_at": fill_frame.at, "plans": (target,)})
+    output = ReplayFrame(at=crossed_at + timedelta(seconds=5), decisions=(late,))
+    frames = (
+        start,
+        opened,
+        entry,
+        fill_frame.model_copy(update={"decisions": ()}),
+        crossed,
+        output,
+    )
+
+    result = await run_replay(_revalidated(session, frames))
+
+    assert [(intent.side, intent.ref) for intent in result.order_intents] == [
+        (OrderSide.BUY, "plan-1:1"),
+        (OrderSide.SELL, "plan-2:1"),
+    ]
+    stop_exit = result.plan_revisions[-1]
+    assert (stop_exit.stance, stop_exit.originating_run_id) == (PlanStance.EXIT, None)
+    superseded = stored_runs[-1]
+    assert (superseded.started_at, superseded.accepted_count) == (fill_frame.at, 0)
+    assert f"{SYMBOL}: superseded by Lane 0 update during agent run" in superseded.rejected_errors
+
+
+async def test_start_without_work_fails(session: ReplaySession) -> None:
+    start, opened, entry, *rest = session.frames
+    idle = ReplayFrame(at=opened.at + timedelta(minutes=1))
+    [decision] = entry.decisions
+    early = decision.model_copy(update={"started_at": idle.at})
+    frames = (start, opened, idle, entry.model_copy(update={"decisions": (early,)}), *rest)
+
+    with pytest.raises(
+        ReplayError, match=r"SYMBOL_EVAL for US\.NVDA at .*: the core had no work for the"
+    ):
+        await run_replay(_revalidated(session, frames))
+
+
+def _unframed_start(frames: tuple[ReplayFrame, ...]) -> tuple[ReplayFrame, ...]:
+    start, opened, entry, *rest = frames
+    [decision] = entry.decisions
+    early = decision.model_copy(update={"started_at": entry.at - timedelta(seconds=1)})
+    return (start, opened, entry.model_copy(update={"decisions": (early,)}), *rest)
+
+
+def _overlapping_turns(frames: tuple[ReplayFrame, ...]) -> tuple[ReplayFrame, ...]:
+    """The fill's turn starts at the open, before the entry turn delivers."""
+    start, opened, entry, fill_frame, *rest = frames
+    [decision] = fill_frame.decisions
+    overlapping = decision.model_copy(update={"started_at": opened.at})
+    return (
+        start,
+        opened,
+        entry,
+        fill_frame.model_copy(update={"decisions": (overlapping,)}),
+        *rest,
+    )
+
+
+@pytest.mark.parametrize(
+    ("edit", "message"),
+    [
+        (_unframed_start, r"SYMBOL_EVAL for US\.NVDA starts at .*, which has no frame"),
+        (_overlapping_turns, "recorded turns must not overlap"),
+    ],
+)
+def test_rejects_unreplayable_turns(
+    session: ReplaySession,
+    edit: Callable[[tuple[ReplayFrame, ...]], tuple[ReplayFrame, ...]],
+    message: str,
+) -> None:
+    with pytest.raises(ValidationError, match=message):
+        _revalidated(session, edit(session.frames))
 
 
 def test_rejects_start_after_output() -> None:

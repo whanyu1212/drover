@@ -173,15 +173,17 @@ A session can be exported when the database is schema v10 or later and holds, fo
 - an account observation from that startup, with no positions;
 - quotes for every watchlist symbol in the first poll, and only 15-minute and daily bars;
 - orders placed by that session's core, each with its fills recorded;
-- only Decision turns that returned or timed out and finished processing, each starting
-  and ending between the same two frames.
+- only Decision turns that returned or timed out and finished processing, one at a time:
+  no turn starts before the previous one delivered its output.
+
+Replay starts each turn at a frame at its recorded start time and delivers its output at
+the frame of its recorded output time. Frames that arrive while a turn runs reach the core
+as they did live, so a stop can still supersede the turn's late output.
 
 Anything else stops the export with an error that names the record. That covers a core
 running across midnight, a restart, discovery mode and watchlist changes, open positions or
 orders carried into the session, orders first seen through a broker sync, unmapped order
-statuses, failed or interrupted turns, and turns that span frames. A live core takes
-quotes every few seconds while a turn runs, so its turns usually span frames and such a
-session is refused until replay supports them. Plans, risk state and pending triggers
+statuses, and failed or interrupted turns. Plans, risk state and pending triggers
 left by an earlier session are not checked. A replay starts from an empty store, so order
 references only match for a database whose first plans belong to the exported session.
 

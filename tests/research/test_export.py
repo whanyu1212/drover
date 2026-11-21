@@ -242,21 +242,45 @@ def test_turn_within_one_interval_exports(tmp_path: Path) -> None:
     )
 
 
-def test_refuses_turn_spanning_frames(tmp_path: Path) -> None:
+def test_spanning_turn_exports(tmp_path: Path) -> None:
     """Quotes arrive between the turn's start and its output."""
+    started_at = SESSION_OPEN + timedelta(seconds=5)
     between = SESSION_OPEN + timedelta(seconds=10)
+    available_at = SESSION_OPEN + timedelta(seconds=20)
 
     def record(store: StateStore) -> None:
         _record_startup(store)
         store.upsert_quotes([_quote(between)], received_at=between)
-        _record_turn(
-            store,
-            started_at=SESSION_OPEN + timedelta(seconds=5),
-            available_at=SESSION_OPEN + timedelta(seconds=20),
-        )
+        _record_turn(store, started_at=started_at, available_at=available_at)
 
-    with pytest.raises(ReplayError, match="turns that span frames are not supported"):
-        _export_recording(tmp_path, record)
+    *_, start, quoted, output = _export_recording(tmp_path, record).frames
+
+    assert start == ReplayFrame(at=started_at)
+    assert (quoted.at, quoted.quotes) == (between, (_quote(between),))
+    [decision] = output.decisions
+    assert (output.at, decision.started_at) == (available_at, started_at)
+
+
+async def test_spanning_session_replays(tmp_path: Path) -> None:
+    """Each recorded turn delivers three seconds after the frame it starts at."""
+    path = tmp_path / "paper.db"
+    await record_session(path, turn_duration=timedelta(seconds=3))
+
+    session = export_database(path, SESSION_DATE)
+    result = await run_replay(session)
+
+    with closing(StateStore(path, read_only=True)) as store:
+        recorded = store.session_activity(STARTED, SESSION_CLOSE + timedelta(microseconds=1))
+    frame_times = {frame.at for frame in session.frames}
+    decisions = [(frame.at, decision) for frame in session.frames for decision in frame.decisions]
+    assert len(decisions) == 5
+    for at, decision in decisions:
+        assert decision.started_at is not None
+        assert decision.started_at in frame_times
+        assert at - decision.started_at == timedelta(seconds=3)
+    assert len(recorded.plan_revisions) == 2
+    assert result.plan_revisions == recorded.plan_revisions
+    assert result.fills == recorded.fills
 
 
 def test_startup_frame_keeps_earlier_bars(tmp_path: Path) -> None:

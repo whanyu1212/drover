@@ -9,7 +9,7 @@ from httpx import ASGITransport, AsyncClient
 
 from drover.broker.base import OrderOutcomeUnknownError
 from drover.broker.fake import FakeBroker
-from drover.core.models import BarInterval, OrderRequest, OrderSide, OrderStatus
+from drover.core.models import BarInterval, OrderRequest, OrderSide, OrderStatus, TriggerType
 from drover.core.store import StateStore
 from drover.dashboard import app as dashboard_app
 from drover.dashboard.models import TerminalSnapshot
@@ -211,6 +211,35 @@ async def test_recorded_decision_replays(tmp_path: Path) -> None:
         expected_order.limit_price,
         expected_order.ref,
     )
+
+
+async def test_tick_leaves_agent_work(tmp_path: Path) -> None:
+    """A tick detects the first bar's trigger; only a step runs the agent on it."""
+    clock = Clock(SESSION_OPEN)
+    broker = FakeBroker(cash=STARTING_CASH, clock=clock)
+    set_price(broker, clock.now, 141)
+    store = StateStore(tmp_path / "tick.db")
+    try:
+        core = fixed_core(store, broker, clock, decision)
+        await core.startup()
+        clock.now = FIRST_BAR_CLOSE + timedelta(seconds=6)
+        publish_first_bar(broker, clock.now)
+
+        await core.tick()
+
+        quote = store.quote(SYMBOL)
+        assert quote is not None and quote.ts == clock.now
+        assert TriggerType.BAR_CLOSE in {trigger.type for trigger in store.pending_triggers()}
+        assert store.agent_runs() == store.orders() == []
+
+        await core.step()
+
+        [run] = store.agent_runs()
+        [entry] = store.orders(open_only=True)
+        assert (run.started_at, entry.side) == (clock.now, OrderSide.BUY)
+        assert store.pending_triggers() == []
+    finally:
+        store.close()
 
 
 async def test_restart_reconciles_unacknowledged_order(tmp_path: Path) -> None:

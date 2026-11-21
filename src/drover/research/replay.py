@@ -1,8 +1,10 @@
 """Replay one fixed-watchlist session from a versioned, point-in-time fixture."""
 
+import asyncio
 from collections import defaultdict, deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Coroutine, Sequence
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from itertools import pairwise
 from math import isfinite
@@ -110,7 +112,7 @@ class ReplayDecision(_ReplayModel):
 
 
 class ReplayFrame(_ReplayModel):
-    """One core step. Market inputs and fills become available at this receipt time."""
+    """One core tick. Market inputs and fills become available at this receipt time."""
 
     at: AwareDatetime
     quotes: tuple[Quote, ...] = ()
@@ -164,6 +166,7 @@ class ReplaySession(_ReplayModel):
             raise ValueError("frame receipt times must be strictly increasing")
         if self.frames[0].fills or self.frames[0].decisions:
             raise ValueError("the startup frame can only contain market data")
+        self._validate_turns()
         missing = set(self.watchlist) - {quote.symbol for quote in self.frames[0].quotes}
         if missing:
             raise ValueError(f"startup frame is missing quotes for {', '.join(sorted(missing))}")
@@ -173,26 +176,52 @@ class ReplaySession(_ReplayModel):
             raise ValueError(f"market data has untracked symbols: {', '.join(sorted(untracked))}")
         return self
 
-
-def require_single_frame_turns(frames: Sequence[ReplayFrame]) -> None:
-    """Refuse a recorded turn that began at or before the frame preceding its output.
-
-    Replay runs a whole turn inside the core step of its output frame. A turn that was
-    already running when an earlier frame arrived would be replayed as if it started later,
-    with inputs the recorded turn never saw.
-
-    Raises:
-        ReplayError: a turn's start and output fall in different frame intervals.
-    """
-    for previous, frame in pairwise(frames):
-        for decision in frame.decisions:
-            if decision.started_at is not None and decision.started_at <= previous.at:
-                raise ReplayError(
-                    f"decision {decision.label} for {', '.join(decision.symbols)} started at "
-                    f"{decision.started_at.isoformat()}, at or before the frame at "
-                    f"{previous.at.isoformat()}, but its output enters the frame at "
-                    f"{frame.at.isoformat()}; turns that span frames are not supported"
+    def _validate_turns(self) -> None:
+        """Each turn starts at a frame after startup, and turns run one at a time, in order."""
+        startup_at = self.frames[0].at
+        frame_times = {frame.at for frame in self.frames}
+        previous: _Turn | None = None
+        for turn in _recorded_turns(self.frames):
+            name = f"decision {turn.describe()}"
+            if turn.start_at not in frame_times:
+                raise ValueError(
+                    f"{name} starts at {turn.start_at.isoformat()}, which has no frame"
                 )
+            if turn.start_at == startup_at:
+                raise ValueError(f"{name} cannot start in the startup frame")
+            if turn.start_at > turn.output_at:
+                raise ValueError(
+                    f"{name} starts at {turn.start_at.isoformat()}, after the frame at "
+                    f"{turn.output_at.isoformat()} that carries its output"
+                )
+            if previous is not None and turn.start_at < previous.output_at:
+                raise ValueError(
+                    f"{name} starts at {turn.start_at.isoformat()}, before the previous turn "
+                    f"{previous.decision.label} delivers at {previous.output_at.isoformat()}; "
+                    "recorded turns must not overlap"
+                )
+            previous = turn
+
+
+@dataclass(frozen=True)
+class _Turn:
+    """A recorded turn, between the frame it starts at and the frame that carries its output."""
+
+    decision: ReplayDecision
+    start_at: datetime
+    output_at: datetime
+
+    def describe(self) -> str:
+        return f"{self.decision.label} for {', '.join(self.decision.symbols)}"
+
+
+def _recorded_turns(frames: Sequence[ReplayFrame]) -> deque[_Turn]:
+    """Turns in recorded order. A turn without a start time starts at its output frame."""
+    return deque(
+        _Turn(decision=decision, start_at=decision.started_at or frame.at, output_at=frame.at)
+        for frame in frames
+        for decision in frame.decisions
+    )
 
 
 class ReplayResult(_ReplayModel):
@@ -306,9 +335,23 @@ class ReplayBroker(FakeBroker):
 
 
 class _RecordedDecisions:
+    """The decision runner, served from one worker task that the replay starts and releases.
+
+    Live, a single agent worker runs one turn at a time while ticks continue. Here the worker
+    task enters the runner at a recorded start frame and waits there until the frame that
+    carries the turn's output releases it, so the harness and the worker never run at once.
+    """
+
     def __init__(self) -> None:
-        self.pending: deque[ReplayDecision] = deque()
-        self.failure: ReplayError | None = None
+        self._failure: ReplayError | None = None
+        self._turn: _Turn | None = None
+        self._worker: asyncio.Task[bool] | None = None
+        self._entered = asyncio.Event()
+        self._release = asyncio.Event()
+
+    @property
+    def in_flight(self) -> _Turn | None:
+        return self._turn
 
     async def __call__(
         self, role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]
@@ -316,24 +359,30 @@ class _RecordedDecisions:
         run_line = prompt.partition("\n")[0]
         label = run_line.removeprefix("Run: ").partition(" at ")[0]
         try:
-            return await self._submit(role, label, tools)
+            decision = self._enter(label)
+            await self._release.wait()
+            return await self._submit(role, decision, tools)
         except ReplayError as err:
-            # The scheduler contains runner errors. Check the failure after the deterministic step.
-            if self.failure is None:
-                self.failure = err
+            # The scheduler contains runner errors. The harness surfaces this one after the call.
+            if self._failure is None:
+                self._failure = err
             return AgentRun(timed_out=True)
+
+    def _enter(self, label: str) -> ReplayDecision:
+        self._entered.set()
+        if self._turn is None:
+            raise ReplayError(f"missing recorded decision for {label}")
+        decision = self._turn.decision
+        if decision.label != label:
+            raise ReplayError(f"expected decision {decision.label}, core requested {label}")
+        return decision
 
     async def _submit(
         self,
         role: AgentRole,
-        label: str,
+        decision: ReplayDecision,
         tools: Sequence[SdkMcpTool[Any]],
     ) -> AgentRun:
-        if not self.pending:
-            raise ReplayError(f"missing recorded decision for {label}")
-        decision = self.pending[0]
-        if decision.label != label:
-            raise ReplayError(f"expected decision {decision.label}, core requested {label}")
         submit = next(tool for tool in tools if tool.name == SUBMIT_PLAN)
         for plan in decision.plans:
             args = plan.model_dump(mode="json")
@@ -342,28 +391,103 @@ class _RecordedDecisions:
             response = await submit.handler(args)
             if response.get("is_error"):
                 raise ReplayError(f"recorded submission rejected by tool for {plan.symbol}")
-        self.pending.popleft()
         return AgentRun(credits=decision.credits, timed_out=decision.timed_out)
 
-    def check_frame(self, frame: ReplayFrame, store: StateStore) -> None:
-        if self.failure is not None:
-            raise ReplayError(f"decision mismatch at {frame.at}: {self.failure}") from self.failure
-        if self.pending:
-            raise ReplayError(f"unused recorded decision {self.pending[0].label} at {frame.at}")
-        if not frame.decisions:
+    async def start(
+        self, turn: _Turn, step_once: Callable[[], Coroutine[Any, Any, bool]], at: datetime
+    ) -> None:
+        """Run scheduler steps until one enters the runner for `turn`, and hold it there.
+
+        Raises:
+            ReplayError: the core had no agent work for the turn, or requested another one.
+        """
+        self._turn = turn
+        while True:
+            self._entered.clear()
+            self._release.clear()
+            worker = asyncio.create_task(step_once())
+            self._worker = worker
+            entered = asyncio.create_task(self._entered.wait())
+            try:
+                await asyncio.wait((worker, entered), return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                entered.cancel()
+            if self._entered.is_set():
+                break
+            self._worker = None
+            # A step that returns True without entering the runner did deterministic work only.
+            if not worker.result():
+                self._turn = None
+                raise ReplayError(
+                    f"unused recorded decision {turn.describe()} at {at.isoformat()}: the core "
+                    "had no work for the recorded turn"
+                )
+        if self._failure is not None:
+            await self._finish()
+            self._raise_failure(at)
+
+    async def deliver(self, at: datetime) -> None:
+        """Release the turn in flight and wait until the core has applied its proposals."""
+        self._release.set()
+        await self._finish()
+        self._raise_failure(at)
+
+    async def _finish(self) -> None:
+        worker = self._worker
+        assert worker is not None  # Only a started turn finishes.
+        try:
+            await worker
+        finally:
+            self._worker = None
+            self._turn = None
+
+    def _raise_failure(self, at: datetime) -> None:
+        if self._failure is not None:
+            raise ReplayError(f"decision mismatch at {at}: {self._failure}") from self._failure
+
+    async def stop(self) -> None:
+        """Cancel a worker left in flight by an error, and wait for it to unwind."""
+        worker, self._worker = self._worker, None
+        self._turn = None
+        if worker is None or worker.done():
             return
-        runs = list(reversed(store.agent_runs(limit=len(frame.decisions))))
-        expected = [decision.symbols for decision in frame.decisions]
-        observed = [run.symbols for run in runs if run.started_at == frame.at]
-        if observed != expected:
-            raise ReplayError(
-                f"decision symbols at {frame.at}: expected {expected}, core evaluated {observed}"
-            )
+        worker.cancel()
+        await asyncio.wait((worker,))
+
+
+def _check_evaluated(turn: _Turn, store: StateStore, at: datetime) -> None:
+    """The core's newest run is the delivered turn, started at its recorded frame."""
+    expected = [turn.decision.symbols]
+    observed = [run.symbols for run in store.agent_runs(limit=1) if run.started_at == turn.start_at]
+    if observed != expected:
+        raise ReplayError(
+            f"decision symbols at {at}: expected {expected}, core evaluated {observed}"
+        )
+
+
+async def _run_due_turns(
+    decisions: _RecordedDecisions,
+    turns: deque[_Turn],
+    core: DroverCore,
+    store: StateStore,
+    at: datetime,
+) -> None:
+    """Deliver the turn whose output is due at `at`, and start the turns recorded to start."""
+    while True:
+        in_flight = decisions.in_flight
+        if in_flight is not None:
+            if in_flight.output_at != at:
+                return
+            await decisions.deliver(at)
+            _check_evaluated(in_flight, store, at)
+        elif turns and turns[0].start_at == at:
+            await decisions.start(turns.popleft(), core.scheduler.step_once, at)
+        else:
+            return
 
 
 async def run_replay(session: ReplaySession) -> ReplayResult:
     """Drive the real core offline with a fresh SQLite store and a virtual clock."""
-    require_single_frame_turns(session.frames)
     market_session = market_calendar.session_for(session.session_date)
     assert market_session is not None  # ReplaySession validates the exchange date.
     initial = session.frames[0]
@@ -374,6 +498,7 @@ async def run_replay(session: ReplaySession) -> ReplayResult:
 
     broker = ReplayBroker(session.starting_cash, clock)
     decisions = _RecordedDecisions()
+    turns = _recorded_turns(session.frames)
     with closing(StateStore(Path(":memory:"))) as store:
         ingestor = Ingestor(
             broker,
@@ -391,16 +516,24 @@ async def run_replay(session: ReplaySession) -> ReplayResult:
         )
         broker.apply_market_data(initial)
         await core.startup()
-        for frame in session.frames[1:]:
-            now = frame.at
-            broker.apply_market_data(frame)
-            for fill in frame.fills:
-                await broker.apply_fill(fill, since=initial.at)
-            if frame.bars:
-                await ingestor.receive_bars(frame.bars, at=now)
-            decisions.pending.extend(frame.decisions)
-            await core.step()
-            decisions.check_frame(frame, store)
+        try:
+            for frame in session.frames[1:]:
+                now = frame.at
+                broker.apply_market_data(frame)
+                for fill in frame.fills:
+                    await broker.apply_fill(fill, since=initial.at)
+                if frame.bars:
+                    await ingestor.receive_bars(frame.bars, at=now)
+                # Agent work runs only at recorded starts; other frames tick under a turn in flight.
+                await core.tick()
+                await _run_due_turns(decisions, turns, core, store, now)
+            if (unfinished := decisions.in_flight or (turns[0] if turns else None)) is not None:
+                raise ReplayError(
+                    f"recorded decision {unfinished.describe()} starting at "
+                    f"{unfinished.start_at.isoformat()} was never started or delivered"
+                )
+        finally:
+            await decisions.stop()
 
         report = store.session_report(session.session_date)
         if now >= market_session.close and report is None:
