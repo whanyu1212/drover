@@ -118,18 +118,28 @@ async def decision(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]
     return AgentRun(num_turns=1, credits=0.04)
 
 
-async def record_session(path: Path, *, until: datetime = SESSION_CLOSE) -> None:
+async def record_session(
+    path: Path, *, until: datetime = SESSION_CLOSE, turn_duration: timedelta = timedelta()
+) -> None:
     """Run the whole session against a new store at `path`, stopping after the step at `until`.
 
     The core enters on the first bar, is partially filled, exits at its stop before the
-    pre-close review and is flat at the close.
+    pre-close review and is flat at the close. Each Decision turn delivers its output
+    `turn_duration` after it starts.
     """
     clock = Clock(SESSION_OPEN - timedelta(minutes=30))
     broker = FakeBroker(cash=STARTING_CASH, clock=clock)
     set_price(broker, clock.now, 141.0)
     store = StateStore(path)
+
+    async def timed_decision(
+        role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]
+    ) -> AgentRun:
+        clock.now += turn_duration
+        return await decision(role, prompt, tools)
+
     try:
-        core = fixed_core(store, broker, clock, decision)
+        core = fixed_core(store, broker, clock, timed_decision)
         await core.startup()
 
         entry_at = FIRST_BAR_CLOSE + timedelta(seconds=6)

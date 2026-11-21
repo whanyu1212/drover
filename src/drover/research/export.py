@@ -1,10 +1,12 @@
 """Export one recorded fixed-watchlist session from a state database as a replay input.
 
 Every record enters the frame at its own receipt or availability time, never a broker time.
-The one exception delays records: everything the core received while starting, up to its first
-quotes, enters the startup frame at the time of those quotes, with the latest revision of each
-bar an earlier session left in the store. Whatever replay cannot model is
-refused with a `ReplayError` rather than approximated.
+A Decision turn enters the frame of its output, and its start time gets a frame too, empty
+if nothing else arrived then, where replay starts the turn. The one exception delays
+records: everything the core received while starting, up to its first quotes, enters the
+startup frame at the time of those quotes, with the latest revision of each bar an earlier
+session left in the store. Whatever replay cannot model is refused with a `ReplayError`
+rather than approximated.
 """
 
 import sqlite3
@@ -32,7 +34,6 @@ from drover.research.replay import (
     ReplayFill,
     ReplayFrame,
     ReplaySession,
-    require_single_frame_turns,
 )
 
 # Account history arrived in v9 and structured Decision turns in v10.
@@ -131,6 +132,8 @@ def export_session(store: StateStore, session_date: date) -> ReplaySession:
         decision = ReplayDecision.from_run(run)
         assert decision.available_at is not None  # Only interrupted turns have none.
         frames[frame_at(decision.available_at)].decisions.append(decision)
+        # Replay starts the turn at the frame of its start, which may carry no records.
+        frames.setdefault(frame_at(run.started_at), _FrameRecords())
 
     replay_frames = tuple(
         ReplayFrame(
@@ -142,7 +145,6 @@ def export_session(store: StateStore, session_date: date) -> ReplaySession:
         )
         for at, records in sorted(frames.items())
     )
-    require_single_frame_turns(replay_frames)
     return ReplaySession(
         version=1,
         session_date=session_date,

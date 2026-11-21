@@ -1351,6 +1351,12 @@ class DroverCore:
 
     async def step(self) -> None:
         """Execute one deterministic poll -> Lane 0 -> triggers -> session -> scheduler cycle."""
+        await self.tick()
+        while await self._scheduler.step_once():
+            pass
+
+    async def tick(self) -> None:
+        """Execute one poll -> Lane 0 -> triggers -> news -> session cycle, without agent work."""
         now = self._clock()
         update = await self._ingestor.tick()
         if update.any_data or update.poll_failed:
@@ -1358,8 +1364,6 @@ class DroverCore:
             if self._news_wake.is_set():
                 await self._process_news()
         await self._advance_session(now)
-        while await self._scheduler.step_once():
-            pass
 
     async def run(self, stop: asyncio.Event) -> None:
         try:
