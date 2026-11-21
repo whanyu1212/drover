@@ -23,6 +23,7 @@ from tests.core.fixed_session import (
     SYMBOL,
     Clock,
     PaperAccount,
+    ZeroRowBroker,
     paper_account,
 )
 
@@ -108,9 +109,7 @@ def _runner(clock: Clock, screen: ScreenOutcome, screen_at: datetime) -> Decisio
     return run
 
 
-def _discovery_core(
-    store: StateStore, account: PaperAccount, screen: ScreenOutcome, shift: timedelta
-) -> DroverCore:
+def _discovery_core(store: StateStore, account: PaperAccount, runner: DecisionRunner) -> DroverCore:
     return DroverCore.build(
         store=store,
         broker=account.broker,
@@ -122,7 +121,7 @@ def _discovery_core(
             clock=account.clock,
             regime_symbols=("US.SPY",),
         ),
-        decision_runner=_runner(account.clock, screen, SCREEN_AT + shift),
+        decision_runner=runner,
         clock=account.clock,
         enable_discovery=True,
         screener_config=ScreenerConfig(min_watchlist_size=1, max_watchlist_size=3),
@@ -150,6 +149,7 @@ async def record_discovery_session(
     account = account or paper_account()
     clock, broker = account.clock, account.broker
     traded = ADDED if screen == "replace" else SYMBOL
+    runner = _runner(clock, screen, SCREEN_AT + shift)
     prices = {SYMBOL: 141.0, ADDED: 141.0}
     bars: dict[str, list[Bar]] = {SYMBOL: [], ADDED: []}
 
@@ -222,7 +222,7 @@ async def record_discovery_session(
     publish()
     store = StateStore(path)
     try:
-        core = _discovery_core(store, account, screen, shift)
+        core = _discovery_core(store, account, runner)
         await core.startup()
         for at, broker_event in steps:
             clock.now = at + shift
@@ -233,9 +233,128 @@ async def record_discovery_session(
                 clock.now = RESTART_AT + shift
                 publish()
                 store = StateStore(path)
-                core = _discovery_core(store, account, screen, shift)
+                core = _discovery_core(store, account, runner)
                 await core.startup()
                 continue
+            await core.step()
+    finally:
+        store.close()
+
+
+# Sorts after US.NVDA, so US.NVDA's turn runs first when both bars close on one tick.
+PICK = "US.TSLA"
+STOP_AT = SESSION_OPEN + timedelta(minutes=28)  # 09:58 ET, before the post-open screen
+FLAT_BAR_CLOSE = SESSION_OPEN + timedelta(minutes=45)
+
+
+def _flat_runner(clock: Clock) -> DecisionRunner:
+    """Enter US.NVDA on its first bar, exit it at its stop, and keep it flat after the screen."""
+
+    async def run(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]) -> AgentRun:
+        if role.name == "shortlist":
+            clock.now += SHORTLIST_DURATION
+            submit = next(tool for tool in tools if tool.name == SUBMIT_WATCHLIST)
+            entry = {
+                "symbol": PICK,
+                "thesis": "Post-open leader.",
+                "watch_levels": [150.0],
+                "screen_score": 0.9,
+            }
+            await submit.handler({"entries": [entry], "summary": "One pick."})
+            return AgentRun(num_turns=1, credits=0.05)
+        if "STOP_EXIT" in prompt:
+            stance = "EXIT"
+        elif "BAR_CLOSE" in prompt:
+            stance = "KEEP" if clock.now > SCREEN_AT else "TARGET"
+        else:
+            return AgentRun(num_turns=1, credits=0.04)
+        symbol = PICK if f"=== {PICK} ===" in prompt else SYMBOL
+        submit = next(tool for tool in tools if tool.name == SUBMIT_PLAN)
+        await submit.handler(_proposal(symbol, stance))
+        return AgentRun(num_turns=1, credits=0.04)
+
+    return run
+
+
+async def record_closed_drop(path: Path) -> None:
+    """Record a discovery session whose screen drops US.NVDA after its position closed.
+
+    US.NVDA is entered on its first bar close and exits at its stop before the post-open
+    screen, which replaces the watchlist with US.TSLA. The broker keeps the closed position as
+    a zero row, as moomoo does, so US.NVDA stays tradable and its next bar close starts a
+    Decision turn whose KEEP plan is accepted.
+    """
+    clock = Clock(STARTED)
+    broker = ZeroRowBroker(clock)
+    account = PaperAccount(clock, broker)
+    prices = {SYMBOL: 141.0, PICK: 141.0}
+    bars: dict[str, list[Bar]] = {SYMBOL: [], PICK: []}
+
+    def publish(**update: float) -> None:
+        prices.update({f"US.{name}": price for name, price in update.items()})
+        for symbol, last in prices.items():
+            broker.set_quote(
+                Quote(
+                    symbol=symbol,
+                    last_price=last,
+                    prev_close=141,
+                    open=141,
+                    high=max(141, last),
+                    low=min(141, last),
+                    volume=100_000,
+                    ts=clock.now,
+                )
+            )
+
+    def add_bar(symbol: str, end: datetime, close: float) -> None:
+        bars[symbol].append(_bar(symbol, end, close))
+        broker.set_bars(symbol, BarInterval.M15, bars[symbol])
+
+    def first_bar() -> None:
+        publish(NVDA=142.20)
+        add_bar(SYMBOL, FIRST_BAR_CLOSE, 142.20)
+
+    def screen_universe() -> None:
+        publish()
+        listed = ScreenedStock(
+            symbol=PICK,
+            name="Tesla",
+            last_price=141,
+            market_cap=100e9,
+            change_1d_pct=2.0,
+            turnover_1d=1e9,
+            avg_turnover_20d=500e6,
+        )
+        broker.set_screened_stocks([listed])
+
+    def flat_bar() -> None:
+        publish(NVDA=142.20, TSLA=142.20)
+        add_bar(SYMBOL, FLAT_BAR_CLOSE, 142.20)
+        add_bar(PICK, FLAT_BAR_CLOSE, 142.20)
+
+    def fill_open_orders() -> None:
+        publish()
+        for order in store.orders(open_only=True):
+            assert order.limit_price is not None  # The core places limit orders only.
+            broker.fill(order.order_id, order.qty - order.filled_qty, order.limit_price)
+
+    steps: list[tuple[datetime, Callable[[], None]]] = [
+        (FIRST_BAR_CLOSE + timedelta(seconds=6), first_bar),
+        (FIRST_BAR_CLOSE + timedelta(seconds=11), fill_open_orders),
+        (STOP_AT, lambda: publish(NVDA=139.50)),
+        (STOP_AT + timedelta(seconds=5), fill_open_orders),
+        (SCREEN_AT, screen_universe),
+        (FLAT_BAR_CLOSE + timedelta(seconds=6), flat_bar),
+        (SESSION_CLOSE, publish),
+    ]
+    publish()
+    store = StateStore(path)
+    try:
+        core = _discovery_core(store, account, _flat_runner(clock))
+        await core.startup()
+        for at, broker_event in steps:
+            clock.now = at
+            broker_event()
             await core.step()
     finally:
         store.close()

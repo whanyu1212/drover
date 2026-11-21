@@ -13,7 +13,7 @@ from drover.agent.runtime import AgentRole, AgentRun
 from drover.broker.base import BrokerApiError
 from drover.broker.fake import FakeBroker
 from drover.core.ingestion import IngestionConfig, Ingestor
-from drover.core.models import Bar, BarInterval, NewsDigestItem, Quote
+from drover.core.models import Bar, BarInterval, NewsDigestItem, Position, Quote
 from drover.core.scheduler import DecisionRunner, DroverCore
 from drover.core.store import StateStore
 from drover.risk.config import DEFAULT_RISK_CONFIG, RiskConfig
@@ -295,6 +295,27 @@ class DeferredFillBroker(FakeBroker):
             # Mirrors moomoo, which answers a bad cancel with a generic business error.
             raise BrokerApiError("sim_trade_cancel_order", -5, "backend business error")
         await super().cancel_order(order_id)
+
+
+class ZeroRowBroker(FakeBroker):
+    """A broker that, like moomoo, keeps reporting a closed position as a zero row that day."""
+
+    def __init__(self, clock: Clock) -> None:
+        super().__init__(cash=STARTING_CASH, clock=clock)
+        self._closed: set[str] = set()
+
+    def fill(self, order_id: str, qty: int, price: float) -> None:
+        held = set(self._positions)
+        super().fill(order_id, qty, price)
+        self._closed |= held - set(self._positions)
+
+    async def get_positions(self) -> list[Position]:
+        held = await super().get_positions()
+        flat = sorted(self._closed - {position.symbol for position in held})
+        return [
+            *held,
+            *(Position(symbol=symbol, qty=0, avg_cost=0.0, market_value=0.0) for symbol in flat),
+        ]
 
 
 class DelayedQuotes(FakeBroker):

@@ -442,7 +442,8 @@ class ReplayBroker(FakeBroker):
     skip `used_order_ids`, the orders an initial store already holds, so a new order never
     takes over an earlier session's order record. `rejected_cancels` names orders whose
     cancellation the live broker rejected; every cancel of them fails here too, and `rejected`
-    collects the refs actually rejected.
+    collects the refs actually rejected. A position a replayed fill closes stays in
+    `get_positions` as a zero row for the rest of the replay, as moomoo reports it that day.
     """
 
     def __init__(
@@ -458,6 +459,7 @@ class ReplayBroker(FakeBroker):
         self._order_ids = (order_id for n in count(1) if (order_id := str(n)) not in used_order_ids)
         self._rejected_cancels = frozenset(rejected_cancels)
         self.rejected: set[str] = set()
+        self._closed: set[str] = set()
         for held in positions:
             # get_positions marks the value from the latest quote.
             self._positions[held.symbol] = Position(
@@ -535,7 +537,7 @@ class ReplayBroker(FakeBroker):
 
     async def get_positions(self) -> list[Position]:
         # Mark to the latest observation without serving it as a fresh quote receipt.
-        return [
+        held = [
             position.model_copy(
                 update={
                     "market_value": position.qty * self._latest_quotes[position.symbol].last_price
@@ -543,6 +545,13 @@ class ReplayBroker(FakeBroker):
             )
             for position in await super().get_positions()
         ]
+        held_symbols = {position.symbol for position in held}
+        flat = (
+            Position(symbol=symbol, qty=0, avg_cost=0.0, market_value=0.0)
+            for symbol in sorted(self._closed)
+            if symbol not in held_symbols
+        )
+        return [*held, *flat]
 
     async def get_cash(self) -> CashBalance:
         balance = await super().get_cash()
@@ -576,10 +585,16 @@ class ReplayBroker(FakeBroker):
             order.side is OrderSide.SELL and fill.price < limit
         ):
             raise ReplayError(f"fill for {fill.ref} is outside its limit at {at}")
+        was_held = await self._holds(order.symbol)
         try:
             self.fill(order.order_id, fill.qty, fill.price)
         except ValueError as err:
             raise ReplayError(f"cannot apply fill for {fill.ref} at {at}: {err}") from err
+        if was_held and not await self._holds(order.symbol):
+            self._closed.add(order.symbol)
+
+    async def _holds(self, symbol: str) -> bool:
+        return any(position.symbol == symbol for position in await super().get_positions())
 
 
 class _RecordedWork:

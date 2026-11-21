@@ -36,6 +36,7 @@ from tests.core.discovery_session import (
     SCREEN_AT,
     SHORTLIST_DURATION,
     ScreenOutcome,
+    record_closed_drop,
     record_discovery_session,
 )
 from tests.core.fixed_session import (
@@ -259,6 +260,24 @@ async def test_empty_screen_keeps_watchlist(tmp_path: Path, replayed: ReplayedSt
         ("startup", (SYMBOL,))
     ]
     assert [run.role for run in replayed.runs].count("shortlist") == 1
+
+
+async def test_closed_symbol_stays_tradable(tmp_path: Path) -> None:
+    """A dropped symbol whose position closed earlier that day keeps its accepted turn."""
+    path = tmp_path / "closed-drop.db"
+    await record_closed_drop(path)
+    recording = Recording(path, SESSION_DATE)
+
+    result = await recording.replay(recording.export())
+
+    recorded = recording.activity()
+    _assert_reproduces(result, recorded)
+    assert [intent.ref for intent in result.order_intents] == ["plan-1:1", "plan-2:1"]
+    assert result.fills == recorded.fills
+    assert any(
+        revision.symbol == SYMBOL and revision.updated_at > SCREEN_OUTPUT
+        for revision in result.plan_revisions
+    )
 
 
 async def test_restart_rebuilds_fill(tmp_path: Path) -> None:
