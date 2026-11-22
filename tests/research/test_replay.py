@@ -445,6 +445,53 @@ def test_rejects_future_quote(session: ReplaySession) -> None:
         ReplayFrame(at=opening_frame.at, quotes=session.frames[2].quotes)
 
 
+def test_pre_open_quote_source_limit(session: ReplaySession) -> None:
+    startup = session.frames[0]
+    [quote] = startup.quotes
+    at_open = quote.model_copy(update={"ts": SESSION_OPEN})
+
+    frame = ReplayFrame(at=startup.at, quotes=(at_open,))
+    assert frame.quotes[0].ts == SESSION_OPEN
+
+    with pytest.raises(ValidationError, match="quote needs a source time at or before"):
+        ReplayFrame(
+            at=startup.at,
+            quotes=(quote.model_copy(update={"ts": SESSION_OPEN + timedelta(seconds=1)}),),
+        )
+    with pytest.raises(ValidationError, match="timezone-aware"):
+        ReplayFrame(
+            at=startup.at, quotes=(quote.model_copy(update={"ts": quote.ts.replace(tzinfo=None)}),)
+        )
+
+    # Post-open and non-trading days still enforce source_time <= received_at.
+    post_open = SESSION_OPEN + timedelta(minutes=1)
+    weekend = datetime(2026, 11, 21, 14, 0, tzinfo=UTC)  # 09:00 ET on Saturday
+    for at in (post_open, weekend):
+        assert ReplayFrame(at=at, quotes=(quote.model_copy(update={"ts": at}),)).at == at
+        with pytest.raises(ValidationError, match="quote needs a source time at or before"):
+            ReplayFrame(at=at, quotes=(quote.model_copy(update={"ts": at + timedelta(seconds=1)}),))
+
+
+async def test_pre_open_quote_waits_for_receipt(session: ReplaySession) -> None:
+    """A pre-open quote stamped at the open is still never served before its receipt."""
+    startup = session.frames[0]
+    [quote] = startup.quotes
+    earlier_at = SESSION_OPEN - timedelta(minutes=10)
+    pre_open_at = SESSION_OPEN - timedelta(minutes=5)
+    pre_open_quote = quote.model_copy(update={"ts": SESSION_OPEN, "last_price": 141.5})
+
+    clock = earlier_at
+    broker = ReplayBroker(session.starting_cash, lambda: clock)
+    broker.apply_market_data(ReplayFrame(at=earlier_at, quotes=(quote,)))
+    assert await broker.get_quotes([SYMBOL]) == [quote]
+
+    clock = pre_open_at
+    assert await broker.get_quotes([SYMBOL]) == []
+
+    broker.apply_market_data(ReplayFrame(at=pre_open_at, quotes=(pre_open_quote,)))
+    assert await broker.get_quotes([SYMBOL]) == [pre_open_quote]
+
+
 def test_rejects_nonfinite_quote(session: ReplaySession) -> None:
     startup = session.frames[0]
     [quote] = startup.quotes

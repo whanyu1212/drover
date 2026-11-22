@@ -16,6 +16,7 @@ from typing import Literal
 import pytest
 from pydantic import ValidationError
 
+from drover.broker.fake import FakeBroker
 from drover.core.market_calendar import NEW_YORK
 from drover.core.models import (
     AgentRunRecord,
@@ -44,14 +45,22 @@ from drover.research.replay import (
 )
 from drover.risk.config import DEFAULT_RISK_CONFIG, RiskConfig
 from tests.core.fixed_session import (
+    FIRST_BAR_CLOSE,
     SESSION_CLOSE,
     SESSION_OPEN,
     STARTING_CASH,
     SYMBOL,
+    Clock,
     Scenario,
+    fixed_core,
     paper_account,
+    publish_first_bar,
     record_rejected_cancel,
     record_session,
+    set_price,
+)
+from tests.core.fixed_session import (
+    decision as run_decision,
 )
 
 SESSION_DATE = SESSION_OPEN.date()
@@ -532,6 +541,59 @@ def test_rejects_quote_from_after_receipt(tmp_path: Path) -> None:
 
     with pytest.raises(ReplayError, match=f"{SYMBOL} quote has source time .* later than its"):
         _export_recording(tmp_path, record)
+
+
+def test_rejects_pre_open_quote_past_open(tmp_path: Path) -> None:
+    def record(store: StateStore) -> None:
+        _record_startup(store)
+        pre_open = SESSION_OPEN - timedelta(minutes=5)
+        past_open = _quote(pre_open, ts=SESSION_OPEN + timedelta(seconds=1))
+        store.upsert_quotes([past_open], received_at=pre_open)
+
+    with pytest.raises(
+        ReplayError, match=f"{SYMBOL} quote has source time .* later than the session open"
+    ):
+        _export_recording(tmp_path, record)
+
+
+async def test_exports_pre_open_quote_at_open(tmp_path: Path) -> None:
+    """A recorded pre-open poll stamped at the open exports and replays to the recording."""
+    path = tmp_path / "paper.db"
+    pre_open = SESSION_OPEN - timedelta(minutes=5)
+    entry_at = FIRST_BAR_CLOSE + timedelta(seconds=6)
+    fill_at = entry_at + timedelta(seconds=5)
+    clock = Clock(STARTED)
+    broker = FakeBroker(cash=STARTING_CASH, clock=clock)
+    set_price(broker, STARTED, 141.0)
+    with closing(StateStore(path)) as store:
+        core = fixed_core(store, broker, clock, run_decision)
+        await core.startup()
+        for at in (pre_open, SESSION_OPEN, entry_at, fill_at):
+            clock.now = at
+            if at in (pre_open, SESSION_OPEN):
+                set_price(broker, SESSION_OPEN, 141.5)
+            elif at == entry_at:
+                publish_first_bar(broker, entry_at)
+            elif at == fill_at:
+                [order] = store.orders(open_only=True)
+                broker.fill(order.order_id, 100, 142.20)
+            await core.step()
+        recorded = store.session_activity(STARTED, fill_at + timedelta(microseconds=1))
+
+    exported = export_database(path, SESSION_DATE)
+    pre_open_frame = next(frame for frame in exported.frames if frame.at == pre_open)
+    assert [quote.ts for quote in pre_open_frame.quotes] == [SESSION_OPEN]
+
+    result = await run_replay(exported)
+    assert result.plan_revisions == recorded.plan_revisions
+    assert result.fills == recorded.fills
+    assert [
+        (order.symbol, order.side, order.qty, order.limit_price, order.ref)
+        for order in recorded.orders
+    ] == [
+        (intent.symbol, intent.side, intent.qty, intent.limit_price, intent.ref)
+        for intent in result.order_intents
+    ]
 
 
 async def test_exported_decision_cannot_move_earlier(tmp_path: Path) -> None:
