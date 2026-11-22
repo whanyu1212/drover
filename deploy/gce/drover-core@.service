@@ -1,0 +1,12 @@
+[Unit]
+Description=Drover challenge paper core (%i)
+
+[Service]
+Type=exec
+WorkingDirectory=%h/drover/releases/drover-%i
+EnvironmentFile=%h/drover/config/challenge.env
+UMask=0077
+# Do not start a second release against the same challenge database.
+ExecStart=/usr/bin/flock --nonblock --no-fork %h/drover/data/core.lock %h/drover/releases/drover-%i/.venv/bin/python %h/drover/releases/drover-%i/scripts/run_core.py --account ${DROVER_PAPER_ACCOUNT} --db %h/drover/data/drover-challenge.db --config %h/drover/config/challenge-session.json
+Restart=no
+TimeoutStopSec=90s

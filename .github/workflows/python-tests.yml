@@ -24,3 +24,21 @@ jobs:
         run: uv sync --locked
       - name: Test core and offline paper session
         run: timeout 120s uv run --no-sync pytest -q
+      - name: Package tested release
+        shell: bash
+        run: |
+          archive="drover-${GITHUB_SHA}.tar.gz"
+          output="$RUNNER_TEMP/drover-delivery"
+          mkdir -p "$output"
+          git archive --format=tar.gz --prefix="drover-${GITHUB_SHA}/" \
+            --output="$output/$archive" "$GITHUB_SHA" \
+            README.md RUNBOOK.md pyproject.toml uv.lock src/ scripts/ spikes/ deploy/gce/
+          (cd "$output" && sha256sum "$archive" > "$archive.sha256")
+      - name: Publish release bundle for operator pickup
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: drover-${{ github.sha }}
+          path: ${{ runner.temp }}/drover-delivery/
+          if-no-files-found: error
+          retention-days: 14
