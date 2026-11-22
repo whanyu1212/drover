@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from itertools import pairwise
 from pathlib import Path
+from typing import Literal
 
 from drover.core.ingestion import DEFAULT_REGIME_SYMBOLS
 from drover.core.market_calendar import NEW_YORK
@@ -92,6 +93,18 @@ class _FrameRecords:
     restart: bool = False
     tick_at: datetime | None = None
     tick_open: bool = False
+
+
+@dataclass(frozen=True)
+class _DecisionRun:
+    """One exported Decision run in chronological order, for placing pending `NEWS` triggers."""
+
+    run_id: int
+    lane: int
+    symbols: tuple[str, ...]
+    started_at: datetime
+    start_at: datetime
+    outcome: Literal["returned", "timed_out", "failed", "interrupted"]
 
 
 @dataclass(frozen=True)
@@ -246,10 +259,12 @@ def export_session(
     for seen_at, fill in _session_fills(store, started_at, window_end):
         frames[_frame_at(startups, seen_at)].fills.append(fill)
 
-    turn_starts = _add_turns(frames, store, startups, kept_screens, started_at, window_end)
+    decision_runs = _add_turns(frames, store, startups, kept_screens, started_at, window_end)
     for startup in startups[1:]:
         frames[startup.first_at].restart = True
-    _add_news(frames, store.trigger_history(TriggerType.NEWS), turn_starts, started_at, window_end)
+    _add_news(
+        frames, store.trigger_history(TriggerType.NEWS), decision_runs, started_at, window_end
+    )
     _add_bar_ticks(frames, store, startups, screens, started_at, window_end)
 
     return ReplaySession(
@@ -447,50 +462,61 @@ def _add_turns(
     screens: Sequence[_Screen],
     started_at: datetime,
     window_end: datetime,
-) -> dict[int, datetime]:
+) -> list[_DecisionRun]:
     """Add each Decision turn and screen delivered in the window to the frame of its output.
 
     Replay starts each at the frame of its start, which may carry no records. Returns the
-    start frame of each Decision run added, by run ID.
+    exported Decision runs in chronological order.
     """
-    starts: dict[int, datetime] = {}
+    decision_runs: list[_DecisionRun] = []
     # LIMIT -1 reads every run; the store returns them newest first.
     for run in reversed(store.agent_runs(limit=-1)):
         if run.role == _SHORTLIST_ROLE or not started_at <= run.started_at < window_end:
             continue
         turn = run.decision_turn
-        # Checked before the turn itself, so one that failed after the window is not refused.
-        if (
-            turn is not None
-            and turn.available_at is not None
-            and _frame_at(startups, turn.available_at) >= window_end
-        ):
+        ended_at = (
+            turn.available_at
+            if turn is not None and turn.available_at is not None
+            else run.started_at + timedelta(seconds=run.duration_s)
+        )
+        # Checked before the turn itself, so an unexportable run after the window is not refused.
+        if _frame_at(startups, ended_at) >= window_end:
             continue
         decision = ReplayDecision.from_run(run)
-        assert decision.available_at is not None  # Only interrupted turns have none.
-        output_at = _frame_at(startups, decision.available_at)
+        output_at = _frame_at(startups, ended_at)
         frames[output_at].decisions.append(decision)
         start_at = _frame_at(startups, run.started_at)
         frames.setdefault(start_at, _FrameRecords())
         assert run.run_id is not None  # The store numbers every run it returns.
-        starts[run.run_id] = start_at
+        decision_runs.append(
+            _DecisionRun(
+                run_id=run.run_id,
+                lane=run.lane,
+                symbols=run.symbols,
+                started_at=run.started_at,
+                start_at=start_at,
+                outcome=decision.outcome,
+            )
+        )
     for screen in screens:
         frames[screen.output_at].screens.append(screen.event)
         frames.setdefault(_frame_at(startups, screen.event.started_at), _FrameRecords())
-    return starts
+    return decision_runs
 
 
 def _add_news(
     frames: Mapping[datetime, _FrameRecords],
     triggers: Sequence[tuple[PendingTrigger, int | None]],
-    turn_starts: Mapping[int, datetime],
+    decision_runs: Sequence[_DecisionRun],
     started_at: datetime,
     window_end: datetime,
 ) -> None:
     """Add each `NEWS` trigger recorded in the window to the frame replay enqueues it at.
 
-    A trigger a Decision run consumed enters that run's start frame, and is dropped with the
-    run. One the core retired, or that is still pending, enters the first frame at or after it.
+    A trigger a Decision run consumed enters the start frame of the earliest exported failed or
+    interrupted Lane 2 run on that symbol that already saw it, or else the consuming run's start
+    frame (dropped with the run). One the core retired, or that is still pending, enters the first
+    frame at or after it.
     """
     # Enqueueing at a frame after the poll is safe: the scheduler ranks symbols by tier, then
     # oldest trigger, and news only raises its symbol's rank, so a pick made while it was
@@ -500,7 +526,22 @@ def _add_news(
         if not started_at <= trigger.ts < window_end:
             continue
         if run_id:
-            at = turn_starts.get(run_id)
+            matched = next(
+                (
+                    run
+                    for run in decision_runs
+                    if run.run_id == run_id
+                    or (
+                        run.run_id < run_id
+                        and run.lane == 2
+                        and trigger.symbol in run.symbols
+                        and run.started_at >= trigger.ts
+                        and run.outcome in ("failed", "interrupted")
+                    )
+                ),
+                None,
+            )
+            at = matched.start_at if matched is not None else None
         else:
             index = bisect_left(times, trigger.ts)
             at = times[index] if index < len(times) else None
