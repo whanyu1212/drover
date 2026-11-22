@@ -38,7 +38,7 @@ jobs:
       - name: Build static docs site
         working-directory: docs
         env:
-          PUBLIC_DASHBOARD_URL: ${{ vars.PUBLIC_DASHBOARD_URL || 'https://drover-web.vercel.app' }}
+          PUBLIC_DASHBOARD_URL: ${{ vars.PUBLIC_DASHBOARD_URL || 'https://drover-web-seven.vercel.app' }}
         run: npm run build
 
       - name: Upload Pages artifact

@@ -14,6 +14,6 @@ export default defineConfig({
   redirects: {
     '/architecture': toSlide('system'),
     '/risk-and-execution': toSlide('guardrails'),
-    '/operations': toSlide('progress'),
+    '/operations': toSlide('deploy'),
   },
 });
