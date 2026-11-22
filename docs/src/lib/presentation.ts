@@ -1,7 +1,7 @@
 /** Section hashes from the retired single-page spec, mapped to the slide that now covers them. */
 const legacySlides: ReadonlyMap<string, string> = new Map([
   ['overview', 'idea'],
-  ['status', 'progress'],
+  ['status', 'deploy'],
   ['invariants', 'boundary'],
   ['topology', 'system'],
   ['tiers-contract', 'boundary'],

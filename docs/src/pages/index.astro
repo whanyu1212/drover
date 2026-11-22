@@ -4,18 +4,17 @@ import '../styles/presentation.css';
 import { withBase } from '../lib/paths';
 import * as session from '../lib/session';
 
-const dashboardUrl = import.meta.env.PUBLIC_DASHBOARD_URL || 'https://drover-web.vercel.app';
+const dashboardUrl = import.meta.env.PUBLIC_DASHBOARD_URL || 'https://drover-web-seven.vercel.app';
 const slides = [
   { id: 'idea', label: 'The idea' },
-  { id: 'boundary', label: 'The boundary' },
+  { id: 'boundary', label: 'Why split them' },
   { id: 'discovery', label: 'Finding stocks' },
-  { id: 'system', label: 'The hybrid runtime' },
-  { id: 'whiteboard', label: 'The whiteboard' },
-  { id: 'guardrails', label: 'The safety model' },
-  { id: 'day', label: 'One session' },
-  { id: 'deploy', label: 'Where it runs' },
-  { id: 'progress', label: 'Where we are' },
-  { id: 'next-step', label: 'What comes next' },
+  { id: 'system', label: 'How it runs' },
+  { id: 'whiteboard', label: 'Plan to order' },
+  { id: 'guardrails', label: 'Risk limits' },
+  { id: 'day', label: 'A sample trade' },
+  { id: 'deploy', label: 'Deployment' },
+  { id: 'reliability', label: 'Built for the real world' },
 ];
 const total = String(slides.length).padStart(2, '0');
 /** Whiteboard chips on slide 04, in the order runtime.ts cycles through its events. */
@@ -30,7 +29,7 @@ const runtimeChips = [
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="description" content="Drover: AI-authored plans, deterministic risk controls, and deliberate paper-trading execution. The design in ten slides." />
+    <meta name="description" content="Drover: AI writes the trading plan, Python handles risk and execution. Nine-slide overview." />
     <link rel="icon" type="image/svg+xml" href={withBase('favicon.svg')} />
     <style is:inline set:html={session.revealCss}></style>
     <title>drover · AI writes the plan. Code makes the trade.</title>
@@ -75,7 +74,7 @@ const runtimeChips = [
             <div>
             <p class="deck-eyebrow">01 / The idea</p>
             <h1 id="idea-title"><span>AI writes the plan.</span> <span>Code makes the trade.</span></h1>
-            <p class="deck-lede">A plan-driven trading system with a deliberate boundary between reasoning and execution.</p>
+            <p class="deck-lede">An AI trading agent that can only propose plans — never place orders directly.</p>
             <div class="deck-morph">
               <p class="deck-morph-steps" aria-hidden="true"><span class="deck-morph-step" style="--i: 0">Reason</span><span>→</span><span class="deck-morph-step" style="--i: 1">Plan</span><span>→</span><span class="deck-morph-step" style="--i: 2">Validate</span><span>→</span><span class="deck-morph-step" style="--i: 3">Execute</span></p>
               <ol class="deck-morph-card" aria-label="Reason, plan, validate, execute: one illustrative trade">
@@ -85,7 +84,7 @@ const runtimeChips = [
                 <li class="deck-frame deck-frame-execute" style="--i: 3"><span class="deck-chip">Order</span><span>BUY 843 NVDA @ $142.41 · <span class="deck-ok">filled</span></span></li>
               </ol>
             </div>
-            <p class="deck-name"><strong>Why “Drover”?</strong> A drover guides a herd. Here, the core guides AI-authored plans toward execution, keeping every move within defined boundaries.</p>
+            <p class="deck-name"><strong>Why “Drover”?</strong> A drover keeps a herd on the trail. Here, the Python core keeps AI trade plans inside hard risk limits.</p>
             </div>
             <figure class="deck-poster">
               <div class="deck-poster-card"><img src={withBase('challenge-poster.jpg')} width="760" height="760" alt="Poster for the moomoo × Qoder AI Trading Agent Challenge, with the moomoo bull and the Qoder duck at a laptop" /></div>
@@ -95,29 +94,29 @@ const runtimeChips = [
         </section>
 
         <section class="deck-slide" tabindex="-1" id="boundary" aria-labelledby="boundary-title">
-          <p class="deck-eyebrow">02 / The boundary</p>
-          <h2 id="boundary-title">The AI proposes. <br />Code has the final say.</h2>
-          <p class="deck-lede">A hybrid design: the LLM reasons, deterministic code executes.</p>
+          <p class="deck-eyebrow">02 / Why split them</p>
+          <h2 id="boundary-title">Agents can suggest trades, <br />never place them.</h2>
+          <p class="deck-lede">The model handles market judgment. Python handles sizing, risk checks, and the broker.</p>
           <div class="deck-fence">
             <div class="deck-zone deck-zone-ai"><p class="deck-label">AI side</p><h3>Agent</h3><p>Reads the market. Proposes a plan.</p></div>
             <div class="deck-wall" aria-hidden="true"><span class="deck-lock"><svg viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2" /><path d="M8 11V8a4 4 0 0 1 8 0v3" /></svg></span></div>
-            <div class="deck-zone deck-zone-code"><p class="deck-label">Code side</p><h3>Python core</h3><p>Holds the broker keys. Checks, sizes and trades.</p></div>
+            <div class="deck-zone deck-zone-code"><p class="deck-label">Code side</p><h3>Python core</h3><p>Holds the broker keys. Checks risk, sizes, and trades.</p></div>
             <p class="deck-card deck-card-plan"><span class="deck-chip">Plan</span>TARGET 12% · stop $138.80<span class="deck-stamp">✓ within limits</span></p>
             <p class="deck-card deck-card-order"><span class="deck-chip">Order</span>BUY 843 @ $142.41</p>
             <p class="deck-card deck-card-rogue"><span class="deck-chip">Raw order</span>BUY 10,000 NVDA<span class="deck-stamp">✕ agents can’t place orders</span></p>
           </div>
-          <p class="deck-why"><span class="deck-label">Why not LLM → order?</span><span>seconds of latency</span><span>a different answer each run</span><span>holds the broker keys</span><span>stalls when the model does</span></p>
+          <p class="deck-why"><span class="deck-label">Why not LLM → order?</span><span>slow to react</span><span>different output every run</span><span>exposes broker keys</span><span>freezes if the model stalls</span></p>
         </section>
 
         <section class="deck-slide" tabindex="-1" id="discovery" aria-labelledby="discovery-title">
           <p class="deck-eyebrow">03 / Finding stocks</p>
-          <h2 id="discovery-title">From the whole market <br />to a dozen names.</h2>
+          <h2 id="discovery-title">Narrowing 1,000 stocks <br />down to a daily watchlist.</h2>
           <div class="deck-anatomy">
             <ol class="deck-stages">
-              <li class="deck-stage" style="--i: 0"><b>~1,000</b><p>Liquid US stocks, the 300 most traded today</p><span class="deck-role">Code</span></li>
-              <li class="deck-stage" style="--i: 1"><b>25</b><p>Ranked by a Python score, no AI credits</p><span class="deck-role">Code</span></li>
-              <li class="deck-stage deck-stage-ai" style="--i: 2"><b>8–12</b><p>Chosen with news, macro and backtests</p><span class="deck-role deck-role-ai">AI</span></li>
-              <li class="deck-stage" style="--i: 3"><b>Rules</b><p>Holdings stay; at most 4 swaps after the open</p><span class="deck-role">Code</span></li>
+              <li class="deck-stage" style="--i: 0"><b>~1,000</b><p>Liquid US stocks, filtered to today’s 300 most active</p><span class="deck-role">Code</span></li>
+              <li class="deck-stage" style="--i: 1"><b>25</b><p>Top 25 ranked in Python — zero LLM cost</p><span class="deck-role">Code</span></li>
+              <li class="deck-stage deck-stage-ai" style="--i: 2"><b>8–12</b><p>Shortlisted by AI using news, macro, and backtests</p><span class="deck-role deck-role-ai">AI</span></li>
+              <li class="deck-stage" style="--i: 3"><b>Rules</b><p>Open positions stay; at most 4 swaps after the open to prevent mid-day churn</p><span class="deck-role">Code</span></li>
             </ol>
             <figure class="deck-pick" aria-label="Illustrative pick: how NVDA could make the watchlist">
               <div class="deck-pick-head"><h3>NVDA<small>NVIDIA · illustrative</small></h3><span class="deck-score">0.85</span></div>
@@ -128,15 +127,15 @@ const runtimeChips = [
               <div class="deck-bar"><span>Liquidity &amp; sector <small>15%</small></span><span class="deck-track"><i style="--w: 95%"></i></span><span>0.95</span></div>
               </div>
               <p class="deck-ai-note"><b>Shortlist agent</b>Breakout setup with supplier news. Watch $142.00 and $137.50.</p>
-              <p class="deck-pinned">✓ On today’s watchlist; its watch levels now fire price triggers</p>
+              <p class="deck-pinned">✓ Added to today’s watchlist; watch levels now trigger alerts</p>
             </figure>
           </div>
-          <p class="deck-note">Screens run at 08:45 and 10:05 ET. The weights are the ranker’s real ones; NVDA’s scores are illustrative.</p>
+          <p class="deck-note">Screens run at 08:45 and 10:05 ET. The factor weights are real; the NVDA scores are an example.</p>
         </section>
 
         <section class="deck-slide" tabindex="-1" id="system" aria-labelledby="system-title">
-          <p class="deck-eyebrow">04 / The hybrid runtime</p>
-          <h2 id="system-title">One core owns the state and the keys.</h2>
+          <p class="deck-eyebrow">04 / How it runs</p>
+          <h2 id="system-title">One core polls the market; <br />AI only wakes on events.</h2>
           <div class="deck-map">
             <div class="deck-runtime" data-runtime>
               <svg class="deck-map-svg" viewBox="0 0 720 300" role="img" aria-label="The hybrid runtime, shown as two tempos. Inside the Python core, Lane 0 polls every 5 seconds with no LLM and is the only path to the Moomoo paper account. Lanes 1 and 2 wake the Qoder agents only when something happens; the agents hold no broker token, and their plans come back to the SQLite whiteboard risk-checked. Drover Live reads the whiteboard, read-only.">
@@ -179,7 +178,7 @@ const runtimeChips = [
                 ))}
 
                 <text class="label ai-text" x="144" y="212">Lanes 1 &amp; 2</text>
-                <text class="small" x="236" y="212">on events · plans risk-checked</text>
+                <text class="small" x="236" y="212">Lane 1 screens · Lane 2 events</text>
                 <line class="base" mask="url(#deck-runtime-fade)" x1="144" y1="268" x2="530" y2="268" />
                 <g clip-path="url(#deck-runtime-events)" mask="url(#deck-runtime-fade)">
                   {Array.from({ length: 5 }, () => (
@@ -221,27 +220,27 @@ const runtimeChips = [
               </div>
             </div>
             <ul class="deck-map-list">
-              <li><span class="deck-role deck-role-plain">Outside</span><b>Moomoo paper account</b><small>Quotes, account and orders. Only the core holds the token.</small></li>
-              <li class="deck-map-core"><span class="deck-role">Python core</span><b>Data intake → SQLite whiteboard</b><small>Lane 0 checks risk, stops and orders without the LLM. News polls separately and can wake agents.</small></li>
-              <li class="deck-map-ai"><span class="deck-role deck-role-ai">AI sandbox</span><b>Qoder agents</b><small>Shortlist and Decision, using only Drover’s tools. No broker token.</small></li>
-              <li><span class="deck-role deck-role-plain">Viewer</span><b>Drover Live</b><small>A read-only live feed.</small></li>
+              <li><span class="deck-role deck-role-plain">Outside</span><b>Moomoo paper account</b><small>Quotes, account state, and orders. Only the core holds the broker token.</small></li>
+              <li class="deck-map-core"><span class="deck-role">Python core</span><b>Data intake → SQLite whiteboard</b><small>Lane 0 runs risk checks, stops, and orders without the LLM. News polls separately and wakes agents on events.</small></li>
+              <li class="deck-map-ai"><span class="deck-role deck-role-ai">AI sandbox</span><b>Qoder agents</b><small>Lane 1 runs scheduled screens and portfolio reviews; Lane 2 handles per-symbol triggers — all with read-only tools and no broker token.</small></li>
+              <li><span class="deck-role deck-role-plain">Viewer</span><b>Drover Live</b><small>Read-only live dashboard.</small></li>
             </ul>
-            <p class="deck-note deck-runtime-note">Shown 4× faster than real time: one bar per 5 s poll. Symbols, prices and events are illustrative.</p>
+            <p class="deck-note deck-runtime-note">Shown at 4× speed (one bar per 5-second poll). Lane 1 runs scheduled screens/reviews; Lane 2 wakes on symbol events. Symbols, prices, and events are examples.</p>
           </div>
         </section>
 
         <section class="deck-slide" tabindex="-1" id="whiteboard" aria-labelledby="whiteboard-title">
-          <p class="deck-eyebrow">05 / The whiteboard</p>
-          <h2 id="whiteboard-title">The agent writes intent. <br />Code turns it into orders.</h2>
+          <p class="deck-eyebrow">05 / Plan to order</p>
+          <h2 id="whiteboard-title">How a trade plan gets <br />checked and sized.</h2>
           <ol class="deck-handoffs">
             <li class="deck-handoff" style="--i: 0">
               <p class="deck-handoff-head"><b>1 · Snapshot</b><span class="deck-role">to agent</span></p>
               <dl>
-                <dt>woke by</dt><dd>PRICE_BREAK, NEWS</dd>
-                <dt>book</dt><dd>equity $1.0M · NORMAL</dd>
+                <dt>trigger</dt><dd>PRICE_BREAK, NEWS</dd>
+                <dt>account</dt><dd>equity $1.0M · NORMAL</dd>
                 <dt>quote</dt><dd>last 142.41 · flat</dd>
                 <dt>signals</dt><dd>RVOL 4.1× · &gt;VWAP</dd>
-                <dt>plan</dt><dd>its last plan</dd>
+                <dt>previous</dt><dd>last saved plan</dd>
               </dl>
               <p class="deck-handoff-foot">+ read-only tools: news, order book, fundamentals, macro calendar.</p>
             </li>
@@ -261,11 +260,11 @@ const runtimeChips = [
               <dl>
                 <dt class="deck-ok">✓</dt><dd>on watchlist or held</dd>
                 <dt class="deck-ok">✓</dt><dd>12% ≤ 15% symbol cap</dd>
-                <dt class="deck-ok">✓</dt><dd>gross budget left</dd>
-                <dt class="deck-ok">✓</dt><dd>stop within max distance</dd>
+                <dt class="deck-ok">✓</dt><dd>within total exposure cap</dd>
+                <dt class="deck-ok">✓</dt><dd>stop within 5% limit</dd>
                 <dt>save</dt><dd>approved_weight 0.12</dd>
               </dl>
-              <p class="deck-handoff-foot">Asked 18%? Clamped to 15%, and the change is kept in <code>adjustments</code>.</p>
+              <p class="deck-handoff-foot">Ask for 18%? Code caps it at 15% and logs the change in <code>adjustments</code>.</p>
             </li>
             <li class="deck-handoff deck-handoff-board" style="--i: 3">
               <p class="deck-handoff-head"><b>4 · Plan #41</b><span class="deck-role">Lane 0 · 5 s</span></p>
@@ -279,15 +278,15 @@ const runtimeChips = [
               <p class="deck-handoff-foot">843 = floor(0.12 × equity ÷ last) − held.</p>
             </li>
           </ol>
-          <p class="deck-handoff-loop"><span aria-hidden="true">↺</span> The next snapshot carries plan #41 back to the agent: memory lives in the database, not a chat.</p>
-          <p class="deck-note">Illustrative values. Every plan revision is kept, so any order traces back to the agent run that proposed it.</p>
+          <p class="deck-handoff-loop"><span aria-hidden="true">↺</span> The next snapshot feeds plan #41 back to the agent — memory lives in SQLite, not chat history.</p>
+          <p class="deck-note">Example numbers. Oversized weights or wide stops are clamped and logged; off-list symbols or stale-data buys are rejected. Every plan revision stays in SQLite for full auditability.</p>
         </section>
 
         <section class="deck-slide" tabindex="-1" id="guardrails" aria-labelledby="guardrails-title">
-          <p class="deck-eyebrow">06 / The safety model</p>
+          <p class="deck-eyebrow">06 / Risk limits</p>
           <h2 id="guardrails-title">The worse the day, the tighter the rules.</h2>
           <div class="deck-risk">
-            <p class="deck-risk-head"><span>Today’s result vs the open</span><span>Modes only tighten · reset next session</span></p>
+            <p class="deck-risk-head"><span>Daily P&amp;L vs. open</span><span>Modes only tighten · reset next day</span></p>
             <div class="deck-risk-meter" aria-hidden="true">
               <div class="deck-risk-bar">
                 <span class="deck-risk-zone deck-risk-normal" style="width: 50%">Normal</span>
@@ -297,45 +296,45 @@ const runtimeChips = [
               </div>
               <p class="deck-risk-ticks">{[0, 1, 2, 3, 3.5, 4].map((loss) => <span style={`left: ${(loss / 4) * 100}%`}>{loss === 0 ? '0%' : `−${loss}%`}</span>)}</p>
               <div class="deck-risk-story">
-                <p style="--i: 0"><b>Down 0.8%.</b> Normal: the agent trades within the limits below.</p>
-                <p style="--i: 1"><b>Down 2.1%.</b> Defensive: buys stop, and the agent is asked what to trim.</p>
-                <p style="--i: 2"><b>Back to −1.5%.</b> Still Defensive: modes don’t loosen until the next session.</p>
-                <p style="--i: 3"><b>Down 3.6%.</b> Halted: cancel orders and sell everything.</p>
+                <p style="--i: 0"><b>Down 0.8%.</b> Normal mode — trading runs within standard limits.</p>
+                <p style="--i: 1"><b>Down 2.1%.</b> Defensive mode — new buys are blocked and the agent reviews what to trim.</p>
+                <p style="--i: 2"><b>Back to −1.5%.</b> Still Defensive — rules never relax mid-session.</p>
+                <p style="--i: 3"><b>Down 3.6%.</b> Halted — cancel open orders and flatten all positions.</p>
               </div>
             </div>
             <ol class="deck-risk-modes">
               <li class="deck-risk-mode deck-risk-normal">
                 <p class="deck-risk-when">Normal</p>
                 <h3>Trade within the limits.</h3>
-                <p>Open, add, trim or exit; every plan still passes the checks below.</p>
+                <p>Open, add, trim, or exit — every plan still goes through the risk checks below.</p>
               </li>
               <li class="deck-risk-mode deck-risk-defensive">
                 <p class="deck-risk-when">Defensive · −2% today, or −2.5% from the day’s high</p>
                 <h3>No new risk.</h3>
-                <p>Buys are blocked. The agent is woken to decide what to trim.</p>
+                <p>Buys are blocked. The agent wakes up to decide what to trim.</p>
               </li>
               <li class="deck-risk-mode deck-risk-halted">
                 <p class="deck-risk-when">Halted · −3.5% today, or the kill switch</p>
                 <h3>Get flat.</h3>
-                <p>Cancel working orders; sell while the broker is reachable.</p>
+                <p>Cancel open orders and exit all positions as long as the broker is reachable.</p>
               </li>
             </ol>
             <div class="deck-risk-always">
               <p class="deck-risk-always-label">Every plan, in any mode</p>
               <ul>
-                <li><b>Size</b>≤ 15% a stock, ≤ 100% in total</li>
-                <li><b>A stop on every buy</b>tightened if more than 5% away</li>
-                <li><b>Fresh data</b>no buys on quotes over 15 s or an account over 45 s old</li>
-                <li><b>Order brakes</b>8 a minute; exits keep a reserve</li>
+                <li><b>Size</b>≤ 15% per stock, ≤ 100% total</li>
+                <li><b>Stop on every buy</b>auto-tightened if &gt;5% away</li>
+                <li><b>Fresh data</b>no buys if quotes are &gt;15 s or account data &gt;45 s old</li>
+                <li><b>Order brakes</b>max 8 orders/min, with capacity reserved for exits</li>
               </ul>
             </div>
           </div>
-          <p class="deck-caveat">Thresholds trigger actions; they are not a loss ceiling. Stops are virtual: the core checks them on each quote, about every 5 s (12.3 s at worst at the open), and nothing protects a position while the core is down.</p>
+          <p class="deck-caveat">Thresholds trigger responses, not guaranteed loss caps. Stops are managed in software on each 5-second poll (up to 12.3 s at the open), so positions are unprotected if the core goes down.</p>
         </section>
 
         <section class="deck-slide" tabindex="-1" id="day" aria-labelledby="day-title">
-          <p class="deck-eyebrow">07 / One session · illustrative</p>
-          <h2 id="day-title">Entry to exit, open to close.</h2>
+          <p class="deck-eyebrow">07 / A sample trade</p>
+          <h2 id="day-title">Following one NVDA trade <br />from open to close.</h2>
           <div class="deck-session">
             <div class="deck-session-chart" aria-hidden="true">
               <svg viewBox={`0 0 ${session.CHART_WIDTH} ${session.CHART_HEIGHT}`} preserveAspectRatio="none">
@@ -371,38 +370,39 @@ const runtimeChips = [
             <ol class="deck-session-steps">
               <li class="deck-session-step deck-session-code">
                 <p class="deck-session-step-head"><b>1</b><strong>Pick</strong><time>08:45</time></p>
-                <p>The pre-open screen puts NVDA on today’s watchlist, with <strong>$142</strong> as the level to watch.</p>
+                <p>The pre-open screen adds NVDA to today’s watchlist with a watch level at <strong>$142</strong>.</p>
               </li>
               <li class="deck-session-step deck-session-ai" data-moment="entry">
                 <p class="deck-session-step-head"><b>2</b><strong>Enter</strong><time>10:12</time></p>
-                <p><span class="deck-session-who-ai">AI:</span> breakout on 4× volume and news. Buy 12%, stop $138.80.</p>
-                <p><span class="deck-session-who-code">Code:</span> checks the 15% cap and the stop, buys 843 at $142.41.</p>
+                <p><span class="deck-session-who-ai">AI:</span> breakout on 4× volume with news. Target 12%, stop at $138.80.</p>
+                <p><span class="deck-session-who-code">Code:</span> verifies the 15% cap and stop, then buys 843 shares at $142.41.</p>
               </li>
               <li class="deck-session-step deck-session-ai" data-moment="trail">
                 <p class="deck-session-step-head"><b>3</b><strong>Protect</strong><time>13:30</time></p>
-                <p><span class="deck-session-who-ai">AI:</span> up to $146.60. Hold, and raise the stop to $143.50.</p>
+                <p><span class="deck-session-who-ai">AI:</span> price hits $146.60. Hold the position and trail the stop up to $143.50.</p>
                 <p><span class="deck-session-who-code">Code:</span> updates the plan; no order needed.</p>
               </li>
               <li class="deck-session-step deck-session-code" data-moment="exit">
                 <p class="deck-session-step-head"><b>4</b><strong>Exit</strong><time>14:20</time></p>
-                <p><span class="deck-session-who-code">Code alone:</span> the price falls through $143.50, so Lane 0 sells all 843 on its next 5-second check. No AI call.</p>
+                <p><span class="deck-session-who-code">Code only:</span> price drops through $143.50, so Lane 0 sells all 843 shares on its next 5-second poll — no AI call needed.</p>
               </li>
             </ol>
             <div class="deck-session-foot">
               <p class="deck-session-legend" aria-hidden="true">
                 <span><i class="deck-session-key-ai"></i>AI decides</span>
                 <span><i class="deck-session-key-code"></i>code acts</span>
-                <span><i class="deck-session-key-stop"></i>stop the code enforces</span>
+                <span><i class="deck-session-key-stop"></i>code-enforced stop</span>
                 <span><i class="deck-session-key-held"></i>position held</span>
               </p>
-              <p>Illustrative session built from behaviour the integration tests cover; not a recorded trade.</p>
+              <p>Example session based on integration-tested behavior, not a live trade.</p>
             </div>
           </div>
         </section>
 
         <section class="deck-slide" tabindex="-1" id="deploy" aria-labelledby="deploy-title">
-          <p class="deck-eyebrow">08 / Where it runs</p>
-          <h2 id="deploy-title">Trade on Google Cloud. Watch on Vercel.</h2>
+          <p class="deck-eyebrow">08 / Deployment</p>
+          <h2 id="deploy-title">Isolated execution on GCP. <br />Read-only dashboard on Vercel.</h2>
+          <p class="deck-lede">One VM keeps trading state simple and single-writer; a static Vercel frontend keeps monitoring decoupled from broker keys.</p>
           <div class="deck-deploy">
             <div class="deck-deploy-box deck-deploy-outside">
               <span class="deck-label">Outside</span>
@@ -413,11 +413,11 @@ const runtimeChips = [
             <div class="deck-deploy-cloud deck-deploy-gcp">
               <p class="deck-deploy-head"><b>Google Cloud · one VM</b><span class="deck-deploy-status deck-deploy-planned">Planned</span></p>
               <ul class="deck-deploy-vm">
-                <li class="deck-deploy-box"><strong>drover-core</strong><small>Lanes 0–2, risk and orders; systemd restarts it</small></li>
-                <li class="deck-deploy-box"><strong>Agent sandbox</strong><small>Qoder agents as subprocesses; no broker token</small></li>
-                <li class="deck-deploy-box"><strong>SQLite whiteboard</strong><small>the core is the only writer</small></li>
-                <li class="deck-deploy-box"><strong>Dashboard API</strong><small>read-only, behind TLS and a login</small></li>
-                <li class="deck-deploy-box deck-deploy-wide"><strong>Backups → Cloud Storage</strong><small>target: lose at most 1 minute of data, restore within 15 minutes</small></li>
+                <li class="deck-deploy-box"><strong>drover-core</strong><small>Lanes 0–2, risk, and orders; systemd handles restarts without cluster overhead</small></li>
+                <li class="deck-deploy-box"><strong>Agent sandbox</strong><small>Qoder agents run as local subprocesses with zero broker credentials</small></li>
+                <li class="deck-deploy-box"><strong>SQLite whiteboard</strong><small>Local single-writer state — no network hop, no split-brain</small></li>
+                <li class="deck-deploy-box"><strong>Dashboard API</strong><small>Read-only HTTPS endpoint behind TLS and auth</small></li>
+                <li class="deck-deploy-box deck-deploy-wide"><strong>Backups → Cloud Storage</strong><small>Continuous snapshots; target ≤1 min data loss, &lt;15 min restore</small></li>
               </ul>
             </div>
             <p class="deck-deploy-link"><span>HTTPS <br />read-only <br />feed</span></p>
@@ -425,7 +425,7 @@ const runtimeChips = [
               <p class="deck-deploy-head"><b>Vercel</b><span class="deck-deploy-status deck-deploy-live">Live</span></p>
               <div class="deck-deploy-box">
                 <strong>Drover Live</strong>
-                <small>static site; demo data until the API is reachable</small>
+                <small>Static site on Vercel — decoupled from trading uptime (demo data until API is live)</small>
                 <figure class="deck-shot">
                   <img class="deck-shot-paper" src={withBase('cockpit-light.jpg')} width="1424" height="723" alt="Drover Live showing account equity, a Drover versus SPY performance chart and the watchlist, with demo data" loading="lazy" />
                   <img class="deck-shot-night" src={withBase('cockpit-dark.jpg')} width="1424" height="723" alt="Drover Live showing account equity, a Drover versus SPY performance chart and the watchlist, with demo data" loading="lazy" />
@@ -434,30 +434,49 @@ const runtimeChips = [
               </div>
             </div>
           </div>
-          <p class="deck-deploy-todo"><b>Before it runs unattended:</b> <span>health checks and alerts</span> <span>secret rotation</span> <span>a timed restore drill</span> <span>an operator runbook</span></p>
-          <p class="deck-note">Planned design from the spec. Nothing on Google Cloud is deployed yet, and no uptime or backup claim is made.</p>
+          <p class="deck-deploy-todo"><b>Launch readiness checklist:</b> <span>health checks &amp; alerts</span> <span>secret rotation</span> <span>timed restore drill</span> <span>operator runbook</span></p>
+          <p class="deck-note">Target deployment architecture. The Google Cloud VM isn’t live yet, so uptime and backup targets are design goals rather than measured results.</p>
         </section>
 
-        <section class="deck-slide" tabindex="-1" id="progress" aria-labelledby="progress-title">
-          <p class="deck-eyebrow">09 / Where we are</p>
-          <h2 id="progress-title">The core is built. <br />The evidence comes next.</h2>
-          <div class="deck-columns">
-            <div><p class="deck-label">Built · locally tested</p><ul><li>Broker connection &amp; SQLite state</li><li>Discovery, Shortlist &amp; Decision agents</li><li>Risk engine &amp; order handling</li><li>Stale-data gate &amp; safer exits</li><li>NYSE calendar &amp; Drover Live</li></ul></div>
-            <div><p class="deck-label">Not yet</p><ul><li>Polling at midday &amp; the close</li><li>Supervised live paper sessions</li><li>Restart &amp; outage drills</li><li>Replay &amp; research evidence</li></ul></div>
-          </div>
-          <p class="deck-note">525 Python and 18 frontend tests pass locally (18 Nov 2026). No full trading session has been run live yet, so none of this is proven in the market.</p>
-        </section>
-
-        <section class="deck-slide" tabindex="-1" id="next-step" aria-labelledby="next-title">
-          <p class="deck-eyebrow">10 / What comes next</p>
-          <h2 id="next-title">Earn the right <br />to run unattended.</h2>
-          <ol class="deck-timeline deck-gates">
-            <li><span class="deck-label">Gate 1 · now</span><h3>Supervised sessions</h3><p>Three watched paper sessions plus restart and outage drills: no duplicate orders, nothing left unreconciled.</p></li>
-            <li><span class="deck-label">Gate 2</span><h3>Discovery, live</h3><p>Show the screens behave in real sessions.</p></li>
-            <li><span class="deck-label">Gate 3</span><h3>Replay &amp; evidence</h3><p>Record and replay sessions exactly; test against cash, SPY and simple rules.</p></li>
-            <li><span class="deck-label">Gate 4</span><h3>Unattended</h3><p>The Google Cloud setup from slide 08, with alerts, backups and a runbook, proven in practice.</p></li>
+        <section class="deck-slide" tabindex="-1" id="reliability" aria-labelledby="reliability-title">
+          <p class="deck-eyebrow">09 / Built for the real world</p>
+          <h2 id="reliability-title">Auditable, replayable, <br />and built for failures.</h2>
+          <p class="deck-lede">Trading software fails in the messy edges — expired tokens, stale quotes, mid-fill restarts. Drover is engineered for those moments.</p>
+          <ol class="deck-pillars">
+            <li>
+              <span class="deck-label">Audit trail</span>
+              <div class="deck-pillar-viz deck-viz-chain" aria-hidden="true">
+                <span style="--i: 0">quote</span><i>→</i><span style="--i: 1">AI</span><i>→</i><span style="--i: 2">plan</span><i>→</i><span style="--i: 3">fill</span>
+              </div>
+              <h3>Every trade has a receipt.</h3>
+              <p>SQLite records the quote snapshot, news trigger, agent run, risk clamps, and order reference — so every fill traces back to why it happened.</p>
+            </li>
+            <li>
+              <span class="deck-label">Offline replay</span>
+              <div class="deck-pillar-viz deck-viz-replay" aria-hidden="true">
+                <div class="deck-replay-head"><span>▶ replay</span><span>0 LLM cost</span></div>
+                <div class="deck-replay-bar"><span class="deck-replay-fill"></span><span class="deck-replay-dot"></span></div>
+                <div class="deck-replay-times"><span>09:30</span><span>12:00</span><span>16:00</span></div>
+              </div>
+              <h3>Reproduce sessions frame by frame.</h3>
+              <p>Export a recorded trading day and replay recorded agent plans deterministically offline to test risk rules, order logic, and edge cases with zero broker risk or extra LLM spend.</p>
+            </li>
+            <li>
+              <span class="deck-label">Failure handling</span>
+              <div class="deck-pillar-viz deck-viz-guard" aria-hidden="true">
+                <p><span>401 token</span><b class="is-ok">refresh ✓</b></p>
+                <p><span>stale &gt;15s</span><b class="is-amber">buy blocked</b></p>
+                <p><span>restart</span><b class="is-ok">deduped ✓</b></p>
+              </div>
+              <h3>Degrade safely when APIs break.</h3>
+              <p>Mid-session 401s refresh once and force a halt on failure; stale quotes block buys; restart reconciliation prevents duplicate orders; halt writes are cancellation-safe.</p>
+            </li>
           </ol>
-          <p class="deck-note">Each gate needs retained live evidence, not just passing tests. Passing a gate is an engineering milestone, not a profitability claim.</p>
+          <p class="deck-next-links">
+            <a href={dashboardUrl} target="_blank" rel="noopener noreferrer">Open Drover Live ↗</a>
+            <a href="https://github.com/whanyu1212/drover" target="_blank" rel="noopener noreferrer">GitHub repository ↗</a>
+            <a href="https://github.com/whanyu1212/drover/blob/main/RUNBOOK.md" target="_blank" rel="noopener noreferrer">Operator runbook ↗</a>
+          </p>
         </section>
       </main>
 

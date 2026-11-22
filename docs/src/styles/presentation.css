@@ -336,18 +336,6 @@
   font: 500 25px/1.25 var(--ed-serif);
   margin: 10px 0 12px;
 }
-.deck-timeline p {
-  color: var(--ed-muted);
-  font-size: 15px;
-}
-.deck-columns ul {
-  list-style: none;
-  margin-top: 16px;
-}
-.deck-columns li {
-  margin-top: 9px;
-  font-size: 19px;
-}
 /* Slide 02: a plan crosses the boundary and becomes an order; a raw order bounces off.
    Card positions are measured from the wall at 50%. */
 .deck-fence {
@@ -869,20 +857,6 @@
   background: var(--ed-bg);
   color: var(--ed-muted);
 }
-.deck-timeline {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  list-style: none;
-  gap: 28px;
-  margin-top: 40px;
-}
-.deck-timeline li {
-  padding-top: 20px;
-  border-top: 1px solid var(--ed-border);
-}
-.deck-timeline h3 {
-  font-size: 24px;
-}
 /* Slide 06: a bad day on the risk gauge. The needle drifts into Defensive, recovers without
    loosening it, then falls into Halted; the caption and the matching mode card follow along. */
 .deck-risk {
@@ -1083,17 +1057,6 @@
   max-width: 820px;
   color: var(--ed-muted);
   font-size: 13px;
-}
-.deck-columns {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 60px;
-  margin-top: 36px;
-  max-width: 850px;
-}
-.deck-columns > div {
-  border-top: 1px solid var(--ed-border);
-  padding-top: 20px;
 }
 /* Slide 03: the four screening stages light up in turn while one example pick is scored,
    annotated by the Shortlist agent and pinned to the watchlist. Each stage gets 18% of the
@@ -1738,6 +1701,149 @@ html[data-edition="night"] .deck-shot-paper {
   font-size: 13px;
   color: var(--ed-muted);
 }
+.deck-pillars {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 20px;
+  list-style: none;
+  margin-top: 24px;
+  max-width: 1120px;
+}
+.deck-pillars li {
+  display: flex;
+  flex-direction: column;
+  padding: 20px 22px;
+  border: 1px solid var(--ed-border);
+  border-top: 2px solid var(--ed-logo);
+  border-radius: 12px;
+  background: var(--ed-surface);
+}
+.deck-pillars h3 {
+  font-size: 22px;
+  margin: 10px 0 10px;
+}
+.deck-pillars p {
+  color: var(--ed-muted);
+  font-size: 14.5px;
+  line-height: 1.55;
+}
+.deck-pillar-viz {
+  margin: 12px 0 6px;
+  padding: 10px 12px;
+  min-height: 68px;
+  border: 1px solid var(--ed-border);
+  border-radius: 8px;
+  background: var(--ed-bg);
+  font-family: var(--ed-mono);
+}
+.deck-viz-chain {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+.deck-viz-chain span {
+  padding: 4px 7px;
+  border: 1px solid var(--ed-border);
+  border-radius: 6px;
+  background: var(--ed-surface);
+  color: var(--ed-fg);
+  font-size: 11px;
+  animation: deck-chain-step 6s ease-in-out infinite;
+  animation-delay: calc(var(--i) * 1.5s);
+}
+.deck-viz-chain i {
+  font-style: normal;
+  color: var(--ed-muted);
+  font-size: 11px;
+}
+@keyframes deck-chain-step {
+  0%, 22% {
+    border-color: var(--ed-logo);
+    background: var(--ed-accent-soft);
+    color: var(--ed-logo);
+  }
+  26%, 100% {
+    border-color: var(--ed-border);
+    background: var(--ed-surface);
+    color: var(--ed-fg);
+  }
+}
+.deck-viz-replay {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 6px;
+}
+.deck-replay-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: 10.5px;
+  color: var(--ed-logo);
+}
+.deck-replay-head span:last-child {
+  color: var(--ed-muted);
+}
+.deck-replay-bar {
+  position: relative;
+  height: 4px;
+  border-radius: 99px;
+  background: var(--ed-border);
+}
+.deck-replay-fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  border-radius: 99px;
+  background: var(--ed-logo);
+  animation: deck-replay-fill 6s linear infinite;
+}
+.deck-replay-dot {
+  position: absolute;
+  top: 50%;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--ed-logo);
+  transform: translate(-50%, -50%);
+  animation: deck-replay-dot 6s linear infinite;
+}
+.deck-replay-times {
+  display: flex;
+  justify-content: space-between;
+  font-size: 10px;
+  color: var(--ed-muted);
+}
+@keyframes deck-replay-fill {
+  0% { width: 8%; }
+  85%, 100% { width: 92%; }
+}
+@keyframes deck-replay-dot {
+  0% { left: 8%; }
+  85%, 100% { left: 92%; }
+}
+.deck-viz-guard {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 3px;
+}
+.deck-viz-guard p {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--ed-muted);
+}
+.deck-viz-guard b {
+  font-weight: 500;
+}
+.deck-viz-guard .is-ok {
+  color: var(--ed-logo);
+}
+.deck-viz-guard .is-amber {
+  color: var(--ed-amber);
+}
 .deck-next-links {
   display: flex;
   flex-wrap: wrap;
@@ -1848,10 +1954,8 @@ html[data-edition="night"] .deck-shot-paper {
   .deck-slide h2 {
     font-size: clamp(40px, 4.2vw, 58px);
   }
-  .deck-columns,
   .deck-fence,
   .deck-anatomy,
-  .deck-timeline,
   .deck-risk {
     margin-top: 28px;
   }
@@ -1888,17 +1992,10 @@ html[data-edition="night"] .deck-shot-paper {
   .deck-poster-card {
     transform: rotateY(-10deg) rotateX(3deg);
   }
-  .deck-timeline {
-    grid-template-columns: repeat(2, 1fr);
-  }
   .deck-fence {
     --deck-card-w: 250px;
     --deck-bounce: 36px;
     gap: 0 32px;
-  }
-  .deck-gates {
-    grid-template-columns: repeat(4, 1fr);
-    gap: 20px;
   }
   .deck-anatomy {
     gap: 24px;
@@ -1960,10 +2057,6 @@ html[data-edition="night"] .deck-shot-paper {
   .deck-frame {
     padding: 0 16px;
     font-size: 13px;
-  }
-  .deck-columns {
-    grid-template-columns: 1fr;
-    gap: 24px;
   }
   .deck-risk-modes,
   .deck-risk-always {
@@ -2053,9 +2146,6 @@ html[data-edition="night"] .deck-shot-paper {
   .deck-terminal {
     padding-block: 12px;
   }
-  .deck-gates {
-    grid-template-columns: repeat(2, 1fr);
-  }
   .deck-session-chart {
     aspect-ratio: 1000 / 320;
   }
@@ -2075,10 +2165,9 @@ html[data-edition="night"] .deck-shot-paper {
   .deck-anatomy {
     grid-template-columns: 1fr;
   }
-}
-@media (max-width: 380px) {
-  .deck-timeline {
+  .deck-pillars {
     grid-template-columns: 1fr;
+    gap: 14px;
   }
 }
 @media (prefers-reduced-motion: reduce) {
@@ -2202,6 +2291,17 @@ html[data-edition="night"] .deck-shot-paper {
     position: static;
     opacity: 1;
     padding: 12px 20px;
+  }
+  .deck-viz-chain span,
+  .deck-replay-fill,
+  .deck-replay-dot {
+    animation: none;
+  }
+  .deck-replay-fill {
+    width: 68%;
+  }
+  .deck-replay-dot {
+    left: 68%;
   }
 }
 @media print {

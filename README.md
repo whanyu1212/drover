@@ -4,7 +4,7 @@
 
 Plan-driven AI paper-trading system for the **Moomoo SG x Qoder AI Trading Agent Challenge**.
 
-**Drover Live (dashboard):** [drover-web.vercel.app](https://drover-web.vercel.app). It shows demo data unless connected to a local dashboard API.
+**Drover Live (dashboard):** [drover-web-seven.vercel.app](https://drover-web-seven.vercel.app). It shows demo data unless connected to a local dashboard API.
 
 ## How It Works
 
