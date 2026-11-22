@@ -15,6 +15,7 @@ from drover.core.models import (
     DecisionTurn,
     OrderRequest,
     OrderSide,
+    OrderStatus,
     PlanStance,
     Position,
 )
@@ -31,6 +32,7 @@ from drover.research.replay import (
     ReplaySession,
     run_replay,
 )
+from tests.research.replay_observer import observe_before_frames
 
 SYMBOL = "US.NVDA"
 SESSION_OPEN = datetime(2026, 11, 16, 14, 30, tzinfo=UTC)
@@ -142,21 +144,37 @@ async def test_bar_revision_waits_for_frame(session: ReplaySession) -> None:
     now = session.frames[0].at
     broker = ReplayBroker(session.starting_cash, lambda: now)
     broker.apply_market_data(session.frames[0])
+    day = session.session_date
+
+    async def history() -> list[Bar]:
+        return await broker.get_history_bars(SYMBOL, BarInterval.M15, start=day, end=day)
+
     assert await broker.get_bars(SYMBOL, BarInterval.M15, 10) == []
+    assert await history() == []
     assert await broker.get_quotes((SYMBOL,)) == list(session.frames[0].quotes)
 
     forming_bar = original_bar.model_copy(update={"close": 142, "volume": 90_000})
     now = original_bar.end - timedelta(seconds=1)
     broker.apply_market_data(ReplayFrame(at=now, bars=(forming_bar,)))
     assert await broker.get_bars(SYMBOL, BarInterval.M15, 10) == [forming_bar]
+    assert await history() == []  # History never serves forming bars.
 
     now = original_bar.end
-    broker.apply_market_data(ReplayFrame(at=now))
     assert await broker.get_bars(SYMBOL, BarInterval.M15, 10) == []
+    assert await history() == []
+
+    now = original_frame.at - timedelta(microseconds=1)
+    assert now > original_bar.end
+    broker.apply_market_data(ReplayFrame(at=now))
+    with pytest.raises(ReplayError, match="out of order"):
+        broker.apply_market_data(original_frame)
+    assert await broker.get_bars(SYMBOL, BarInterval.M15, 10) == []
+    assert await history() == []
 
     now = original_frame.at
     broker.apply_market_data(original_frame)
     assert await broker.get_bars(SYMBOL, BarInterval.M15, 10) == [original_bar]
+    assert await history() == [original_bar]
     assert await broker.get_quotes((SYMBOL,)) == [original_quote]
 
     now += timedelta(minutes=1)
@@ -165,14 +183,19 @@ async def test_bar_revision_waits_for_frame(session: ReplaySession) -> None:
     assert await broker.get_quotes((SYMBOL,)) == []
     with pytest.raises(ReplayError, match="out of order"):
         broker.apply_market_data(correction_frame)
-    day = session.session_date
-    observed = await broker.get_history_bars(SYMBOL, BarInterval.M15, start=day, end=day)
-    assert observed == [original_bar]
+    assert await history() == [original_bar]
 
     now = corrected_at
     broker.apply_market_data(correction_frame)
     assert await broker.get_bars(SYMBOL, BarInterval.M15, 10) == [corrected_bar]
+    assert await history() == [corrected_bar]
     assert await broker.get_quotes((SYMBOL,)) == [later_quote]
+
+    # A close actually received at its end is eligible for history immediately.
+    now = original_bar.end + timedelta(minutes=15)
+    on_time_close = original_bar.model_copy(update={"end": now})
+    broker.apply_market_data(ReplayFrame(at=now, bars=(on_time_close,)))
+    assert await history() == [corrected_bar, on_time_close]
 
 
 async def test_late_bar_drives_core(session: ReplaySession) -> None:
@@ -255,11 +278,17 @@ async def test_captured_timeout_skips_plans(session: ReplaySession) -> None:
     assert result.plan_revisions == result.order_intents == ()
 
 
-async def test_turn_spans_frames(session: ReplaySession, stored_runs: list[AgentRunRecord]) -> None:
+async def test_turn_spans_frames(
+    session: ReplaySession, stored_runs: list[AgentRunRecord], monkeypatch: pytest.MonkeyPatch
+) -> None:
     spanning, started, output = _spanning(session)
+    snapshots = observe_before_frames(
+        monkeypatch, (output.at,), lambda store: (store.plan(SYMBOL), store.orders())
+    )
 
     result = await run_replay(spanning)
 
+    assert snapshots[output.at] == (None, [])
     entry_run = stored_runs[0]
     assert entry_run.decision_turn is not None
     assert (entry_run.started_at, entry_run.decision_turn.available_at) == (started.at, output.at)
@@ -580,6 +609,36 @@ async def test_mismatched_symbols_fail(session: ReplaySession) -> None:
         await run_replay(session.model_copy(update={"frames": (start, opened, failed, *rest)}))
 
 
+async def test_fill_and_order_status_wait_for_receipt(
+    session: ReplaySession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    start, opened, entry, fill_frame, *_ = session.frames
+    [recorded_fill] = fill_frame.fills
+    check_at = fill_frame.at + timedelta(microseconds=1)
+    tape = _revalidated(session, (start, opened, entry, fill_frame, ReplayFrame(at=check_at)))
+    snapshots = observe_before_frames(
+        monkeypatch, (fill_frame.at, check_at), lambda store: (store.orders(), store.fills())
+    )
+
+    result = await run_replay(tape)
+
+    ([working], before_fills) = snapshots[fill_frame.at]
+    assert working.ref == recorded_fill.ref
+    assert (working.status, working.filled_qty) == (OrderStatus.SUBMITTED, 0)
+    assert before_fills == []
+
+    ([partial], [fill]) = snapshots[check_at]
+    assert partial.order_id == working.order_id == fill.order_id
+    assert (partial.status, partial.filled_qty) == (OrderStatus.PARTIALLY_FILLED, recorded_fill.qty)
+    assert (fill.ref, fill.qty, fill.price, fill.ts) == (
+        recorded_fill.ref,
+        recorded_fill.qty,
+        recorded_fill.price,
+        fill_frame.at,
+    )
+    assert result.fills == (fill,)
+
+
 async def test_missing_fill_order_fails(session: ReplaySession) -> None:
     start, opened, entry, fill_frame, *rest = session.frames
     [fill] = fill_frame.fills
@@ -644,16 +703,21 @@ async def test_pre_open_quote_waits_for_receipt(session: ReplaySession) -> None:
     earlier_at = SESSION_OPEN - timedelta(minutes=10)
     pre_open_at = SESSION_OPEN - timedelta(minutes=5)
     pre_open_quote = quote.model_copy(update={"ts": SESSION_OPEN, "last_price": 141.5})
+    receipt = ReplayFrame(at=pre_open_at, quotes=(pre_open_quote,))
 
     clock = earlier_at
     broker = ReplayBroker(session.starting_cash, lambda: clock)
     broker.apply_market_data(ReplayFrame(at=earlier_at, quotes=(quote,)))
     assert await broker.get_quotes([SYMBOL]) == [quote]
 
-    clock = pre_open_at
+    clock = pre_open_at - timedelta(microseconds=1)
+    with pytest.raises(ReplayError, match="out of order"):
+        broker.apply_market_data(receipt)
     assert await broker.get_quotes([SYMBOL]) == []
 
-    broker.apply_market_data(ReplayFrame(at=pre_open_at, quotes=(pre_open_quote,)))
+    clock = pre_open_at
+    assert await broker.get_quotes([SYMBOL]) == []
+    broker.apply_market_data(receipt)
     assert await broker.get_quotes([SYMBOL]) == [pre_open_quote]
 
 

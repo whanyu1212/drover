@@ -64,6 +64,7 @@ from tests.core.fixed_session import (
     record_rebreak,
     record_session,
 )
+from tests.research.replay_observer import observe_before_frames
 
 SESSION_DATE = SESSION_OPEN.date()
 NEXT_DAY = timedelta(days=1)  # 17 Nov 2026 is a Tuesday.
@@ -255,6 +256,35 @@ async def test_screen_replaces_watchlist(discovery: Recording, replayed: Replaye
     )
 
 
+async def test_screen_results_wait_for_output(
+    discovery: Recording, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = discovery.export()
+    output = _screen_frame(session)
+    [screen] = output.screens
+    check_at = output.at + timedelta(microseconds=1)
+    frames = (
+        *[frame for frame in session.frames if frame.at <= output.at],
+        ReplayFrame(at=check_at),
+    )
+    tape = ReplaySession.model_validate({**session.model_dump(), "frames": frames})
+
+    def screen_state(store: StateStore) -> tuple[tuple[str, ...], list[Bar]]:
+        # The seed universe is recorded in history, but has no committed shortlist rows yet.
+        return store.watchlist_history()[-1].symbols, store.bars(ADDED, BarInterval.M15, 10)
+
+    snapshots = observe_before_frames(monkeypatch, (output.at, check_at), screen_state)
+
+    await discovery.replay(tape)
+
+    assert screen.started_at < output.at
+    assert snapshots[output.at] == ((SYMBOL,), [])
+    assert screen.primed_bars
+    symbols, bars = snapshots[check_at]
+    assert symbols == (ADDED,)
+    assert bars == sorted(screen.primed_bars, key=lambda bar: bar.end)
+
+
 async def test_primed_bars_fire_nothing(discovery: Recording, replayed: ReplayedStore) -> None:
     """The screen's backfill reaches the store directly, never the core as bar closes."""
     session = discovery.export()
@@ -441,6 +471,43 @@ async def test_news_starts_turn(news: Recording, replayed: ReplayedStore) -> Non
     assert _news_lines(news_run) == _news_lines(recorded_news_run)
     assert _trigger_lines(news_run) == ["Triggers (1): NEWS@Mon 16 Nov 10:30 ET {'count': 1}"]
     assert replayed.pending == []
+
+
+async def test_news_waits_for_delivery_frame(
+    news: Recording, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = news.export()
+    [delivery] = [frame for frame in session.frames if frame.news]
+    [recorded_trigger] = delivery.news
+    check_at = delivery.at + timedelta(microseconds=1)
+    frames = (
+        *[frame for frame in session.frames if frame.at <= delivery.at],
+        ReplayFrame(at=check_at),
+    )
+    tape = ReplaySession.model_validate({**session.model_dump(), "frames": frames})
+
+    def news_state(
+        store: StateStore,
+    ) -> tuple[list[tuple[PendingTrigger, int | None]], list[AgentRunRecord]]:
+        return store.trigger_history(TriggerType.NEWS), store.agent_runs(limit=-1)
+
+    snapshots = observe_before_frames(monkeypatch, (delivery.at, check_at), news_state)
+
+    await news.replay(tape)
+
+    before_history, before_runs = snapshots[delivery.at]
+    assert before_history == []  # No NEWS in the mailbox, pending or already consumed.
+    assert before_runs and not any(_news_lines(run) for run in before_runs)
+
+    [(trigger, consumer_id)], after_runs = snapshots[check_at]
+    [consumer] = [run for run in after_runs if _news_lines(run)]
+    assert (trigger.symbol, trigger.ts, trigger.details) == (
+        recorded_trigger.symbol,
+        recorded_trigger.ts,
+        recorded_trigger.details,
+    )
+    assert consumer_id is not None and consumer_id == consumer.run_id
+    assert consumer.started_at == delivery.at
 
 
 async def test_missing_news_fails(news: Recording) -> None:
