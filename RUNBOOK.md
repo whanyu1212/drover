@@ -14,6 +14,9 @@ How to run one supervised regular session on a moomoo paper account. Times are N
 
 Early closes (13:00 ET, such as the day after Thanksgiving) move the gate to 12:45 ET.
 
+For the VM instead of the local Mac, see [Compute Engine delivery](deploy/gce/README.md).
+The same rehearsal, startup reconciliation, and operator handoff requirements apply.
+
 ## Challenge cutover checklist
 
 Use this checklist before the first supervised challenge session. Run the [drills](#drills)
