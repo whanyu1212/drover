@@ -3,6 +3,7 @@
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Literal
 
 import pytest
 from pydantic import ValidationError
@@ -380,6 +381,170 @@ def test_rejects_start_after_output() -> None:
             started_at=SESSION_OPEN + timedelta(seconds=1),
             available_at=SESSION_OPEN,
         )
+    with pytest.raises(
+        ValidationError, match=r"interrupted decision .* cannot have an available_at"
+    ):
+        ReplayDecision(
+            label="SYMBOL_EVAL",
+            symbols=(SYMBOL,),
+            started_at=SESSION_OPEN,
+            available_at=SESSION_OPEN,
+            outcome="interrupted",
+        )
+
+
+def test_migrates_legacy_timed_out_field() -> None:
+    legacy = ReplayDecision.model_validate(
+        {"label": "SYMBOL_EVAL", "symbols": [SYMBOL], "timed_out": True}
+    )
+    assert legacy.outcome == "timed_out"
+    assert "timed_out" not in legacy.model_dump()
+    with pytest.raises(ValidationError, match="timed_out disagrees with outcome"):
+        ReplayDecision.model_validate(
+            {
+                "label": "SYMBOL_EVAL",
+                "symbols": [SYMBOL],
+                "timed_out": True,
+                "outcome": "returned",
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    ("outcome", "available_at", "completed", "message"),
+    [
+        ("returned", SESSION_OPEN, False, "did not finish processing its proposals"),
+        ("failed", SESSION_OPEN, False, "did not finish processing its proposals"),
+    ],
+)
+def test_from_run_rejects_incomplete(
+    outcome: Literal["returned", "timed_out", "failed", "interrupted"],
+    available_at: datetime | None,
+    completed: bool,
+    message: str,
+) -> None:
+    record = AgentRunRecord(
+        run_id=7,
+        lane=2,
+        role="decision",
+        symbols=(SYMBOL,),
+        prompt="",
+        accepted_count=0,
+        duration_s=1.0,
+        started_at=SESSION_OPEN,
+        completed=completed,
+        decision_turn=DecisionTurn(
+            label="SYMBOL_EVAL",
+            available_at=available_at,
+            outcome=outcome,
+        ),
+    )
+    with pytest.raises(ReplayError, match=message):
+        ReplayDecision.from_run(record)
+
+
+async def test_replays_failed_turn_and_backoff(
+    session: ReplaySession, stored_runs: list[AgentRunRecord]
+) -> None:
+    start, opened, entry, *_ = session.frames
+    [proposal] = entry.decisions
+    failed = ReplayDecision(
+        label=proposal.label,
+        symbols=proposal.symbols,
+        started_at=entry.at,
+        available_at=entry.at,
+        outcome="failed",
+    )
+    failed_frame = entry.model_copy(update={"decisions": (failed,)})
+    in_backoff = ReplayFrame(at=entry.at + timedelta(seconds=3))
+    retry_at = entry.at + timedelta(seconds=5)
+    retry = ReplayFrame(
+        at=retry_at,
+        decisions=(proposal.model_copy(update={"started_at": retry_at, "available_at": retry_at}),),
+    )
+
+    result = await run_replay(
+        _revalidated(session, (start, opened, failed_frame, in_backoff, retry))
+    )
+
+    assert len(stored_runs) == 2
+    assert (stored_runs[0].completed, stored_runs[0].accepted_count) == (True, 0)
+    assert stored_runs[0].decision_turn is not None
+    assert stored_runs[0].decision_turn.outcome == "failed"
+    assert (stored_runs[1].started_at, stored_runs[1].accepted_count) == (retry_at, 1)
+    assert result.plan_revisions[0].updated_at == retry_at
+    assert result.order_intents[0].side is OrderSide.BUY
+
+
+async def test_replays_interrupted_turn_and_retry(
+    session: ReplaySession, stored_runs: list[AgentRunRecord]
+) -> None:
+    start, opened, entry, *_ = session.frames
+    [proposal] = entry.decisions
+    interrupted = ReplayDecision(
+        label=proposal.label,
+        symbols=proposal.symbols,
+        plans=proposal.plans,
+        started_at=entry.at,
+        outcome="interrupted",
+    )
+    started = entry.model_copy(update={"decisions": ()})
+    ended = ReplayFrame(at=entry.at + timedelta(seconds=2), decisions=(interrupted,))
+    resumed_at = entry.at + timedelta(seconds=4)
+    resumed = ReplayFrame(
+        at=resumed_at,
+        decisions=(
+            proposal.model_copy(update={"started_at": resumed_at, "available_at": resumed_at}),
+        ),
+    )
+
+    result = await run_replay(_revalidated(session, (start, opened, started, ended, resumed)))
+
+    assert len(stored_runs) == 2
+    first_turn = stored_runs[0].decision_turn
+    assert first_turn is not None
+    assert (
+        stored_runs[0].completed,
+        stored_runs[0].accepted_count,
+        first_turn.outcome,
+        first_turn.available_at,
+        first_turn.submissions,
+    ) == (False, 0, "interrupted", None, proposal.plans)
+    assert (stored_runs[1].started_at, stored_runs[1].accepted_count) == (resumed_at, 1)
+    assert result.plan_revisions[0].updated_at == resumed_at
+    assert result.order_intents[0].side is OrderSide.BUY
+
+
+async def test_replays_failed_pre_close_review(
+    session: ReplaySession, stored_runs: list[AgentRunRecord]
+) -> None:
+    start, opened, entry, filled, _, pre_close, *_ = session.frames
+    failed_review = ReplayDecision(
+        label="PORTFOLIO_REVIEW:PRE_CLOSE",
+        symbols=(SYMBOL,),
+        started_at=pre_close.at,
+        available_at=pre_close.at,
+        outcome="failed",
+    )
+    [entry_quote] = entry.quotes
+    pre_close_frame = pre_close.model_copy(
+        update={
+            "quotes": (entry_quote.model_copy(update={"ts": pre_close.at}),),
+            "decisions": (failed_review,),
+        }
+    )
+
+    result = await run_replay(
+        _revalidated(session, (start, opened, entry, filled, pre_close_frame))
+    )
+
+    review_run = stored_runs[-1]
+    assert review_run.lane == 1 and review_run.completed is True
+    assert review_run.decision_turn is not None
+    assert review_run.decision_turn.outcome == "failed"
+    assert result.plan_revisions[-1].stance is PlanStance.EXIT
+    assert result.order_intents[-1].side is OrderSide.SELL
+    assert result.order_intents[-1].qty == 100
 
 
 async def test_unused_decision_fails(session: ReplaySession) -> None:

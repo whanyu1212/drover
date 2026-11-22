@@ -1,5 +1,6 @@
 """Export recorded sessions from a state database and replay them."""
 
+import asyncio
 import json
 import shutil
 import sqlite3
@@ -11,11 +12,13 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from functools import partial
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import pytest
 from pydantic import ValidationError
+from qoder_agent_sdk import SdkMcpTool
 
+from drover.agent.runtime import AgentRole, AgentRun
 from drover.broker.fake import FakeBroker
 from drover.core.market_calendar import NEW_YORK
 from drover.core.models import (
@@ -116,6 +119,7 @@ def _record_turn(
     started_at: datetime,
     available_at: datetime | None,
     outcome: Literal["returned", "timed_out", "failed", "interrupted"] = "returned",
+    completed: bool = True,
     consumed_trigger_ids: Sequence[int] = (),
 ) -> None:
     store.record_agent_run(
@@ -127,6 +131,7 @@ def _record_turn(
             accepted_count=0,
             duration_s=0.0,
             started_at=started_at,
+            completed=completed,
             decision_turn=DecisionTurn(
                 label="SYMBOL_EVAL", available_at=available_at, outcome=outcome
             ),
@@ -893,20 +898,10 @@ def _open_position(store: StateStore) -> None:
     _record_startup(store, positions=(held,))
 
 
-def _failed_turn(store: StateStore) -> None:
+def _incomplete_turn(store: StateStore) -> None:
     _record_startup(store)
     at = SESSION_OPEN + timedelta(seconds=5)
-    _record_turn(store, started_at=at, available_at=at, outcome="failed")
-
-
-def _interrupted_turn(store: StateStore) -> None:
-    _record_startup(store)
-    _record_turn(
-        store,
-        started_at=SESSION_OPEN + timedelta(seconds=5),
-        available_at=None,
-        outcome="interrupted",
-    )
+    _record_turn(store, started_at=at, available_at=at, outcome="returned", completed=False)
 
 
 def _account_only_after_first_quotes(store: StateStore) -> None:
@@ -1040,8 +1035,7 @@ def test_rejection_follows_tick_receipt(
     ("record", "message"),
     [
         (_open_position, f"starts with open positions in {SYMBOL}"),
-        (_failed_turn, "run 1 failed before applying its proposals"),
-        (_interrupted_turn, "run 1 interrupted before applying its proposals"),
+        (_incomplete_turn, "run 1 did not finish processing its proposals"),
         (_account_only_after_first_quotes, "no account history between the startup"),
         (_started_the_day_before, "no core startup was recorded on 2026-11-16"),
         (_carried_order, "orders order-1 were open before the startup"),
@@ -1094,7 +1088,7 @@ def test_unsupported_recording_is_refused(
 
 
 def test_window_drops_later_failure(tmp_path: Path) -> None:
-    """A turn that fails after the window leaves no output inside it to refuse."""
+    """An incomplete turn after the window leaves no output inside it to refuse."""
     path = tmp_path / "recording.db"
     with closing(StateStore(path)) as store:
         _record_startup(store)
@@ -1102,7 +1096,8 @@ def test_window_drops_later_failure(tmp_path: Path) -> None:
             store,
             started_at=SESSION_OPEN,
             available_at=SESSION_OPEN + timedelta(seconds=5),
-            outcome="failed",
+            outcome="returned",
+            completed=False,
         )
         store.upsert_quotes(
             [_quote(SESSION_OPEN + timedelta(seconds=5))],
@@ -1113,8 +1108,198 @@ def test_window_drops_later_failure(tmp_path: Path) -> None:
 
     assert session.frames[-1].at == SESSION_OPEN
     assert not any(frame.decisions for frame in session.frames)
-    with pytest.raises(ReplayError, match="run 1 failed before applying its proposals"):
+    with pytest.raises(ReplayError, match="run 1 did not finish processing its proposals"):
         export_database(path, SESSION_DATE)
+
+
+async def test_exports_failed_turn_and_retry(tmp_path: Path) -> None:
+    """A failed Decision turn exports, keeps its triggers pending, and replays to the retry."""
+    path = tmp_path / "paper.db"
+    entry_at = FIRST_BAR_CLOSE + timedelta(seconds=6)
+    backoff_at = entry_at + timedelta(seconds=3)
+    retry_at = entry_at + timedelta(seconds=5)
+    fill_at = entry_at + timedelta(seconds=10)
+    clock = Clock(STARTED)
+    broker = FakeBroker(cash=STARTING_CASH, clock=clock)
+    set_price(broker, STARTED, 141.0)
+    attempts = 0
+
+    async def fail_once(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]) -> AgentRun:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("transient runner failure")
+        return await run_decision(role, prompt, tools)
+
+    with closing(StateStore(path)) as store:
+        core = fixed_core(store, broker, clock, fail_once)
+        await core.startup()
+        for at in (SESSION_OPEN, entry_at, backoff_at, retry_at, fill_at):
+            clock.now = at
+            if at == entry_at:
+                publish_first_bar(broker, entry_at)
+            elif at == fill_at:
+                [order] = store.orders(open_only=True)
+                broker.fill(order.order_id, 100, 142.20)
+            await core.step()
+        recorded = store.session_activity(STARTED, fill_at + timedelta(microseconds=1))
+
+    exported = export_database(path, SESSION_DATE)
+    outcomes = [d.outcome for frame in exported.frames for d in frame.decisions]
+    assert outcomes == ["failed", "returned", "returned"]
+
+    result = await run_replay(exported)
+    assert result.plan_revisions == recorded.plan_revisions
+    assert result.fills == recorded.fills
+    assert [
+        (order.symbol, order.side, order.qty, order.limit_price, order.ref)
+        for order in recorded.orders
+    ] == [
+        (intent.symbol, intent.side, intent.qty, intent.limit_price, intent.ref)
+        for intent in result.order_intents
+    ]
+
+
+async def test_exports_interrupted_turn_and_restart(tmp_path: Path) -> None:
+    """An interrupted Decision turn exports, leaves triggers pending, and replays past restart."""
+    path = tmp_path / "paper.db"
+    entry_at = FIRST_BAR_CLOSE + timedelta(seconds=6)
+    restarted_at = entry_at + timedelta(seconds=4)
+    retry_at = entry_at + timedelta(seconds=6)
+    fill_at = entry_at + timedelta(seconds=11)
+    clock = Clock(STARTED)
+    broker = FakeBroker(cash=STARTING_CASH, clock=clock)
+    set_price(broker, STARTED, 141.0)
+
+    async def interrupt_runner(
+        role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]
+    ) -> AgentRun:
+        clock.now += timedelta(seconds=2)
+        raise asyncio.CancelledError("session interrupted")
+
+    with closing(StateStore(path)) as store:
+        core = fixed_core(store, broker, clock, interrupt_runner)
+        await core.startup()
+        clock.now = SESSION_OPEN
+        await core.step()
+        clock.now = entry_at
+        publish_first_bar(broker, entry_at)
+        with pytest.raises(asyncio.CancelledError):
+            await core.step()
+
+        clock.now = restarted_at
+        restarted = fixed_core(store, broker, clock, run_decision)
+        await restarted.startup()
+        for at in (retry_at, fill_at):
+            clock.now = at
+            if at == fill_at:
+                [order] = store.orders(open_only=True)
+                broker.fill(order.order_id, 100, 142.20)
+            await restarted.step()
+        recorded = store.session_activity(STARTED, fill_at + timedelta(microseconds=1))
+
+    exported = export_database(path, SESSION_DATE)
+    decisions = [d for frame in exported.frames for d in frame.decisions]
+    assert [(d.outcome, d.available_at) for d in decisions] == [
+        ("interrupted", None),
+        ("returned", retry_at),
+        ("returned", fill_at),
+    ]
+
+    result = await run_replay(exported)
+    assert result.plan_revisions == recorded.plan_revisions
+    assert result.fills == recorded.fills
+    assert [
+        (order.symbol, order.side, order.qty, order.limit_price, order.ref)
+        for order in recorded.orders
+    ] == [
+        (intent.symbol, intent.side, intent.qty, intent.limit_price, intent.ref)
+        for intent in result.order_intents
+    ]
+
+
+async def test_news_failed_turn_and_until(tmp_path: Path) -> None:
+    """A NEWS-triggered failed turn keeps its NEWS trigger even when `--until` drops the retry."""
+    path = tmp_path / "paper.db"
+    news_at = SESSION_OPEN + timedelta(seconds=2)
+    fail_at = SESSION_OPEN + timedelta(seconds=5)
+    retry_at = SESSION_OPEN + timedelta(seconds=10)
+    clock = Clock(STARTED)
+    broker = FakeBroker(cash=STARTING_CASH, clock=clock)
+    set_price(broker, STARTED, 141.0)
+    attempts = 0
+
+    async def fail_first(
+        role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]
+    ) -> AgentRun:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("transient news turn failure")
+        return await run_decision(role, prompt, tools)
+
+    with closing(StateStore(path)) as store:
+        core = fixed_core(store, broker, clock, fail_first)
+        await core.startup()
+        clock.now = SESSION_OPEN
+        await core.step()
+        clock.now = news_at
+        _record_news(store, news_at)
+        for at in (fail_at, retry_at):
+            clock.now = at
+            await core.step()
+        recorded = store.session_activity(STARTED, retry_at + timedelta(microseconds=1))
+
+    exported = export_database(path, SESSION_DATE)
+    assert [(frame.at, len(frame.news)) for frame in exported.frames if frame.news] == [
+        (fail_at, 1)
+    ]
+    result = await run_replay(exported)
+    assert result.plan_revisions == recorded.plan_revisions
+
+    cut = export_database(
+        path, SESSION_DATE, until=(retry_at - timedelta(seconds=1)).astimezone(NEW_YORK).time()
+    )
+    assert [(frame.at, len(frame.news)) for frame in cut.frames if frame.news] == [(fail_at, 1)]
+    assert [(d.outcome, frame.at) for frame in cut.frames for d in frame.decisions] == [
+        ("failed", fail_at)
+    ]
+    cut_result = await run_replay(cut)
+    assert cut_result.plan_revisions == ()
+
+
+def test_until_drops_mid_interrupted_turn(tmp_path: Path) -> None:
+    """A window ending before an interrupted turn's end drops it; full export keeps it."""
+    path = tmp_path / "recording.db"
+    started_at = SESSION_OPEN + timedelta(seconds=5)
+    ended_at = started_at + timedelta(seconds=4)
+    with closing(StateStore(path)) as store:
+        _record_startup(store)
+        store.record_agent_run(
+            AgentRunRecord(
+                lane=2,
+                role="decision",
+                symbols=(SYMBOL,),
+                prompt="",
+                accepted_count=0,
+                duration_s=4.0,
+                started_at=started_at,
+                completed=False,
+                decision_turn=DecisionTurn(
+                    label="SYMBOL_EVAL", available_at=None, outcome="interrupted"
+                ),
+            )
+        )
+
+    cut = export_database(
+        path, SESSION_DATE, until=(started_at + timedelta(seconds=2)).astimezone(NEW_YORK).time()
+    )
+    assert not any(frame.decisions for frame in cut.frames)
+
+    full = export_database(path, SESSION_DATE)
+    assert [(frame.at, d.outcome) for frame in full.frames for d in frame.decisions] == [
+        (ended_at, "interrupted")
+    ]
 
 
 def test_refuses_older_schema(tmp_path: Path) -> None:

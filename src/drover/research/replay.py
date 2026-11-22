@@ -12,7 +12,7 @@ from itertools import count, pairwise
 from math import isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Annotated, Any, Literal, Self
+from typing import Annotated, Any, Literal, Self, cast
 
 from pydantic import (
     AwareDatetime,
@@ -118,18 +118,36 @@ class ReplayDecision(_ReplayModel):
     credits: FiniteFloat = Field(default=0.0, ge=0)
     started_at: AwareDatetime | None = None
     available_at: AwareDatetime | None = None
-    timed_out: bool = False
+    outcome: Literal["returned", "timed_out", "failed", "interrupted"] = "returned"
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_timed_out(cls, value: object) -> object:
+        # Older v1 fixtures wrote `timed_out: true` before `outcome` replaced it.
+        if not isinstance(value, dict):
+            return value
+        raw = cast(dict[str, object], value)
+        if "timed_out" not in raw:
+            return raw
+        data = dict(raw)
+        timed_out = data.pop("timed_out")
+        if "outcome" not in data:
+            if timed_out:
+                data["outcome"] = "timed_out"
+        elif bool(timed_out) != (data["outcome"] == "timed_out"):
+            raise ValueError("timed_out disagrees with outcome")
+        return data
 
     @classmethod
     def from_run(cls, run: AgentRunRecord) -> Self:
-        """Convert a captured turn whose scheduler processing finished."""
+        """Convert a captured turn whose scheduler processing finished, or was interrupted."""
         turn = run.decision_turn
         if turn is None:
             raise ReplayError(f"run {run.run_id} has no structured Decision turn")
-        if turn.outcome in ("failed", "interrupted"):
-            raise ReplayError(f"run {run.run_id} {turn.outcome} before applying its proposals")
-        if not run.completed:
+        if turn.outcome != "interrupted" and not run.completed:
             raise ReplayError(f"run {run.run_id} did not finish processing its proposals")
+        if turn.outcome != "interrupted" and turn.available_at is None:
+            raise ReplayError(f"run {run.run_id} has no output availability time")
         return cls(
             label=turn.label,
             symbols=run.symbols,
@@ -137,11 +155,13 @@ class ReplayDecision(_ReplayModel):
             credits=run.credits or 0.0,
             started_at=run.started_at,
             available_at=turn.available_at,
-            timed_out=turn.outcome == "timed_out",
+            outcome=turn.outcome,
         )
 
     @model_validator(mode="after")
     def _starts_before_output(self) -> Self:
+        if self.outcome == "interrupted" and self.available_at is not None:
+            raise ValueError(f"interrupted decision {self.label} cannot have an available_at time")
         if (
             self.started_at is not None
             and self.available_at is not None
@@ -766,7 +786,11 @@ class _RecordedWork:
             response = await submit.handler(args)
             if response.get("is_error"):
                 raise ReplayError(f"recorded submission rejected by tool for {plan.symbol}")
-        return AgentRun(credits=decision.credits, timed_out=decision.timed_out)
+        if decision.outcome == "failed":
+            raise RuntimeError("recorded decision failed")
+        if decision.outcome == "interrupted":
+            raise asyncio.CancelledError("recorded decision interrupted")
+        return AgentRun(credits=decision.credits, timed_out=decision.outcome == "timed_out")
 
     async def start(
         self, turn: _Turn, step_once: Callable[[], Coroutine[Any, Any, bool]], at: datetime
@@ -809,9 +833,19 @@ class _RecordedWork:
 
     async def _finish(self) -> None:
         worker = self._worker
+        turn = self._turn
         assert worker is not None  # Only a started turn finishes.
+        interrupted = (
+            turn is not None
+            and isinstance(turn.work, ReplayDecision)
+            and turn.work.outcome == "interrupted"
+        )
         try:
             await worker
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if not interrupted or (current is not None and current.cancelling() > 0):
+                raise
         finally:
             self._worker = None
             self._turn = None
