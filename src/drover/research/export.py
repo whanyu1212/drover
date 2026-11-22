@@ -62,6 +62,7 @@ from drover.research.replay import (
     ReplayScreen,
     ReplaySession,
     file_sha256,
+    quote_source_limit,
 )
 from drover.risk.config import RiskConfig
 
@@ -285,15 +286,22 @@ def _add_quotes(
     quotes: Sequence[ReceivedQuote],
     window_end: datetime,
 ) -> None:
-    """Add each quote to the frame of its receipt, refusing one stamped after it."""
+    """Add each quote to the frame of its receipt, refusing one stamped past the source limit."""
     for received in quotes:
         if received.received_at >= window_end:
             continue
         quote = received.quote
-        if quote.ts > received.received_at:
+        limit = quote_source_limit(received.received_at)
+        if quote.ts > limit:
+            if limit == received.received_at:
+                raise ReplayError(
+                    f"{quote.symbol} quote has source time {quote.ts.isoformat()}, later than its "
+                    f"receipt at {received.received_at.isoformat()}"
+                )
             raise ReplayError(
-                f"{quote.symbol} quote has source time {quote.ts.isoformat()}, later than its "
-                f"receipt at {received.received_at.isoformat()}"
+                f"{quote.symbol} quote has source time {quote.ts.isoformat()}, later than the "
+                f"session open at {limit.isoformat()} "
+                f"(received at {received.received_at.isoformat()})"
             )
         frames[received.received_at].quotes[quote.symbol] = quote
 

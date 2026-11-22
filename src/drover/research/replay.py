@@ -70,6 +70,19 @@ def file_sha256(path: Path) -> str:
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
+def quote_source_limit(received_at: datetime) -> datetime:
+    """Latest source time a quote received at `received_at` may carry.
+
+    Before a trading day's regular open, moomoo can stamp quotes with that day's 09:30 ET open;
+    from the open onward, and outside trading days, a quote's source time cannot exceed its
+    receipt. Replay still serves every quote only at `received_at`.
+    """
+    session = market_calendar.session_at(received_at)
+    if session is not None and received_at < session.open:
+        return session.open
+    return received_at
+
+
 class _ReplayModel(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
@@ -273,9 +286,12 @@ class ReplayFrame(_ReplayModel):
 
     @model_validator(mode="after")
     def _validate_receipts(self) -> Self:
+        limit = quote_source_limit(self.at)
         for quote in self.quotes:
-            if quote.ts.utcoffset() is None or quote.ts > self.at:
-                raise ValueError(f"{quote.symbol} quote needs a source time at or before {self.at}")
+            if quote.ts.utcoffset() is None:
+                raise ValueError(f"{quote.symbol} quote source time must be timezone-aware")
+            if quote.ts > limit:
+                raise ValueError(f"{quote.symbol} quote needs a source time at or before {limit}")
             prices = (quote.last_price, quote.prev_close, quote.open, quote.high, quote.low)
             if not all(map(isfinite, prices)):
                 raise ValueError(f"{quote.symbol} quote prices must be finite")
