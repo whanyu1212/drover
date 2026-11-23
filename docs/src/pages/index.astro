@@ -411,21 +411,21 @@ const runtimeChips = [
             </div>
             <p class="deck-deploy-link"><span>OAuth · MCP</span></p>
             <div class="deck-deploy-cloud deck-deploy-gcp">
-              <p class="deck-deploy-head"><b>Google Cloud · one VM</b><span class="deck-deploy-status deck-deploy-planned">Planned</span></p>
+              <p class="deck-deploy-head"><b>Google Cloud · GCE VM</b><span class="deck-deploy-status deck-deploy-live">Live</span></p>
               <ul class="deck-deploy-vm">
-                <li class="deck-deploy-box"><strong>drover-core</strong><small>Lanes 0–2, risk, and orders; systemd handles restarts without cluster overhead</small></li>
+                <li class="deck-deploy-box"><strong>drover-core</strong><small>Lanes 0–2, risk, and orders; manual-start systemd user unit (flock-locked, no auto-restart)</small></li>
                 <li class="deck-deploy-box"><strong>Agent sandbox</strong><small>Qoder agents run as local subprocesses with zero broker credentials</small></li>
-                <li class="deck-deploy-box"><strong>SQLite whiteboard</strong><small>Local single-writer state — no network hop, no split-brain</small></li>
-                <li class="deck-deploy-box"><strong>Dashboard API</strong><small>Read-only HTTPS endpoint behind TLS and auth</small></li>
-                <li class="deck-deploy-box deck-deploy-wide"><strong>Backups → Cloud Storage</strong><small>Continuous snapshots; target ≤1 min data loss, &lt;15 min restore</small></li>
+                <li class="deck-deploy-box"><strong>SQLite whiteboard</strong><small>Local WAL single-writer state — no network hop, no split-brain</small></li>
+                <li class="deck-deploy-box"><strong>Dashboard API</strong><small>Read-only FastAPI + SSE on loopback (127.0.0.1:8000) behind Caddy auto-TLS, CORS-locked to Vercel</small></li>
+                <li class="deck-deploy-box deck-deploy-wide"><strong>Access &amp; backups</strong><small>IAP-only SSH and pre-session SQLite .backup snapshots; continuous Cloud Storage backups planned</small></li>
               </ul>
             </div>
-            <p class="deck-deploy-link"><span>HTTPS <br />read-only <br />feed</span></p>
+            <p class="deck-deploy-link"><span>HTTPS <br />read-only <br />SSE</span></p>
             <div class="deck-deploy-cloud deck-deploy-vercel">
               <p class="deck-deploy-head"><b>Vercel</b><span class="deck-deploy-status deck-deploy-live">Live</span></p>
               <div class="deck-deploy-box">
                 <strong>Drover Live</strong>
-                <small>Static site on Vercel — decoupled from trading uptime (demo data until API is live)</small>
+                <small>Static Astro site on Vercel — streams live read-only snapshots from GCE via Caddy HTTPS (falls back to stale/demo states offline)</small>
                 <figure class="deck-shot">
                   <img class="deck-shot-paper" src={withBase('cockpit-light.jpg')} width="1424" height="723" alt="Drover Live showing account equity, a Drover versus SPY performance chart and the watchlist, with demo data" loading="lazy" />
                   <img class="deck-shot-night" src={withBase('cockpit-dark.jpg')} width="1424" height="723" alt="Drover Live showing account equity, a Drover versus SPY performance chart and the watchlist, with demo data" loading="lazy" />
@@ -434,8 +434,8 @@ const runtimeChips = [
               </div>
             </div>
           </div>
-          <p class="deck-deploy-todo"><b>Launch readiness checklist:</b> <span>health checks &amp; alerts</span> <span>secret rotation</span> <span>timed restore drill</span> <span>operator runbook</span></p>
-          <p class="deck-note">Target deployment architecture. The Google Cloud VM isn’t live yet, so uptime and backup targets are design goals rather than measured results.</p>
+          <p class="deck-deploy-todo"><b>Remaining hardening:</b> <span>static IP / custom domain</span> <span>continuous GCS backups</span> <span>remote alerting</span> <span>timed restore drill</span></p>
+          <p class="deck-note">Compute Engine VM (Debian 12, asia-southeast1-b), Caddy HTTPS proxy, and read-only Dashboard API are live and wired to Vercel. drover-core starts manually per session over IAP-only SSH; continuous Cloud Storage backups and remote alerting remain planned.</p>
         </section>
 
         <section class="deck-slide" tabindex="-1" id="reliability" aria-labelledby="reliability-title">
