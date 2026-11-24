@@ -14,6 +14,7 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
+from drover.core.triggers import TriggerConfig
 from drover.research.export import export_database
 from drover.research.replay import ReplayError, ReplaySession, run_replay
 from drover.risk.config import RiskConfig
@@ -27,11 +28,15 @@ def _replay(args: argparse.Namespace) -> None:
 
 def _export(args: argparse.Namespace) -> None:
     config = None if args.config is None else RiskConfig.from_json_file(args.config)
+    trigger_config = (
+        None if args.trigger_config is None else TriggerConfig.from_json_file(args.trigger_config)
+    )
     session = export_database(
         args.database,
         args.session_date,
         initial_state=args.initial_db,
         risk_config=config,
+        trigger_config=trigger_config,
         until=args.until,
     )
     output = f"{session.model_dump_json(indent=2, exclude_defaults=True)}\n"
@@ -66,6 +71,7 @@ def main() -> None:
         help="backup of the database taken before the session's startup",
     )
     export.add_argument("--config", type=Path, help="the session's risk config JSON")
+    export.add_argument("--trigger-config", type=Path, help="the session's trigger config JSON")
     export.add_argument(
         "--until",
         type=time.fromisoformat,

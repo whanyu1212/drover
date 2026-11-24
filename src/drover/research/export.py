@@ -52,6 +52,7 @@ from drover.core.models import (
     WatchlistRevision,
 )
 from drover.core.store import StateStore
+from drover.core.triggers import DEFAULT_TRIGGER_CONFIG, TriggerConfig
 from drover.research.replay import (
     BAR_TICK_INTERVAL,
     ReplayDecision,
@@ -143,6 +144,7 @@ def export_database(
     *,
     initial_state: Path | None = None,
     risk_config: RiskConfig | None = None,
+    trigger_config: TriggerConfig | None = None,
     until: time | None = None,
 ) -> ReplaySession:
     """Open a state database read-only and export one New York session date.
@@ -150,7 +152,7 @@ def export_database(
     A file without a `-wal` beside it is read as a standalone copy, which is how a copied
     database opens at all. Copy a database that is still being written together with its
     `-wal` and `-shm` files, or the copy can miss the latest records. See `export_session`
-    for `initial_state`, `risk_config` and `until`.
+    for `initial_state`, `risk_config`, `trigger_config` and `until`.
 
     Raises:
         ReplayError: a file cannot be read, or the session cannot be exported.
@@ -163,6 +165,7 @@ def export_database(
                 session_date,
                 initial_state=initial_state,
                 risk_config=risk_config,
+                trigger_config=trigger_config,
                 until=until,
             )
     except sqlite3.Error as err:
@@ -175,6 +178,7 @@ def export_session(
     *,
     initial_state: Path | None = None,
     risk_config: RiskConfig | None = None,
+    trigger_config: TriggerConfig | None = None,
     until: time | None = None,
 ) -> ReplaySession:
     """Build the replay input for the session the core started on `session_date`.
@@ -187,6 +191,8 @@ def export_session(
             the session starts with open positions.
         risk_config: the config the session ran, which the fixture keeps without its
             `kill_switch_path`. Without one, replay runs the default config.
+        trigger_config: the trigger detector thresholds the session ran, written in full so
+            later default changes preserve replay behavior. Defaults to `DEFAULT_TRIGGER_CONFIG`.
         until: the New York time the window ends at. Frames after it are dropped, and so are
             the turns and screens whose output arrives after it. Turns, screens, fills and
             restarts after it are not checked, so a session that stops being reproducible
@@ -283,6 +289,7 @@ def export_session(
             if risk_config is None
             else risk_config.model_copy(update={"kill_switch_path": None})
         ),
+        trigger_config=trigger_config or DEFAULT_TRIGGER_CONFIG,
         rejected_cancels=_rejected_cancels(
             store,
             sorted({received.received_at for received in quotes}),

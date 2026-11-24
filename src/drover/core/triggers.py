@@ -8,9 +8,11 @@ Regime-only benchmark symbols are excluded so market-context ticks never wake th
 import asyncio
 import logging
 from collections.abc import Collection, Sequence
-from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Literal
+from pathlib import Path
+from typing import Literal, Self
+
+from pydantic import BaseModel, ConfigDict, Field
 
 from drover.broker.base import BrokerAdapter, BrokerAuthError, BrokerError
 from drover.core.models import (
@@ -30,22 +32,34 @@ logger = logging.getLogger(__name__)
 _LevelSide = Literal["below", "above", "disarmed_up", "disarmed_down", "unanchored"]
 
 
-@dataclass(frozen=True)
-class TriggerConfig:
+class TriggerConfig(BaseModel):
     """Thresholds, hysteresis and cooldown parameters for intraday triggers."""
 
-    cooldown_s: float = 120.0
-    watch_hysteresis_pct: float = 0.005
-    vol_spike_mult: float = 2.5
-    range_spike_mult: float = 2.5
-    vol_baseline_bars: int = 20
-    min_baseline_bars: int = 5
-    bar_deadband_change_pct: float = 0.005
-    bar_deadband_range_pct: float = 0.01
-    news_poll_every_s: float = 180.0
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    cooldown_s: float = Field(default=120.0, ge=0.0)
+    watch_hysteresis_pct: float = Field(default=0.005, ge=0.0, lt=1.0)
+    vol_spike_mult: float = Field(default=2.5, gt=0.0)
+    range_spike_mult: float = Field(default=2.5, gt=0.0)
+    vol_baseline_bars: int = Field(default=20, gt=0)
+    min_baseline_bars: int = Field(default=5, gt=0)
+    bar_deadband_change_pct: float = Field(default=0.005, ge=0.0, lt=1.0)
+    bar_deadband_range_pct: float = Field(default=0.01, ge=0.0, lt=1.0)
+    news_poll_every_s: float = Field(default=180.0, gt=0.0)
+
+    @classmethod
+    def from_json_file(cls, path: Path) -> Self:
+        return cls.model_validate_json(path.read_text())
 
 
 DEFAULT_TRIGGER_CONFIG = TriggerConfig()
+# Pre-PR defaults preserved for v1 replay fixtures serialized before `trigger_config` existed.
+LEGACY_V1_TRIGGER_CONFIG = TriggerConfig(
+    cooldown_s=45.0,
+    watch_hysteresis_pct=0.002,
+    bar_deadband_change_pct=0.003,
+    bar_deadband_range_pct=0.005,
+)
 
 
 class TriggerDetector:

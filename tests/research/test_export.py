@@ -38,6 +38,7 @@ from drover.core.models import (
     TriggerType,
 )
 from drover.core.store import StateStore
+from drover.core.triggers import DEFAULT_TRIGGER_CONFIG, LEGACY_V1_TRIGGER_CONFIG
 from drover.research.export import export_database
 from drover.research.replay import (
     ReplayError,
@@ -412,6 +413,24 @@ async def test_session_config_replays(tmp_path: Path) -> None:
     assert (
         ReplaySession.model_validate_json(session.model_dump_json(exclude_defaults=True)) == session
     )
+
+
+async def test_trigger_config_serialized_in_full(tmp_path: Path) -> None:
+    """Export writes trigger_config in full so later default changes never shift replays."""
+    path = tmp_path / "paper.db"
+    await record_session(path)
+
+    default_session = export_database(path, SESSION_DATE)
+    assert default_session.trigger_config == DEFAULT_TRIGGER_CONFIG
+    written = json.loads(default_session.model_dump_json(exclude_defaults=True))["trigger_config"]
+    assert written == DEFAULT_TRIGGER_CONFIG.model_dump(mode="json")
+    assert (
+        ReplaySession.model_validate_json(default_session.model_dump_json(exclude_defaults=True))
+        == default_session
+    )
+
+    legacy_session = export_database(path, SESSION_DATE, trigger_config=LEGACY_V1_TRIGGER_CONFIG)
+    assert legacy_session.trigger_config == LEGACY_V1_TRIGGER_CONFIG
 
 
 async def test_mismatched_config_refused(tmp_path: Path) -> None:

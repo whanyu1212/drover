@@ -1,5 +1,6 @@
 """Export and replay discovery-mode sessions, restarts, news, tick starts and early ends."""
 
+import json
 import sqlite3
 import subprocess
 import sys
@@ -32,6 +33,7 @@ from drover.core.models import (
 )
 from drover.core.scheduler import DecisionRunner, DroverCore
 from drover.core.store import StateStore
+from drover.core.triggers import DEFAULT_TRIGGER_CONFIG, LEGACY_V1_TRIGGER_CONFIG
 from drover.research import replay
 from drover.research.export import export_database
 from drover.research.replay import ReplayError, ReplayFrame, ReplayResult, ReplaySession, run_replay
@@ -609,6 +611,34 @@ async def test_receipts_delay_rebreak(rebreak: Recording, replayed: ReplayedStor
     await rebreak.replay(session.model_copy(update={"frames": stripped}))
 
     assert replayed.price_breaks == [first.at, following.at]
+
+
+async def test_legacy_v1_fixture_without_trigger_config_replays(
+    tmp_path: Path, replayed: ReplayedStore
+) -> None:
+    """Fixtures recorded before trigger_config existed still replay under v1 trigger defaults."""
+    path = tmp_path / "legacy-rebreak.db"
+    legacy_rebreak_at = BREAK_AT + timedelta(seconds=45.01)
+    await record_rebreak(
+        path,
+        trigger_config=LEGACY_V1_TRIGGER_CONFIG,
+        bar_close=141.5,
+        rearm_price=141.5,
+        rebreak_at=legacy_rebreak_at,
+    )
+    exported = export_database(path, SESSION_DATE, trigger_config=LEGACY_V1_TRIGGER_CONFIG)
+    payload = json.loads(exported.model_dump_json())
+    payload.pop("trigger_config")
+    legacy_session = ReplaySession.model_validate(payload)
+    assert legacy_session.trigger_config is None
+
+    await run_replay(legacy_session)
+    assert replayed.price_breaks == [BREAK_AT, legacy_rebreak_at]
+
+    with pytest.raises(ReplayError):
+        await run_replay(
+            legacy_session.model_copy(update={"trigger_config": DEFAULT_TRIGGER_CONFIG})
+        )
 
 
 BAR_TICK_AT = FIRST_BAR_CLOSE + timedelta(seconds=6)
