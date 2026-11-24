@@ -25,7 +25,7 @@ from drover.agent.tools import ContextToolbox
 from drover.broker.base import BrokerAdapter, BrokerAuthError, BrokerError
 from drover.core import market_calendar
 from drover.core.budget import CreditBudget
-from drover.core.ingestion import Ingestor, TickUpdate
+from drover.core.ingestion import Ingestor, TickUpdate, daily_bars_fresh
 from drover.core.models import (
     AgentRunRecord,
     Bar,
@@ -812,7 +812,17 @@ class ThreeLaneScheduler:
             daily_bars = await asyncio.to_thread(
                 self._store.bars, symbol, BarInterval.DAY, _CONTEXT_DAILY_BARS
             )
-            if not _daily_bars_fresh(daily_bars, at=at):
+            daily_received_at = (
+                await asyncio.to_thread(
+                    self._store.latest_bar_received_at,
+                    symbol,
+                    BarInterval.DAY,
+                    daily_bars[-1].end,
+                )
+                if daily_bars
+                else None
+            )
+            if not daily_bars_fresh(daily_bars, at=at, last_received_at=daily_received_at):
                 daily_bars = await self._refresh_daily_bars(symbol, cached=daily_bars, at=at)
             prior_plan = await asyncio.to_thread(self._store.plan, symbol)
             sym_triggers = tuple(triggers_by_sym.get(symbol, ()))
@@ -1601,13 +1611,6 @@ class DroverCore:
                 await self._on_heartbeat(at)
             except Exception:
                 logger.exception("on_heartbeat callback failed")
-
-
-def _daily_bars_fresh(daily_bars: Sequence[Bar], *, at: datetime) -> bool:
-    if not daily_bars:
-        return False
-    latest_date = daily_bars[-1].end.astimezone(NEW_YORK).date()
-    return latest_date >= market_calendar.latest_completed_session(at)
 
 
 def _lane1_reviewed_symbols(

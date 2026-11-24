@@ -18,6 +18,8 @@ from datetime import UTC, datetime, timedelta
 from time import monotonic
 
 from drover.broker.base import BrokerAdapter, BrokerAuthError, BrokerError
+from drover.core import market_calendar
+from drover.core.market_calendar import NEW_YORK
 from drover.core.models import Bar, BarInterval, Fill, Quote
 from drover.core.store import StateStore
 
@@ -82,6 +84,26 @@ class TickUpdate:
 
 
 type OnTickHook = Callable[[TickUpdate], Awaitable[object]]
+
+
+def daily_bars_fresh(
+    daily_bars: Sequence[Bar],
+    *,
+    at: datetime,
+    last_received_at: datetime | None = None,
+) -> bool:
+    """Whether cached daily bars cover through the latest completed NYSE session."""
+    if not daily_bars:
+        return False
+    latest_date = daily_bars[-1].end.astimezone(NEW_YORK).date()
+    completed = market_calendar.latest_completed_session(at)
+    if latest_date < completed:
+        return False
+    if latest_date == completed and last_received_at is not None:
+        session = market_calendar.session_for(completed)
+        if session is not None and last_received_at < session.close:
+            return False
+    return True
 
 
 class Ingestor:
@@ -151,16 +173,27 @@ class Ingestor:
                 symbol, self._config.bar_interval, self._config.backfill_bars
             )
             await asyncio.to_thread(self._store.upsert_bars, bars, self._clock())
-        await self.poll_daily_bars()
+        await self.poll_daily_bars(skip_fresh=True)
         await self.poll_quotes()
         logger.info("rebuilt state: %d symbols, %d new fills", len(self.symbols()), len(fills))
         return fills
 
-    async def poll_daily_bars(self) -> None:
+    def _cached_daily_bars_ready(self, symbol: str, *, at: datetime) -> bool:
+        cached = self._store.bars(symbol, BarInterval.DAY, self._config.daily_backfill_bars)
+        if len(cached) < self._config.daily_backfill_bars:
+            return False
+        received_at = self._store.latest_bar_received_at(symbol, BarInterval.DAY, cached[-1].end)
+        return daily_bars_fresh(cached, at=at, last_received_at=received_at)
+
+    async def poll_daily_bars(self, *, skip_fresh: bool = False) -> None:
         """Backfill or refresh daily bars for all tracked symbols."""
         if self._config.daily_backfill_bars <= 0:
             return
         for symbol in self.symbols():
+            if skip_fresh and await asyncio.to_thread(
+                self._cached_daily_bars_ready, symbol, at=self._clock()
+            ):
+                continue
             daily = await self._broker.get_bars(
                 symbol, BarInterval.DAY, self._config.daily_backfill_bars
             )

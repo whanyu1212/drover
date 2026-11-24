@@ -640,6 +640,19 @@ class StateStore:
             for row in rows
         ]
 
+    def latest_bar_received_at(
+        self, symbol: str, interval: BarInterval, end: datetime
+    ) -> datetime | None:
+        """When `bar_history` last recorded a version of `(symbol, interval, end)`."""
+        with self._lock:
+            row = self._db.execute(
+                "SELECT received_us FROM bar_history "
+                "WHERE symbol=? AND interval=? AND end_us=? "
+                "ORDER BY revision_id DESC LIMIT 1",
+                (symbol, interval.value, _us(end)),
+            ).fetchone()
+        return _dt(row["received_us"]) if row is not None else None
+
     def upsert_quotes(
         self, quotes: Sequence[Quote], *, received_at: datetime | None = None
     ) -> None:

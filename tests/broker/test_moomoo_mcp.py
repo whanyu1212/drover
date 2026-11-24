@@ -85,3 +85,76 @@ async def test_quote_plate_list_allows_matching_quote_market() -> None:
     reply = await guard.call("quote_plate_list", {"market": "US", "plate_class": "INDUSTRY"})
 
     assert reply == payloads.PLATE_LIST
+
+
+async def test_retries_rate_limit_on_read_tool() -> None:
+    rate_limit = {"ret_code": -11, "ret_msg": "rate limit exceeded"}
+    ok = {"ret_code": 0, "ret_msg": "success"}
+    inner = RecordedCaller({"quote_cur_kline": [rate_limit, rate_limit, ok]})
+    delays: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        delays.append(seconds)
+
+    guard = GuardedToolCaller(inner, ACCOUNT, rate_limit_delays=(1.0, 2.0), sleep=fake_sleep)
+    reply = await guard.call("quote_cur_kline", {"symbol": "US.AAPL", "ktype": "K_DAY", "num": 5})
+
+    assert reply == ok
+    assert len(inner.calls) == 3
+    assert delays == [1.0, 2.0]
+
+
+async def test_raises_after_rate_limit_exhausted() -> None:
+    rate_limit = {"ret_code": -11, "ret_msg": "rate limit exceeded"}
+    inner = RecordedCaller({"quote_cur_kline": [rate_limit, rate_limit, rate_limit]})
+    delays: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        delays.append(seconds)
+
+    guard = GuardedToolCaller(inner, ACCOUNT, rate_limit_delays=(1.0, 2.0), sleep=fake_sleep)
+
+    with pytest.raises(BrokerApiError) as caught:
+        await guard.call("quote_cur_kline", {"symbol": "US.AAPL", "ktype": "K_DAY", "num": 5})
+
+    assert caught.value.code == -11
+    assert len(inner.calls) == 3
+    assert delays == [1.0, 2.0]
+
+
+@pytest.mark.parametrize("tool", ["sim_trade_input_order", "sim_trade_cancel_order"])
+async def test_no_rate_limit_retry_on_mutating_tool(tool: str) -> None:
+    rate_limit = {"ret_code": -11, "ret_msg": "rate limit exceeded"}
+    inner = RecordedCaller({tool: [rate_limit]})
+    delays: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        delays.append(seconds)
+
+    guard = GuardedToolCaller(inner, ACCOUNT, rate_limit_delays=(1.0, 2.0), sleep=fake_sleep)
+
+    with pytest.raises(BrokerApiError) as caught:
+        await guard.call(tool, {"acc_id": payloads.ACCOUNT_ID, "market": 100})
+
+    assert caught.value.code == -11
+    assert len(inner.calls) == 1
+    assert delays == []
+
+
+async def test_non_rate_limit_error_after_retry_stops_immediately() -> None:
+    rate_limit = {"ret_code": -11, "ret_msg": "rate limit exceeded"}
+    other_error = {"ret_code": -5, "ret_msg": "bad symbol"}
+    inner = RecordedCaller({"quote_cur_kline": [rate_limit, other_error]})
+    delays: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        delays.append(seconds)
+
+    guard = GuardedToolCaller(inner, ACCOUNT, rate_limit_delays=(1.0, 2.0), sleep=fake_sleep)
+
+    with pytest.raises(BrokerApiError) as caught:
+        await guard.call("quote_cur_kline", {"symbol": "US.AAPL", "ktype": "K_DAY", "num": 5})
+
+    assert caught.value.code == -5
+    assert len(inner.calls) == 2
+    assert delays == [1.0]
