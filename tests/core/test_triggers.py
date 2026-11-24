@@ -93,9 +93,9 @@ async def test_price_break_disarms_rearms_via_hysteresis_and_plan_update(
     assert up[0].type is TriggerType.PRICE_BREAK
     assert up[0].details == {"level": 142.0, "direction": "up", "price": 142.1}
 
-    # Tiny dip inside 0.2% hysteresis (141.9 > 141.716) must not fire down-break or re-arm 142.0.
-    t1 = T0 + timedelta(minutes=2)
-    assert await detector.on_quotes([_quote("US.NVDA", 141.9, t1)], tradable, at=t1) == []
+    # Tiny dip inside 0.5% hysteresis (141.5 > 141.29) must not fire down-break or re-arm 142.0.
+    t1 = T0 + timedelta(minutes=3)
+    assert await detector.on_quotes([_quote("US.NVDA", 141.5, t1)], tradable, at=t1) == []
     assert (
         await detector.on_quotes(
             [_quote("US.NVDA", 142.2, t1 + timedelta(seconds=5))],
@@ -105,9 +105,9 @@ async def test_price_break_disarms_rearms_via_hysteresis_and_plan_update(
         == []
     )
 
-    # Exact hysteresis reset at 142.0 * (1 - 0.002) = 141.716 re-arms 142.0.
-    t2 = T0 + timedelta(minutes=4)
-    assert await detector.on_quotes([_quote("US.NVDA", 141.716, t2)], tradable, at=t2) == []
+    # Exact hysteresis reset at 142.0 * (1 - 0.005) = 141.29 re-arms 142.0.
+    t2 = T0 + timedelta(minutes=6)
+    assert await detector.on_quotes([_quote("US.NVDA", 141.29, t2)], tradable, at=t2) == []
     rearmed = await detector.on_quotes(
         [_quote("US.NVDA", 142.0, t2 + timedelta(seconds=5))],
         tradable,
@@ -116,7 +116,7 @@ async def test_price_break_disarms_rearms_via_hysteresis_and_plan_update(
     assert len(rearmed) == 1
 
     # Saving a new SymbolPlan with new watch_levels arms immediately from last seen price (142.0).
-    t3 = T0 + timedelta(minutes=6)
+    t3 = T0 + timedelta(minutes=9)
     store.save_plan(
         PlanUpdate(
             symbol="US.NVDA",
@@ -141,9 +141,9 @@ async def test_price_break_disarms_rearms_via_hysteresis_and_plan_update(
     assert len(down) == 1
     assert down[0].details == {"level": 140.0, "direction": "down", "price": 139.8}
 
-    # Exact downside hysteresis reset at 140.0 * (1 + 0.002) = 140.28 re-arms 140.0.
-    t4 = T0 + timedelta(minutes=8)
-    assert await detector.on_quotes([_quote("US.NVDA", 140.1, t4)], tradable, at=t4) == []
+    # Exact downside hysteresis reset at 140.0 * (1 + 0.005) = 140.70 re-arms 140.0.
+    t4 = T0 + timedelta(minutes=12)
+    assert await detector.on_quotes([_quote("US.NVDA", 140.5, t4)], tradable, at=t4) == []
     assert (
         await detector.on_quotes(
             [_quote("US.NVDA", 139.9, t4 + timedelta(seconds=5))],
@@ -152,8 +152,8 @@ async def test_price_break_disarms_rearms_via_hysteresis_and_plan_update(
         )
         == []
     )
-    t5 = T0 + timedelta(minutes=10)
-    assert await detector.on_quotes([_quote("US.NVDA", 140.28, t5)], tradable, at=t5) == []
+    t5 = T0 + timedelta(minutes=15)
+    assert await detector.on_quotes([_quote("US.NVDA", 140.70, t5)], tradable, at=t5) == []
     down_again = await detector.on_quotes(
         [_quote("US.NVDA", 140.0, t5 + timedelta(seconds=5))],
         tradable,
@@ -219,10 +219,10 @@ async def test_price_break_cooldown_preserves_level_until_ready_and_skips_regime
     )
     assert [t.symbol for t in first] == ["US.NVDA"]
 
-    # 143.0 crosses inside 45s cooldown: held armed, not dropped; fires once cooldown elapses.
-    t_cd = T0 + timedelta(seconds=20)
+    # 143.0 crosses inside 120s cooldown: held armed, not dropped; fires once cooldown elapses.
+    t_cd = T0 + timedelta(seconds=60)
     assert await detector.on_quotes([_quote("US.NVDA", 143.2, t_cd)], tradable, at=t_cd) == []
-    t_ready = T0 + timedelta(seconds=50)
+    t_ready = T0 + timedelta(seconds=125)
     second = await detector.on_quotes([_quote("US.NVDA", 143.4, t_ready)], tradable, at=t_ready)
     assert len(second) == 1
     assert second[0].details["level"] == 143.0
@@ -246,31 +246,31 @@ async def test_vol_spike_and_bar_close_deadband(
         "US.NVDA",
         T0 + timedelta(minutes=30),
         open_p=100.0,
-        high=100.3,
+        high=100.51,
         low=100.0,
-        close=100.31,  # >= 0.30% close change without float rounding ambiguity
+        close=100.51,  # >= 0.50% close change without float rounding ambiguity
         volume=25_000,  # exact 2.5x RVOL
     )
     loud_range = _bar(
         "US.NVDA",
         T0 + timedelta(minutes=45),
         open_p=100.0,
-        high=100.5,
-        low=99.75,  # range=0.75 (2.5x baseline 0.30, 0.75% >= 0.5% range deadband)
-        close=100.05,  # tiny close change (0.05% < 0.3%)
+        high=100.6,
+        low=99.5,  # range=1.10 (>= 2.5x baseline 0.30, 1.10% >= 1.0% range deadband)
+        close=100.05,  # tiny close change (0.05% < 0.5%)
         volume=10_000,  # 1.0x normal volume
     )
     store.upsert_bars([*history, quiet, loud_vol, loud_range], now=loud_range.end)
 
     assert await detector.on_closed_bars([quiet], ("US.NVDA",), at=quiet.end) == []
 
-    # Same closed bar re-fed does not duplicate; 2.5x volume & >0.3% change triggers both.
+    # Same closed bar re-fed does not duplicate; 2.5x volume & >0.5% change triggers both.
     vol_triggers = await detector.on_closed_bars(
         [loud_vol, loud_vol], ("US.NVDA",), at=loud_vol.end
     )
     assert [t.type for t in vol_triggers] == [TriggerType.VOL_SPIKE, TriggerType.BAR_CLOSE]
     assert vol_triggers[0].details["rvol"] == pytest.approx(2.5)
-    assert vol_triggers[1].details["change_pct"] == pytest.approx(0.31)
+    assert vol_triggers[1].details["change_pct"] == pytest.approx(0.51)
 
     # Wide-range normal-volume doji triggers VOL_SPIKE (range_mult) and BAR_CLOSE (range_pct).
     range_triggers = await detector.on_closed_bars([loud_range], ("US.NVDA",), at=loud_range.end)
@@ -416,3 +416,98 @@ async def test_prime_quotes_preserves_existing_live_level_state(
         at=T0 + timedelta(seconds=10),
     )
     assert dup == []
+
+
+async def test_keep_plan_preserves_disarmed_levels(
+    env: tuple[FakeBroker, StateStore, TriggerDetector],
+) -> None:
+    _, store, detector = env
+    store.replace_watchlist(
+        [
+            WatchlistEntry(
+                symbol="US.NVDA",
+                thesis="Breakout.",
+                watch_levels=(142.0,),
+                screen_score=0.9,
+            )
+        ],
+        updated_at=T0,
+    )
+    tradable = ("US.NVDA",)
+
+    assert await detector.on_quotes([_quote("US.NVDA", 141.5, T0)], tradable, at=T0) == []
+    first = await detector.on_quotes(
+        [_quote("US.NVDA", 142.1, T0 + timedelta(seconds=5))],
+        tradable,
+        at=T0 + timedelta(seconds=5),
+    )
+    assert len(first) == 1
+
+    # Saving a KEEP plan creates a new plan_id and adds 145.0; 142.0 must stay disarmed.
+    t1 = T0 + timedelta(minutes=3)
+    store.save_plan(
+        PlanUpdate(
+            symbol="US.NVDA",
+            stance=PlanStance.KEEP,
+            urgency=Urgency.NORMAL,
+            watch_levels=(142.0, 145.0),
+            confidence=0.7,
+            thesis="Hold.",
+            invalidation="Below 140.",
+            reason="Keep watching 142 and 145.",
+        ),
+        approved_weight=None,
+        updated_at=t1,
+    )
+    assert await detector.on_quotes([_quote("US.NVDA", 141.8, t1)], tradable, at=t1) == []
+    assert (
+        await detector.on_quotes(
+            [_quote("US.NVDA", 142.2, t1 + timedelta(seconds=5))],
+            tradable,
+            at=t1 + timedelta(seconds=5),
+        )
+        == []
+    )
+
+    # Newly added 145.0 was anchored from last seen price (142.2) and fires when crossed.
+    t2 = T0 + timedelta(minutes=6)
+    added = await detector.on_quotes([_quote("US.NVDA", 145.2, t2)], tradable, at=t2)
+    assert len(added) == 1
+    assert added[0].details == {"level": 145.0, "direction": "up", "price": 145.2}
+
+    # Removing 142.0 drops its state; re-adding it later anchors cleanly to current price ("above").
+    t3 = T0 + timedelta(minutes=9)
+    store.save_plan(
+        PlanUpdate(
+            symbol="US.NVDA",
+            stance=PlanStance.KEEP,
+            urgency=Urgency.NORMAL,
+            watch_levels=(145.0,),
+            confidence=0.7,
+            thesis="Hold.",
+            invalidation="Below 140.",
+            reason="Drop 142.",
+        ),
+        approved_weight=None,
+        updated_at=t3,
+    )
+    assert await detector.on_quotes([_quote("US.NVDA", 145.3, t3)], tradable, at=t3) == []
+
+    t4 = T0 + timedelta(minutes=12)
+    store.save_plan(
+        PlanUpdate(
+            symbol="US.NVDA",
+            stance=PlanStance.KEEP,
+            urgency=Urgency.NORMAL,
+            watch_levels=(142.0, 145.0),
+            confidence=0.7,
+            thesis="Hold.",
+            invalidation="Below 140.",
+            reason="Re-add 142.",
+        ),
+        approved_weight=None,
+        updated_at=t4,
+    )
+    readded = await detector.on_quotes([_quote("US.NVDA", 141.9, t4)], tradable, at=t4)
+    assert len(readded) == 1
+    assert readded[0].details == {"level": 142.0, "direction": "down", "price": 141.9}

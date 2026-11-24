@@ -52,6 +52,7 @@ from drover.core.models import (
 )
 from drover.core.scheduler import DroverCore, ScreenHandler
 from drover.core.store import StateStore
+from drover.core.triggers import LEGACY_V1_TRIGGER_CONFIG, TriggerConfig
 from drover.risk.config import DEFAULT_RISK_CONFIG, RiskConfig
 
 type UsSymbol = Annotated[str, Field(pattern=r"^US\.[A-Z0-9][A-Z0-9.-]*$")]
@@ -345,6 +346,7 @@ class ReplaySession(_ReplayModel):
     starting_positions: tuple[ReplayPosition, ...] = ()
     initial_state_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     risk_config: RiskConfig | None = None
+    trigger_config: TriggerConfig | None = None
     rejected_cancels: tuple[str, ...] = ()
     frames: tuple[ReplayFrame, ...] = Field(min_length=2)
 
@@ -355,6 +357,14 @@ class ReplaySession(_ReplayModel):
         if config is None:
             return None
         return config.model_dump(mode="json", exclude={"kill_switch_path"})
+
+    @field_serializer("trigger_config")
+    def _whole_trigger_config(self, config: TriggerConfig | None) -> dict[str, object] | None:
+        # Written in full even when defaults are excluded, so a later change to a
+        # `TriggerConfig` default cannot alter what an existing fixture replays.
+        if config is None:
+            return None
+        return config.model_dump(mode="json")
 
     @model_validator(mode="after")
     def _validate_session(self) -> Self:
@@ -1139,6 +1149,7 @@ async def run_replay(session: ReplaySession, *, initial_state: Path | None = Non
                 ingestor=ingestor,
                 decision_runner=work,
                 risk_config=session.risk_config or DEFAULT_RISK_CONFIG,
+                trigger_config=session.trigger_config or LEGACY_V1_TRIGGER_CONFIG,
                 clock=clock,
                 screen_handler=(
                     work.screen_handler(store, broker, ingestor, clock)

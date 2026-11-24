@@ -364,3 +364,20 @@ def test_carried_admitted_not_in_pnl() -> None:
     assert (everything.pnl, everything.blocked_pnl) == (0.0, -10.0)
     assert [t.symbol for t in after_stop.admitted] == ["US.A", "US.B"]
     assert (after_stop.pnl, after_stop.blocked_pnl) == (20.0, -30.0)
+
+
+def test_agent_stop_reason_not_counted_as_stop() -> None:
+    fills = [
+        _fill("US.AMD", BUY, 10, 100.0, 1, plan_id=1),
+        _fill("US.AMD", SELL, 10, 99.0, 2, plan_id=2),
+        _fill("US.NVDA", BUY, 10, 100.0, 3, plan_id=3),
+        _fill("US.NVDA", SELL, 10, 99.0, 4, plan_id=4),
+    ]
+    plans = [
+        _plan(2, STOP_REASON).model_copy(update={"originating_run_id": 42}),
+        _plan(4, STOP_REASON).model_copy(update={"symbol": "US.NVDA", "stance": PlanStance.KEEP}),
+    ]
+
+    trips = build_round_trips(fills, plans, {})
+
+    assert [trip.stopped for trip in trips] == [False, False]

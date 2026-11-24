@@ -21,7 +21,7 @@ from datetime import datetime, timedelta
 from pydantic import BaseModel, ConfigDict
 
 from drover.core.models import Fill, OrderSide, Position, SymbolPlan
-from drover.research.attribution import STOP_EXIT_PREFIX
+from drover.research.attribution import STOP_EXIT_PREFIX, is_core_exit
 
 _PLAN_REF = re.compile(r"plan-(\d+):\d+")
 
@@ -120,7 +120,11 @@ def build_round_trips(
             exceeds the open position, a closing fill's ref names no plan, or a trip is still
             open and its symbol has no mark.
     """
-    reasons = {plan.plan_id: plan.reason for plan in plan_revisions}
+    stop_plan_ids = {
+        plan.plan_id
+        for plan in plan_revisions
+        if is_core_exit(plan) and plan.reason.startswith(STOP_EXIT_PREFIX)
+    }
     open_trips = _carried_trips(opening, opened_at)
     trips: list[RoundTrip] = []
     for fill in sorted(fills, key=lambda f: f.ts):
@@ -138,7 +142,7 @@ def build_round_trips(
             )
         trip.apply(fill)
         if trip.held == 0:
-            stopped = reasons.get(_plan_id(fill), "").startswith(STOP_EXIT_PREFIX)
+            stopped = _plan_id(fill) in stop_plan_ids
             trips.append(trip.to_trip(exit_at=fill.ts, pnl=trip.cash, stopped=stopped))
             del open_trips[fill.symbol]
     for trip in open_trips.values():
