@@ -53,6 +53,12 @@ Rules:
   in [0, 1]. If providing an optional `stop_price`, set it below the current price and
   below `max(watch_levels)`.
 - Always preserve pinned symbols (open holdings or working orders).
+- Diversify across sectors and themes: include at most 3-4 flat picks from any single
+  sector or correlated theme (such as semiconductors/AI hardware).
+- During `pre_open`, do not anchor on yesterday's flat watchlist: freely replace flat prior
+  symbols that are gapping down or faded with today's strongest fresh catalysts and
+  constructive (+2% to +10%) setups; avoid crowding the list with overextended (+15%+) gaps
+  or falling-knife gap-downs.
 - During regular `post_open` (10:05 ET, non-bootstrap), keep continuity with the prior
   watchlist and replace at most 4 flat symbols unless pinned holdings changed.
 - Use read tools selectively (news, fundamentals, bars, run_backtest) on top contenders rather
@@ -204,7 +210,9 @@ def build_shortlist_prompt(
     else:
         lines.append(
             f"PRE_OPEN RULE: Submit {min_picks}-{max_picks} US.* entries with positive "
-            "watch_levels and optional stop_price below last price."
+            "watch_levels and optional stop_price below last price. Diversify across sectors "
+            "(max 3-4 per sector/theme), replace stale or gapping-down flat prior picks freely, "
+            "and avoid crowding into +15%+ extended gaps."
         )
 
     pinned_sorted = sorted(set(pinned_symbols))

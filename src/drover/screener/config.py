@@ -15,6 +15,7 @@ class ScreenerConfig(BaseModel):
     min_avg_turnover_20d: float = Field(default=50_000_000.0, ge=0)
     universe_limit: int = Field(default=300, ge=10, le=600)
     shortlist_candidates: int = Field(default=25, ge=1, le=50)
+    max_candidates_per_sector: int = Field(default=3, ge=1, le=50)
     min_watchlist_size: int = Field(default=8, ge=1, le=20)
     max_watchlist_size: int = Field(default=12, ge=1, le=20)
     max_post_open_replacements: int = Field(default=4, ge=0, le=20)

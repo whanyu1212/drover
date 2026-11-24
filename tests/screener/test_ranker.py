@@ -377,3 +377,70 @@ def test_reconcile_post_open_bootstrap_allows_unrestricted_flat_replacement() ->
     assert {e.symbol for e in reconciled} == {"US.HELD", "US.NEW0", "US.NEW1", "US.NEW2"}
     new0 = next(e for e in reconciled if e.symbol == "US.NEW0")
     assert new0.stop_price is None
+
+
+async def test_overextended_gap_ranks_below_constructive_move() -> None:
+    broker = FakeBroker()
+    broker.set_screened_stocks(
+        [
+            _stock("US.CONSTRUCTIVE", price=100.0, chg_1d=6.0, chg_20d=8.0, avg_turnover_20d=5e8),
+            _stock("US.PARABOLIC", price=100.0, chg_1d=24.0, chg_20d=8.0, avg_turnover_20d=5e8),
+        ]
+    )
+    broker.set_market_snapshots(
+        [
+            _snap("US.CONSTRUCTIVE", last_price=106.0, prev_close=100.0, volume_ratio=2.0),
+            _snap("US.PARABOLIC", last_price=124.0, prev_close=100.0, volume_ratio=2.0),
+        ]
+    )
+
+    result = await run_quant_screen(
+        broker, ScreenerConfig(shortlist_candidates=5), phase="post_open"
+    )
+
+    assert [c.symbol for c in result.candidates] == ["US.CONSTRUCTIVE", "US.PARABOLIC"]
+
+
+async def test_quant_screen_caps_single_sector_and_backfills() -> None:
+    broker = FakeBroker()
+    semis = [f"US.SEMI{i}" for i in range(5)]
+    others = ["US.HEALTH", "US.RETAIL", "US.FIN"]
+    broker.set_screened_stocks(
+        [_stock(sym, chg_20d=20.0 - i, avg_turnover_20d=5e8) for i, sym in enumerate(semis)]
+        + [_stock(sym, chg_20d=5.0, avg_turnover_20d=1e8) for sym in others]
+    )
+    broker.set_market_snapshots(
+        [_snap(sym, last_price=106.0, prev_close=100.0, volume_ratio=3.0) for sym in semis]
+        + [_snap(sym, last_price=102.0, prev_close=100.0, volume_ratio=1.2) for sym in others]
+    )
+    broker.set_sector_movers(
+        [
+            SectorMover(
+                plate_code="US.SEMI",
+                plate_name="Semiconductors",
+                change_pct=4.0,
+                turnover=20e9,
+                leaders=tuple(semis),
+            )
+        ]
+    )
+
+    capped = await run_quant_screen(
+        broker,
+        ScreenerConfig(shortlist_candidates=5),
+        phase="post_open",
+    )
+    assert len(capped.candidates) == 5
+    semi_picked = [c for c in capped.candidates if c.sector_name == "Semiconductors"]
+    assert len(semi_picked) == 3
+    assert {"US.HEALTH", "US.RETAIL", "US.FIN"} & {c.symbol for c in capped.candidates}
+
+    # Explicit cap=2 admits all 3 non-sector stocks before backfilling overflow Semiconductors.
+    strict = await run_quant_screen(
+        broker,
+        ScreenerConfig(shortlist_candidates=7, max_candidates_per_sector=2),
+        phase="post_open",
+    )
+    assert len(strict.candidates) == 7
+    assert set(others) <= {c.symbol for c in strict.candidates}
+    assert sum(1 for c in strict.candidates if c.sector_name == "Semiconductors") == 4

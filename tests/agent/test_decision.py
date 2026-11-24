@@ -405,6 +405,8 @@ def test_full_session_indicators_retained_while_prompt_bars_capped() -> None:
 def test_prompt_and_tool_schemas_document_us_prefix_and_keep_null_weight(tmp_path: Path) -> None:
     assert 'MUST include the "US." market prefix' in SYSTEM_PROMPT
     assert "omit\n    target_weight (pass null, never 0)" in SYSTEM_PROMPT
+    assert "Opening-gap & ORB patience:" in SYSTEM_PROMPT
+    assert "Stop & take-profit discipline:" in SYSTEM_PROMPT
 
     plan_schema = PlanUpdate.model_json_schema()
     props = plan_schema["properties"]

@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 from drover.core import market_calendar
 from drover.core.models import (
     CashBalance,
+    Fill,
     OrderSide,
     PendingTrigger,
     PlanStance,
@@ -314,6 +315,7 @@ class RiskEngine:
             quotes=quotes,
             held=held,
             quote=quote,
+            prior_plan=prior_plan,
             current_weight=current_weight,
             freshness=InputFreshness.from_inputs(inputs, self._config, at=at),
             bypass_min_hold=bypass_min_hold,
@@ -360,6 +362,7 @@ class RiskEngine:
         quotes: Mapping[str, Quote],
         held: Position | None,
         quote: Quote | None,
+        prior_plan: SymbolPlan | None,
         current_weight: float,
         freshness: InputFreshness,
         bypass_min_hold: bool,
@@ -382,6 +385,21 @@ class RiskEngine:
             and (block := freshness.risk_increase_block(update.symbol)) is not None
         ):
             return _reject(block)
+        is_new_entry = (
+            current_weight <= 0.0
+            and update.target_weight > 0.0
+            and not (
+                prior_plan is not None
+                and prior_plan.stance is PlanStance.TARGET
+                and (prior_plan.approved_weight or 0.0) > 0.0
+            )
+        )
+        if (
+            is_new_entry
+            and (pace_err := self._check_entry_pace(update.symbol, positions=positions, at=at))
+            is not None
+        ):
+            return _reject(pace_err)
 
         adjustments: list[str] = []
         approved_weight = self._clamp_weight(
@@ -499,6 +517,32 @@ class RiskEngine:
             )
         return None
 
+    def _check_entry_pace(
+        self,
+        symbol: str,
+        *,
+        positions: Sequence[Position],
+        at: datetime,
+    ) -> str | None:
+        limit = self._config.max_new_entries_per_window
+        if limit is None:
+            return None
+        cutoff = at - timedelta(minutes=self._config.entry_pace_window_minutes)
+        recent_count = _count_recent_new_entries(
+            self._store.fills(),
+            self._store.plans(),
+            positions=positions,
+            excluding_symbol=symbol,
+            cutoff=cutoff,
+            at=at,
+        )
+        if recent_count >= limit:
+            return (
+                f"entry pace limit: {recent_count} new entries in the last "
+                f"{self._config.entry_pace_window_minutes}m (max {limit})"
+            )
+        return None
+
     def _target_mode(
         self,
         equity: float,
@@ -583,3 +627,48 @@ def _clamp_stop_price(
 
 def _reject(reason: str) -> PlanEvaluation:
     return PlanEvaluation(verdict=PlanVerdict.REJECTED, plan=None, rejection_reason=reason)
+
+
+def _count_recent_new_entries(
+    fills: Sequence[Fill],
+    plans: Sequence[SymbolPlan],
+    *,
+    positions: Sequence[Position],
+    excluding_symbol: str,
+    cutoff: datetime,
+    at: datetime,
+) -> int:
+    """Count filled new positions and still-flat pending TARGET plans inside `(cutoff, at]`."""
+    relevant_fills = sorted((f for f in fills if f.ts <= at), key=lambda f: f.ts)
+    net_fills: dict[str, int] = {}
+    for fill in relevant_fills:
+        delta = fill.qty if fill.side is OrderSide.BUY else -fill.qty
+        net_fills[fill.symbol] = net_fills.get(fill.symbol, 0) + delta
+
+    # Positions opened before the recorded fill history (e.g. >1 day ago or seeded at start)
+    # still have positive shares in `positions` without a prior recorded BUY fill.
+    held_qty: dict[str, int] = {
+        p.symbol: max(0, p.qty - net_fills.get(p.symbol, 0)) for p in positions if p.qty > 0
+    }
+    recent_filled_entries = 0
+    for fill in relevant_fills:
+        prev = held_qty.get(fill.symbol, 0)
+        if fill.side is OrderSide.BUY:
+            if prev <= 0 and fill.ts > cutoff:
+                recent_filled_entries += 1
+            held_qty[fill.symbol] = prev + fill.qty
+        else:
+            held_qty[fill.symbol] = max(0, prev - fill.qty)
+
+    currently_held = {p.symbol for p in positions if p.qty > 0}
+    pending_new_entries = sum(
+        1
+        for plan in plans
+        if plan.symbol != excluding_symbol
+        and plan.symbol not in currently_held
+        and held_qty.get(plan.symbol, 0) <= 0
+        and plan.stance is PlanStance.TARGET
+        and (plan.approved_weight or 0.0) > 0.0
+        and cutoff < plan.updated_at <= at
+    )
+    return recent_filled_entries + pending_new_entries

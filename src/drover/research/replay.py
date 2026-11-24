@@ -4,7 +4,7 @@ import asyncio
 import hashlib
 import shutil
 from collections import defaultdict, deque
-from collections.abc import Callable, Collection, Coroutine, Generator, Sequence
+from collections.abc import Callable, Collection, Coroutine, Generator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -22,6 +22,7 @@ from pydantic import (
     FiniteFloat,
     JsonValue,
     field_serializer,
+    field_validator,
     model_validator,
 )
 from qoder_agent_sdk import SdkMcpTool
@@ -53,7 +54,7 @@ from drover.core.models import (
 from drover.core.scheduler import DroverCore, ScreenHandler
 from drover.core.store import StateStore
 from drover.core.triggers import LEGACY_V1_TRIGGER_CONFIG, TriggerConfig
-from drover.risk.config import DEFAULT_RISK_CONFIG, RiskConfig
+from drover.risk.config import LEGACY_V1_RISK_CONFIG, RiskConfig
 
 type UsSymbol = Annotated[str, Field(pattern=r"^US\.[A-Z0-9][A-Z0-9.-]*$")]
 
@@ -349,6 +350,17 @@ class ReplaySession(_ReplayModel):
     trigger_config: TriggerConfig | None = None
     rejected_cancels: tuple[str, ...] = ()
     frames: tuple[ReplayFrame, ...] = Field(min_length=2)
+
+    @field_validator("risk_config", mode="before")
+    @classmethod
+    def _legacy_risk_config(cls, value: object) -> object:
+        # Fixtures exported before entry pacing existed must not inherit the new pace limit.
+        if isinstance(value, Mapping):
+            mapping = cast(Mapping[str, object], value)
+            if "max_new_entries_per_window" not in mapping:
+                return {**mapping, "max_new_entries_per_window": None}
+            return mapping
+        return value
 
     @field_serializer("risk_config")
     def _whole_risk_config(self, config: RiskConfig | None) -> dict[str, object] | None:
@@ -1148,7 +1160,7 @@ async def run_replay(session: ReplaySession, *, initial_state: Path | None = Non
                 broker=broker,
                 ingestor=ingestor,
                 decision_runner=work,
-                risk_config=session.risk_config or DEFAULT_RISK_CONFIG,
+                risk_config=session.risk_config or LEGACY_V1_RISK_CONFIG,
                 trigger_config=session.trigger_config or LEGACY_V1_TRIGGER_CONFIG,
                 clock=clock,
                 screen_handler=(
