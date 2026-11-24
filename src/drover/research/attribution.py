@@ -18,12 +18,14 @@ from drover.core.models import (
     EquitySnapshot,
     Fill,
     OrderSide,
+    PlanStance,
     PortfolioRiskMode,
     Position,
     Quote,
     SessionActivity,
     SessionReport,
     SymbolAttribution,
+    SymbolPlan,
 )
 from drover.core.store import ALERT_KINDS, StateStore
 from drover.execution.reflex import HALT_EXIT_REASON
@@ -33,6 +35,11 @@ REPORT_VERSION = 1
 STOP_EXIT_PREFIX = "Lane 0 stop_loss"
 _TARGET_EXIT_PREFIX = "Lane 0 take_profit"
 _GATE_EXIT_MARK = " overnight gate:"
+
+
+def is_core_exit(plan: SymbolPlan) -> bool:
+    """Whether `plan` is a core-authored EXIT revision rather than an agent decision."""
+    return plan.stance is PlanStance.EXIT and plan.originating_run_id is None
 
 
 def session_report(store: StateStore, at: datetime) -> SessionReport | None:
@@ -69,7 +76,7 @@ def build_session_report(
     ordered_qty = sum(o.qty for o in activity.orders)
     filled_qty = sum(o.filled_qty for o in activity.orders)
     slippage_bps, without_arrival = _slippage(activity)
-    reasons = [p.reason for p in activity.plan_revisions]
+    core_exit_reasons = [p.reason for p in activity.plan_revisions if is_core_exit(p)]
     return SessionReport(
         report_version=REPORT_VERSION,
         session_date=session_date,
@@ -89,10 +96,10 @@ def build_session_report(
         slippage_bps=slippage_bps,
         fills_without_arrival=without_arrival,
         risk_modes=_mode_sequence(curve),
-        stop_exits=sum(r.startswith(STOP_EXIT_PREFIX) for r in reasons),
-        target_exits=sum(r.startswith(_TARGET_EXIT_PREFIX) for r in reasons),
-        gate_exits=sum(_GATE_EXIT_MARK in r for r in reasons),
-        halt_flattens=sum(r == HALT_EXIT_REASON for r in reasons),
+        stop_exits=sum(r.startswith(STOP_EXIT_PREFIX) for r in core_exit_reasons),
+        target_exits=sum(r.startswith(_TARGET_EXIT_PREFIX) for r in core_exit_reasons),
+        gate_exits=sum(_GATE_EXIT_MARK in r for r in core_exit_reasons),
+        halt_flattens=sum(r == HALT_EXIT_REASON for r in core_exit_reasons),
         alerts=dict(Counter(e.kind for e in activity.events if e.kind in ALERT_KINDS)),
         agent_runs=activity.agent_runs,
         agent_credits=activity.agent_credits,

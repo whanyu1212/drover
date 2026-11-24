@@ -567,7 +567,7 @@ async def rebreak(tmp_path: Path) -> Recording:
 
 
 async def test_tick_starts_keep_cooldown(rebreak: Recording, replayed: ReplayedStore) -> None:
-    """The second break fires 45.01 s after the first by tick start, as it did live."""
+    """The second break fires 0.01 s past the default cooldown by tick start, as it did live."""
     session = rebreak.export()
     result = await rebreak.replay(session)
 

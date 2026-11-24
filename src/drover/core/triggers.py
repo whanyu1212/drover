@@ -28,21 +28,20 @@ from drover.core.store import StateStore
 logger = logging.getLogger(__name__)
 
 _LevelSide = Literal["below", "above", "disarmed_up", "disarmed_down", "unanchored"]
-_SourceKey = tuple[Literal["plan", "watchlist"], int, tuple[float, ...]]
 
 
 @dataclass(frozen=True)
 class TriggerConfig:
     """Thresholds, hysteresis and cooldown parameters for intraday triggers."""
 
-    cooldown_s: float = 45.0
-    watch_hysteresis_pct: float = 0.002
+    cooldown_s: float = 120.0
+    watch_hysteresis_pct: float = 0.005
     vol_spike_mult: float = 2.5
     range_spike_mult: float = 2.5
     vol_baseline_bars: int = 20
     min_baseline_bars: int = 5
-    bar_deadband_change_pct: float = 0.003
-    bar_deadband_range_pct: float = 0.005
+    bar_deadband_change_pct: float = 0.005
+    bar_deadband_range_pct: float = 0.01
     news_poll_every_s: float = 180.0
 
 
@@ -61,7 +60,6 @@ class TriggerDetector:
         self._store = store
         self._broker = broker
         self._config = config
-        self._source_keys: dict[str, _SourceKey | None] = {}
         self._level_states: dict[str, dict[float, _LevelSide]] = {}
         self._last_prices: dict[str, float] = {}
         self._last_price_break_at: dict[str, datetime] = {}
@@ -84,17 +82,12 @@ class TriggerDetector:
             if quote.symbol not in tradable:
                 continue
             plan = await asyncio.to_thread(self._store.plan, quote.symbol)
-            source_key, levels = _watch_source(quote.symbol, plan, watchlist_by_sym)
-            if (
-                quote.symbol in self._level_states
-                and self._source_keys.get(quote.symbol) == source_key
-            ):
-                continue
-            self._source_keys[quote.symbol] = source_key
-            self._level_states[quote.symbol] = {
-                level: _anchor_side(quote.last_price, level) for level in levels
-            }
-            self._last_prices[quote.symbol] = quote.last_price
+            levels = _watch_levels(quote.symbol, plan, watchlist_by_sym)
+            states = self._level_states.setdefault(quote.symbol, {})
+            _reconcile_levels(states, levels)
+            for level in levels:
+                states.setdefault(level, _anchor_side(quote.last_price, level))
+            self._last_prices.setdefault(quote.symbol, quote.last_price)
 
     async def on_quotes(
         self,
@@ -115,12 +108,9 @@ class TriggerDetector:
             if quote.symbol not in tradable:
                 continue
             plan = await asyncio.to_thread(self._store.plan, quote.symbol)
-            source_key, levels = _watch_source(quote.symbol, plan, watchlist_by_sym)
-
-            if self._source_keys.get(quote.symbol) != source_key:
-                self._source_keys[quote.symbol] = source_key
-                self._level_states[quote.symbol] = {}
-
+            levels = _watch_levels(quote.symbol, plan, watchlist_by_sym)
+            states = self._level_states.setdefault(quote.symbol, {})
+            _reconcile_levels(states, levels)
             if levels:
                 emitted.extend(await self._check_symbol_levels(quote, levels, at=at))
             self._last_prices[quote.symbol] = quote.last_price
@@ -329,16 +319,24 @@ class TriggerDetector:
         return at - last_ts >= timedelta(seconds=self._config.cooldown_s)
 
 
-def _watch_source(
+def _watch_levels(
     symbol: str,
     plan: SymbolPlan | None,
     watchlist_by_sym: dict[str, WatchlistEntry],
-) -> tuple[_SourceKey | None, tuple[float, ...]]:
+) -> tuple[float, ...]:
     if plan is not None:
-        return ("plan", plan.plan_id, plan.watch_levels), plan.watch_levels
+        return plan.watch_levels
     if (entry := watchlist_by_sym.get(symbol)) is not None:
-        return ("watchlist", 0, entry.watch_levels), entry.watch_levels
-    return None, ()
+        return entry.watch_levels
+    return ()
+
+
+def _reconcile_levels(states: dict[float, _LevelSide], levels: tuple[float, ...]) -> None:
+    """Drop removed levels while preserving hysteresis states for unchanged levels."""
+    active = frozenset(levels)
+    for level in list(states):
+        if level not in active:
+            del states[level]
 
 
 def _anchor_side(price: float, level: float) -> _LevelSide:

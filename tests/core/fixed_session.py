@@ -16,6 +16,7 @@ from drover.core.ingestion import IngestionConfig, Ingestor
 from drover.core.models import Bar, BarInterval, NewsDigestItem, Position, Quote
 from drover.core.scheduler import DecisionRunner, DroverCore
 from drover.core.store import StateStore
+from drover.core.triggers import DEFAULT_TRIGGER_CONFIG
 from drover.risk.config import DEFAULT_RISK_CONFIG, RiskConfig
 
 SYMBOL = "US.NVDA"
@@ -265,7 +266,7 @@ async def record_session(
 WATCH_LEVEL = 142.0
 BREAK_AT = SESSION_OPEN + timedelta(minutes=16)
 REARM_AT = BREAK_AT + timedelta(seconds=20)
-REBREAK_AT = BREAK_AT + timedelta(seconds=45.01)
+REBREAK_AT = BREAK_AT + timedelta(seconds=DEFAULT_TRIGGER_CONFIG.cooldown_s + 0.01)
 
 
 class DeferredFillBroker(FakeBroker):
@@ -354,8 +355,8 @@ async def record_rebreak(path: Path) -> None:
     """Record `WATCH_LEVEL` breaking up at `BREAK_AT` and, once re-armed, at `REBREAK_AT`.
 
     Each time is a tick start. The first break's quotes arrive two seconds after its tick
-    starts and the second's 0.3 seconds after, so the breaks are 45.01 seconds apart by tick
-    start, just past the detector's cooldown, but under it by receipt.
+    starts and the second's 0.3 seconds after, so the breaks are just past the detector's
+    default cooldown by tick start, but under it by receipt.
     """
     clock = Clock(SESSION_OPEN - timedelta(minutes=30))
     broker = DelayedQuotes(clock)
@@ -364,11 +365,11 @@ async def record_rebreak(path: Path) -> None:
         (SESSION_OPEN, lambda: None, timedelta()),
         (
             FIRST_BAR_CLOSE + timedelta(seconds=6),
-            lambda: publish_first_bar(broker, clock.now, close=141.5),
+            lambda: publish_first_bar(broker, clock.now, close=141.8),
             timedelta(),
         ),
         (BREAK_AT, lambda: set_price(broker, BREAK_AT, 142.1), timedelta(seconds=2)),
-        (REARM_AT, lambda: set_price(broker, REARM_AT, 141.5), timedelta()),
+        (REARM_AT, lambda: set_price(broker, REARM_AT, 141.0), timedelta()),
         (REBREAK_AT, lambda: set_price(broker, REBREAK_AT, 142.1), timedelta(seconds=0.3)),
         # The scheduler's own cooldown defers the second break's turn to this tick.
         (REBREAK_AT + timedelta(seconds=5), lambda: None, timedelta()),

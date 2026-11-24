@@ -240,3 +240,110 @@ def test_unpriced_symbol_has_no_pnl(activity: SessionActivity) -> None:
 
     tsla = next(s for s in report.symbols if s.symbol == "US.TSLA")
     assert (tsla.realized_pnl, tsla.unrealized_pnl, tsla.day_pnl) == (None, None, None)
+
+
+def test_agent_plans_excluded_from_interventions(activity: SessionActivity) -> None:
+    agent_keep = SymbolPlan(
+        plan_id=2,
+        symbol="US.TXN",
+        stance=PlanStance.KEEP,
+        approved_weight=None,
+        urgency=Urgency.NORMAL,
+        confidence=0.6,
+        thesis="t",
+        invalidation="i",
+        reason="Hold through the overnight gate: structure intact.",
+        updated_at=OPEN,
+        originating_run_id=984,
+    )
+    agent_exit = SymbolPlan(
+        plan_id=3,
+        symbol="US.TSM",
+        stance=PlanStance.EXIT,
+        approved_weight=0.0,
+        urgency=Urgency.IMMEDIATE,
+        confidence=0.6,
+        thesis="t",
+        invalidation="i",
+        reason="15:45 ET overnight gate: Lane 0 stop_loss invalidation hit.",
+        updated_at=OPEN,
+        originating_run_id=988,
+    )
+    core_keep = SymbolPlan(
+        plan_id=4,
+        symbol="US.AAPL",
+        stance=PlanStance.KEEP,
+        approved_weight=None,
+        urgency=Urgency.NORMAL,
+        confidence=1.0,
+        thesis="t",
+        invalidation="i",
+        reason="15:45 ET overnight gate: carried note.",
+        updated_at=OPEN,
+        originating_run_id=None,
+    )
+    agent_stop_reason = SymbolPlan(
+        plan_id=5,
+        symbol="US.AMD",
+        stance=PlanStance.EXIT,
+        approved_weight=0.0,
+        urgency=Urgency.IMMEDIATE,
+        confidence=0.6,
+        thesis="t",
+        invalidation="i",
+        reason="Lane 0 stop_loss threshold approached; exiting early.",
+        updated_at=OPEN,
+        originating_run_id=989,
+    )
+    agent_target_reason = SymbolPlan(
+        plan_id=6,
+        symbol="US.MRVL",
+        stance=PlanStance.EXIT,
+        approved_weight=0.0,
+        urgency=Urgency.IMMEDIATE,
+        confidence=0.6,
+        thesis="t",
+        invalidation="i",
+        reason="Lane 0 take_profit target reached; taking gains.",
+        updated_at=OPEN,
+        originating_run_id=990,
+    )
+    agent_halt_reason = SymbolPlan(
+        plan_id=7,
+        symbol="US.MU",
+        stance=PlanStance.EXIT,
+        approved_weight=0.0,
+        urgency=Urgency.IMMEDIATE,
+        confidence=0.6,
+        thesis="t",
+        invalidation="i",
+        reason=HALT_EXIT_REASON,
+        updated_at=OPEN,
+        originating_run_id=991,
+    )
+    extra = SessionActivity(
+        fills=activity.fills,
+        orders=activity.orders,
+        plan_revisions=(
+            *activity.plan_revisions,
+            agent_keep,
+            agent_exit,
+            core_keep,
+            agent_stop_reason,
+            agent_target_reason,
+            agent_halt_reason,
+        ),
+        events=activity.events,
+        equity=activity.equity,
+        agent_runs=activity.agent_runs,
+        agent_credits=activity.agent_credits,
+    )
+
+    report = _report(extra)
+
+    assert (report.stop_exits, report.target_exits, report.gate_exits, report.halt_flattens) == (
+        1,
+        1,
+        1,
+        1,
+    )
