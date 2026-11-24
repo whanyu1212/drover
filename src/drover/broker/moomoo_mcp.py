@@ -9,7 +9,7 @@ and `crypto_*` tools can never be reached from here.
 import asyncio
 import json
 import logging
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from http import HTTPStatus
@@ -62,6 +62,9 @@ ALLOWED_TOOLS = frozenset(_ACCOUNT_FIELDS)
 _NEVER_RESENT = frozenset({"sim_trade_input_order"})
 _QUOTE_MARKET_TOOLS = frozenset({"quote_plate_list"})
 _QUOTE_MARKET_BY_ACCOUNT_MARKET: dict[int, str] = {US_MARGIN_MARKET: "US"}
+_MUTATING_TOOLS = frozenset({"sim_trade_input_order", "sim_trade_cancel_order"})
+_RATE_LIMIT_CODE = -11
+_RATE_LIMIT_RETRY_DELAYS_S: tuple[float, ...] = (5.0, 10.0, 15.0)
 
 
 @dataclass(frozen=True)
@@ -191,9 +194,18 @@ class GuardedToolCaller:
     moomoo reports failures as a non-zero `ret_code` in a normal reply, not as an MCP error.
     """
 
-    def __init__(self, inner: McpToolCaller, account: PaperAccount) -> None:
+    def __init__(
+        self,
+        inner: McpToolCaller,
+        account: PaperAccount,
+        *,
+        rate_limit_delays: Sequence[float] = _RATE_LIMIT_RETRY_DELAYS_S,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
         self._inner = inner
         self._account = account
+        self._rate_limit_delays = tuple(rate_limit_delays)
+        self._sleep = sleep
 
     @property
     def account(self) -> PaperAccount:
@@ -204,11 +216,30 @@ class GuardedToolCaller:
         if account_fields is None:
             raise ToolNotAllowedError(f"{tool} is not on Drover's broker allowlist")
         self._check_account(tool, account_fields, args)
-        payload = await self._inner.call(tool, args)
-        ret_code = payload.get("ret_code")
-        if ret_code != 0:
+        attempt = 0
+        while True:
+            payload = await self._inner.call(tool, args)
+            ret_code = payload.get("ret_code")
+            if ret_code == 0:
+                return payload
+            if (
+                ret_code == _RATE_LIMIT_CODE
+                and tool not in _MUTATING_TOOLS
+                and attempt < len(self._rate_limit_delays)
+            ):
+                delay = self._rate_limit_delays[attempt]
+                logger.warning(
+                    "%s hit moomoo rate limit (code=%d); retrying in %.1fs (%d/%d)",
+                    tool,
+                    ret_code,
+                    delay,
+                    attempt + 1,
+                    len(self._rate_limit_delays),
+                )
+                await self._sleep(delay)
+                attempt += 1
+                continue
             raise BrokerApiError(tool, ret_code, str(payload.get("ret_msg", "")))
-        return payload
 
     def _check_account(
         self, tool: str, account_fields: tuple[str, ...], args: Mapping[str, Any]

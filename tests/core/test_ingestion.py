@@ -179,6 +179,91 @@ async def test_rebuild_backfills_daily_bars_when_enabled(
     no_daily_store.close()
 
 
+def _daily_bars(symbol: str, count: int, end_dt: datetime, *, close: float = 100.0) -> list[Bar]:
+    return [
+        Bar(
+            symbol=symbol,
+            interval=BarInterval.DAY,
+            end=end_dt - timedelta(days=count - 1 - i),
+            open=100.0,
+            high=101.0,
+            low=99.0,
+            close=close,
+            volume=500_000,
+        )
+        for i in range(count)
+    ]
+
+
+async def test_rebuild_skips_fresh_daily_bars_and_refreshes_stale_or_partial(
+    broker: CountingBroker, store: StateStore, clock: Clock
+) -> None:
+    # T0 is Monday 2026-11-16 10:07 ET; latest completed session is Friday 2026-11-13.
+    fri_end = datetime(2026, 11, 13, 21, 0, tzinfo=UTC)
+    cached_aapl = _daily_bars("US.AAPL", 5, fri_end, close=100.0)
+    fresh_aapl = _daily_bars("US.AAPL", 5, fri_end, close=102.0)
+    store.upsert_bars(cached_aapl, T0 - timedelta(minutes=5))
+    broker.set_bars("US.AAPL", BarInterval.M15, _bars("US.AAPL", [T0 - timedelta(minutes=7)]))
+    broker.set_bars("US.AAPL", BarInterval.DAY, fresh_aapl)
+
+    # Hold US.SPY with only partial daily history (2 < 5): rebuild fetches DAY for SPY only.
+    order_id = await broker.place_limit_order(_buy("US.SPY", 1, "plan-1:1"))
+    broker.fill(order_id, 1, 500.0)
+    partial_spy = _daily_bars("US.SPY", 2, fri_end, close=500.0)
+    full_spy = _daily_bars("US.SPY", 5, fri_end, close=505.0)
+    store.upsert_bars(partial_spy, T0 - timedelta(minutes=5))
+    broker.set_bars("US.SPY", BarInterval.M15, _bars("US.SPY", [T0 - timedelta(minutes=7)]))
+    broker.set_bars("US.SPY", BarInterval.DAY, full_spy)
+
+    ingestor = Ingestor(
+        broker,
+        store,
+        ["US.AAPL"],
+        IngestionConfig(daily_backfill_bars=5),
+        clock=clock,
+        regime_symbols=(),
+    )
+    await ingestor.rebuild()
+
+    # 2 M15 calls (AAPL, SPY) + 1 DAY call (SPY partial), skipping fresh AAPL DAY.
+    assert broker.bar_calls == 3
+    assert store.bars("US.AAPL", BarInterval.DAY, 10) == cached_aapl
+    assert store.bars("US.SPY", BarInterval.DAY, 10) == full_spy
+
+    # Explicit poll_daily_bars (e.g. session_close) refreshes even fresh symbols.
+    await ingestor.poll_daily_bars()
+
+    assert broker.bar_calls == 5
+    assert store.bars("US.AAPL", BarInterval.DAY, 10) == fresh_aapl
+
+
+async def test_rebuild_refreshes_mid_session_forming_daily_bar_after_close(
+    broker: CountingBroker, store: StateStore, clock: Clock
+) -> None:
+    # Simulate a daily bar stamped at 00:00 ET of Mon 2026-11-16 cached during market hours.
+    mon_midnight_et = datetime(2026, 11, 16, 5, 0, tzinfo=UTC)
+    forming = _daily_bars("US.AAPL", 5, mon_midnight_et, close=101.0)
+    finalized = _daily_bars("US.AAPL", 5, mon_midnight_et, close=105.0)
+    store.upsert_bars(forming, T0)  # received at 10:07 ET (< 16:00 ET close)
+    broker.set_bars("US.AAPL", BarInterval.M15, _bars("US.AAPL", [T0]))
+    broker.set_bars("US.AAPL", BarInterval.DAY, finalized)
+
+    # Restart after Monday close (16:05 ET): cached bar predates close, so rebuild refreshes it.
+    clock.now = datetime(2026, 11, 16, 21, 5, tzinfo=UTC)
+    ingestor = Ingestor(
+        broker,
+        store,
+        ["US.AAPL"],
+        IngestionConfig(daily_backfill_bars=5),
+        clock=clock,
+        regime_symbols=(),
+    )
+    await ingestor.rebuild()
+
+    assert broker.bar_calls == 2
+    assert store.bars("US.AAPL", BarInterval.DAY, 10) == finalized
+
+
 async def test_regime_polled_not_tradable(
     broker: CountingBroker, store: StateStore, clock: Clock
 ) -> None:
