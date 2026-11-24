@@ -18,6 +18,7 @@ from drover.core.models import (
     OrderStatus,
     PlanStance,
     Position,
+    Quote,
 )
 from drover.core.store import StateStore
 from drover.research import replay
@@ -32,6 +33,7 @@ from drover.research.replay import (
     ReplaySession,
     run_replay,
 )
+from drover.risk.config import DEFAULT_RISK_CONFIG, LEGACY_V1_RISK_CONFIG
 from tests.research.replay_observer import observe_before_frames
 
 SYMBOL = "US.NVDA"
@@ -907,3 +909,94 @@ def test_rejects_untracked_market_data(session: ReplaySession) -> None:
         ReplaySession.model_validate(
             {**session.model_dump(), "frames": (start, opened, untracked, *rest)}
         )
+
+
+async def test_legacy_v1_risk_config_ignores_entry_pace() -> None:
+    """Old v1 fixtures without max_new_entries_per_window keep entry pacing disabled."""
+    symbols = ("US.A", "US.B", "US.C", "US.D")
+
+    def quotes_at(at: datetime) -> list[dict[str, object]]:
+        return [
+            Quote(
+                symbol=sym,
+                last_price=100.0,
+                prev_close=100.0,
+                open=100.0,
+                high=100.0,
+                low=100.0,
+                volume=10_000,
+                ts=at,
+            ).model_dump()
+            for sym in symbols
+        ]
+
+    bar_at = datetime(2026, 11, 16, 14, 45, tzinfo=UTC)
+    frame_at = datetime(2026, 11, 16, 14, 45, 6, tzinfo=UTC)
+    bars = [
+        Bar(
+            symbol=sym,
+            interval=BarInterval.M15,
+            end=bar_at,
+            open=100.0,
+            high=101.5,
+            low=100.0,
+            close=101.5,
+            volume=100_000,
+        ).model_dump()
+        for sym in symbols
+    ]
+    decisions = [
+        {
+            "label": "SYMBOL_EVAL",
+            "symbols": [sym],
+            "credits": 0.04,
+            "plans": [
+                {
+                    "symbol": sym,
+                    "stance": "TARGET",
+                    "target_weight": 0.05,
+                    "urgency": "NORMAL",
+                    "stop_price": 97.0,
+                    "confidence": 0.8,
+                    "thesis": "Breakout.",
+                    "invalidation": "Below 97.",
+                    "reason": "Open.",
+                }
+            ],
+        }
+        for sym in symbols
+    ]
+    base_payload: dict[str, object] = {
+        "version": 1,
+        "session_date": "2026-11-16",
+        "watchlist": list(symbols),
+        "frames": [
+            {
+                "at": "2026-11-16T14:00:00Z",
+                "quotes": quotes_at(datetime(2026, 11, 16, 14, 0, tzinfo=UTC)),
+            },
+            {"at": "2026-11-16T14:30:00Z"},
+            {
+                "at": "2026-11-16T14:45:06Z",
+                "quotes": quotes_at(frame_at),
+                "bars": bars,
+                "decisions": decisions,
+            },
+            {"at": "2026-11-16T21:00:00Z"},
+        ],
+    }
+
+    omitted = ReplaySession.model_validate(base_payload)
+    assert omitted.risk_config is None
+    assert len((await run_replay(omitted)).plan_revisions) == 4
+
+    pre_pace = ReplaySession.model_validate(
+        {**base_payload, "risk_config": {"max_symbol_weight": 0.15}}
+    )
+    assert pre_pace.risk_config == LEGACY_V1_RISK_CONFIG
+    assert len((await run_replay(pre_pace)).plan_revisions) == 4
+
+    paced = ReplaySession.model_validate(
+        {**base_payload, "risk_config": DEFAULT_RISK_CONFIG.model_dump()}
+    )
+    assert len((await run_replay(paced)).plan_revisions) == 3

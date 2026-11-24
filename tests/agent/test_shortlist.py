@@ -6,6 +6,7 @@ import pytest
 from drover.agent.decision import DECISION_TOOLS, SUBMIT_PLAN, decision_role
 from drover.agent.runtime import AgentRole, PermissionGate, drover_tool
 from drover.agent.shortlist import (
+    SHORTLIST_SYSTEM_PROMPT,
     SHORTLIST_TOOLS,
     SUBMIT_WATCHLIST,
     build_shortlist_prompt,
@@ -231,3 +232,18 @@ def test_build_shortlist_prompt_renders_bootstrap_mode() -> None:
     assert "Run: SCREEN:POST_OPEN_BOOTSTRAP" in prompt
     assert "BOOTSTRAP RULE:" in prompt
     assert "replace at most" not in prompt
+
+
+def test_shortlist_prompts_include_diversification_and_pre_open_freshness() -> None:
+    assert "Diversify across sectors and themes" in SHORTLIST_SYSTEM_PROMPT
+    assert "do not anchor on yesterday's flat watchlist" in SHORTLIST_SYSTEM_PROMPT
+
+    prompt = build_shortlist_prompt(
+        phase="pre_open",
+        at=OPEN_0845,
+        universe_count=100,
+        candidates=[],
+    )
+    assert "PRE_OPEN RULE:" in prompt
+    assert "Diversify across sectors" in prompt
+    assert "replace stale or gapping-down flat prior picks freely" in prompt

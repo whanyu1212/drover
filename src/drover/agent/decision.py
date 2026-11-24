@@ -69,6 +69,15 @@ Rules:
   execution urgency (PASSIVE, NORMAL, IMMEDIATE). Deterministic code clamps weights and
   converges limit orders.
 - In DEFENSIVE risk mode, risk-increasing updates are blocked; prefer KEEP, trims or EXIT.
+- Opening-gap & ORB patience: on large gaps (> +8%) or gap-downs (< -3%), do not chase
+  opening-minute prints; wait for the 09:45 ET opening range (ORB) or a confirmed pullback
+  and VWAP reclaim with volume before opening a new TARGET.
+- Stop & take-profit discipline: do not tighten stop_price inside normal intraday noise
+  (~1x ATR) or lower take_profit_price to lock in a tiny gain during a routine pullback while
+  thesis invalidation has not triggered. Trim partials into resistance rather than exiting
+  winners prematurely or carrying un-trimmed extensions into overnight gap risk.
+- Watch-level hygiene: place watch_levels at structural inflection levels (ORB high/low, key
+  support/resistance, breakout triggers) rather than right on top of current spot or VWAP.
 - Every symbol argument in read tools and submit_plan MUST include the "US." market prefix
   (e.g. "US.NVDA", "US.SPY" — never bare "NVDA"). Read tools may inspect any US.* equity
   or ETF, while submit_plan is allowed only for tradable symbols (watchlist and holdings).

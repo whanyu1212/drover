@@ -14,6 +14,7 @@ from drover.core.store import StateStore
 from drover.dashboard import app as dashboard_app
 from drover.dashboard.models import TerminalSnapshot
 from drover.research.replay import ReplayDecision, ReplayFrame, ReplaySession, run_replay
+from drover.risk.config import DEFAULT_RISK_CONFIG
 from tests.core.fixed_session import (
     FIRST_BAR_CLOSE,
     PRE_CLOSE,
@@ -191,6 +192,7 @@ async def test_recorded_decision_replays(tmp_path: Path) -> None:
         version=1,
         session_date=SESSION_OPEN.date(),
         watchlist=(SYMBOL,),
+        risk_config=DEFAULT_RISK_CONFIG,
         frames=tuple(
             ReplayFrame(
                 at=at,

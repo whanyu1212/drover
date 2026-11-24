@@ -55,7 +55,9 @@ async def run_quant_screen(
     sector_movers: list[SectorMover] = []
     try:
         sector_movers = await broker.get_sector_movers(
-            limit=8, leaders_per_sector=4, pre_market=(phase == "pre_open")
+            limit=8,
+            leaders_per_sector=min(10, max(6, config.max_candidates_per_sector * 2)),
+            pre_market=(phase == "pre_open"),
         )
     except BrokerAuthError:
         raise
@@ -105,7 +107,11 @@ async def run_quant_screen(
             sector_movers=tuple(sector_movers),
         )
 
-    ranked = _score_rows(rows)[: config.shortlist_candidates]
+    ranked = _select_diverse_candidates(
+        _score_rows(rows),
+        limit=config.shortlist_candidates,
+        max_per_sector=config.max_candidates_per_sector,
+    )
     return ScreenPassResult(
         phase=phase,
         universe_count=len(screened),
@@ -294,8 +300,8 @@ def _build_row(
         range_pct = stock.amplitude_1d_pct
 
     market_cap = snap.market_cap if snap.market_cap is not None else stock.market_cap
-    # Reward constructive intraday + 20d trend while penalising severe downside crashes.
-    capped_move = max(min(move_pct, 20.0), -10.0)
+    # Reward constructive intraday + 20d trend while tapering parabolic gaps and penalising crashes.
+    capped_move = _move_momentum_score(move_pct)
     capped_20d = max(min(stock.change_20d_pct, 40.0), -25.0)
     crash_penalty = 8.0 if move_pct < -8.0 else 0.0
     momentum_raw = (0.7 * capped_move) + (0.3 * capped_20d) - crash_penalty
@@ -481,6 +487,39 @@ def _score_rows(rows: Sequence[_RawRow]) -> list[RankedCandidate]:
         )
     scored.sort(key=lambda c: (-c.screen_score, c.symbol))
     return scored
+
+
+def _move_momentum_score(move_pct: float) -> float:
+    """Reward constructive moves up to +8% and taper parabolic gaps above +8%."""
+    if move_pct <= 8.0:
+        return max(move_pct, -10.0)
+    return max(0.0, 8.0 - 0.5 * (move_pct - 8.0))
+
+
+def _select_diverse_candidates(
+    scored: Sequence[RankedCandidate],
+    *,
+    limit: int,
+    max_per_sector: int,
+) -> list[RankedCandidate]:
+    """Select up to `limit` candidates while capping any named sector, then backfill if short."""
+    selected: list[RankedCandidate] = []
+    overflow: list[RankedCandidate] = []
+    sector_counts: dict[str, int] = {}
+    for cand in scored:
+        if cand.sector_name is not None:
+            count = sector_counts.get(cand.sector_name, 0)
+            if count >= max_per_sector:
+                overflow.append(cand)
+                continue
+            sector_counts[cand.sector_name] = count + 1
+        selected.append(cand)
+        if len(selected) >= limit:
+            return selected
+    needed = limit - len(selected)
+    if needed > 0:
+        selected.extend(overflow[:needed])
+    return selected
 
 
 def _sanitize_entry(entry: WatchlistEntry, quotes_by_symbol: Mapping[str, float]) -> WatchlistEntry:

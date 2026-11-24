@@ -680,3 +680,214 @@ def test_late_reconciliation_restores_baseline(
         ("initial", True),
         (reason, False),
     ]
+
+
+def _order(
+    order_id: str,
+    symbol: str,
+    side: OrderSide,
+    qty: int,
+    filled_qty: int,
+    at: datetime,
+    *,
+    status: OrderStatus = OrderStatus.FILLED,
+) -> Order:
+    return Order(
+        order_id=order_id,
+        symbol=symbol,
+        side=side,
+        qty=qty,
+        limit_price=100.0,
+        status=status,
+        status_code=2,
+        filled_qty=filled_qty,
+        avg_fill_price=100.0,
+        ref=f"plan-{order_id}:1",
+        created_at=at,
+        updated_at=at,
+    )
+
+
+def _refresh_inputs(
+    store: StateStore,
+    symbols: tuple[str, ...],
+    at: datetime,
+    positions: list[Position] | None = None,
+) -> None:
+    held = positions or []
+    mv = sum(p.market_value for p in held)
+    store.publish_account(
+        [],
+        held,
+        CashBalance(
+            cash=1_000_000 - mv,
+            buying_power=2_000_000 - mv,
+            total_assets=1_000_000,
+            market_value=mv,
+        ),
+        at=at,
+        snapshot=False,
+    )
+    store.upsert_quotes([_quote(sym, 100.0, at=at) for sym in symbols], received_at=at)
+
+
+def test_entry_pace_blocks_fourth_new_entry(store: StateStore) -> None:
+    symbols = ("US.A", "US.B", "US.C", "US.D")
+    engine = RiskEngine(
+        store, RiskConfig(max_new_entries_per_window=3, entry_pace_window_minutes=15)
+    )
+    tradable = set(symbols)
+
+    # 2 filled entries + 1 pending flat TARGET inside 15m exhaust the cap of 3.
+    store.apply_orders(
+        [
+            _order("1", "US.A", OrderSide.BUY, 10, 10, T0 + timedelta(minutes=1)),
+            _order("2", "US.B", OrderSide.BUY, 10, 10, T0 + timedelta(minutes=3)),
+        ],
+        synced_at=T0 + timedelta(minutes=3),
+    )
+    t3 = T0 + timedelta(minutes=5)
+    _refresh_inputs(store, symbols, t3)
+    third = engine.evaluate_plan(_target("US.C", 0.05), tradable_symbols=tradable, at=t3)
+    t4 = T0 + timedelta(minutes=10)
+    _refresh_inputs(store, symbols, t4)
+    fourth = engine.evaluate_plan(_target("US.D", 0.05), tradable_symbols=tradable, at=t4)
+
+    assert third.verdict is PlanVerdict.APPROVED
+    assert fourth.verdict is PlanVerdict.REJECTED
+    assert fourth.rejection_reason is not None
+    assert "entry pace limit: 3 new entries in the last 15m (max 3)" in fourth.rejection_reason
+
+    # Once the oldest entry (US.A at T0+1m) ages past 15m, the 4th new entry is allowed.
+    t5 = T0 + timedelta(minutes=16)
+    _refresh_inputs(store, symbols, t5)
+    after_window = engine.evaluate_plan(_target("US.D", 0.05), tradable_symbols=tradable, at=t5)
+    assert after_window.verdict is PlanVerdict.APPROVED
+
+
+def test_entry_pace_allows_adds_revisions_and_exits(store: StateStore) -> None:
+    symbols = ("US.NVDA", "US.AAPL", "US.A", "US.B", "US.C")
+    tradable = set(symbols)
+    cfg = RiskConfig(max_new_entries_per_window=3, entry_pace_window_minutes=15)
+    engine = RiskEngine(store, cfg)
+
+    # Partial fills on US.NVDA count once; carried US.AAPL from before the window does not count.
+    store.apply_orders(
+        [
+            _order("0", "US.AAPL", OrderSide.BUY, 5, 5, T0 - timedelta(minutes=30)),
+            _order(
+                "1",
+                "US.NVDA",
+                OrderSide.BUY,
+                10,
+                5,
+                T0 + timedelta(minutes=1),
+                status=OrderStatus.PARTIALLY_FILLED,
+            ),
+            _order("2", "US.A", OrderSide.BUY, 5, 5, T0 + timedelta(minutes=2)),
+        ],
+        synced_at=T0 + timedelta(minutes=2),
+    )
+    store.apply_orders(
+        [_order("1", "US.NVDA", OrderSide.BUY, 10, 10, T0 + timedelta(minutes=2, seconds=5))],
+        synced_at=T0 + timedelta(minutes=2, seconds=5),
+    )
+    held = [
+        Position(symbol="US.AAPL", qty=5, avg_cost=100.0, market_value=500.0),
+        Position(symbol="US.NVDA", qty=10, avg_cost=100.0, market_value=1_000.0),
+        Position(symbol="US.A", qty=5, avg_cost=100.0, market_value=500.0),
+    ]
+    t3 = T0 + timedelta(minutes=3)
+    _refresh_inputs(store, symbols, t3, held)
+    # 3rd new entry is US.B (pending flat TARGET) -> cap of 3 reached.
+    assert (
+        engine.evaluate_plan(_target("US.B", 0.05), tradable_symbols=tradable, at=t3).verdict
+        is PlanVerdict.APPROVED
+    )
+    t4 = T0 + timedelta(minutes=4)
+    _refresh_inputs(store, symbols, t4, held)
+    assert (
+        engine.evaluate_plan(_target("US.C", 0.05), tradable_symbols=tradable, at=t4).verdict
+        is PlanVerdict.REJECTED
+    )
+
+    # Revising pending flat TARGET (US.B), adding to held (US.NVDA), KEEP, and EXIT stay allowed.
+    revise_pending = engine.evaluate_plan(_target("US.B", 0.08), tradable_symbols=tradable, at=t4)
+    add_held = engine.evaluate_plan(_target("US.NVDA", 0.10), tradable_symbols=tradable, at=t4)
+    keep_flat = engine.evaluate_plan(
+        PlanUpdate(
+            symbol="US.C",
+            stance=PlanStance.KEEP,
+            urgency=Urgency.NORMAL,
+            confidence=0.6,
+            thesis="Wait.",
+            invalidation="None.",
+            reason="Wait.",
+        ),
+        tradable_symbols=tradable,
+        at=t4,
+    )
+    exit_held = engine.evaluate_plan(
+        PlanUpdate(
+            symbol="US.A",
+            stance=PlanStance.EXIT,
+            urgency=Urgency.IMMEDIATE,
+            confidence=1.0,
+            thesis="Exit.",
+            invalidation="Stop.",
+            reason="Exit.",
+        ),
+        tradable_symbols=tradable,
+        at=t4,
+        bypass_min_hold=True,
+    )
+    assert revise_pending.verdict is PlanVerdict.APPROVED
+    assert add_held.verdict is PlanVerdict.APPROVED
+    assert keep_flat.verdict is PlanVerdict.APPROVED
+    assert exit_held.verdict is PlanVerdict.APPROVED
+
+    # max_new_entries_per_window=None disables pacing.
+    uncapped = RiskEngine(store, RiskConfig(max_new_entries_per_window=None))
+    assert (
+        uncapped.evaluate_plan(_target("US.C", 0.05), tradable_symbols=tradable, at=t4).verdict
+        is PlanVerdict.APPROVED
+    )
+
+
+def test_entry_pace_carried_adds_vs_close_and_reenter(store: StateStore) -> None:
+    symbols = ("US.CARRIED", "US.A", "US.B", "US.C")
+    tradable = set(symbols)
+    engine = RiskEngine(
+        store, RiskConfig(max_new_entries_per_window=3, entry_pace_window_minutes=15)
+    )
+
+    # US.CARRIED has no opening BUY fill in store, then adds 5 shares in-window -> 0 entries.
+    # US.A buys -> sells to flat -> buys again inside the window -> counts as 2 entries.
+    # US.B buys once -> total 3 entries; US.C 4th entry must be blocked.
+    store.apply_orders(
+        [
+            _order("1", "US.CARRIED", OrderSide.BUY, 5, 5, T0 + timedelta(minutes=1)),
+            _order("2", "US.A", OrderSide.BUY, 5, 5, T0 + timedelta(minutes=2)),
+            _order("3", "US.A", OrderSide.SELL, 5, 5, T0 + timedelta(minutes=3)),
+            _order("4", "US.A", OrderSide.BUY, 5, 5, T0 + timedelta(minutes=4)),
+            _order("5", "US.B", OrderSide.BUY, 5, 5, T0 + timedelta(minutes=5)),
+        ],
+        synced_at=T0 + timedelta(minutes=5),
+    )
+    held = [
+        Position(symbol="US.CARRIED", qty=15, avg_cost=100.0, market_value=1_500.0),
+        Position(symbol="US.A", qty=5, avg_cost=100.0, market_value=500.0),
+        Position(symbol="US.B", qty=5, avg_cost=100.0, market_value=500.0),
+    ]
+    t6 = T0 + timedelta(minutes=6)
+    _refresh_inputs(store, symbols, t6, held)
+    blocked = engine.evaluate_plan(_target("US.C", 0.05), tradable_symbols=tradable, at=t6)
+    assert blocked.verdict is PlanVerdict.REJECTED
+    assert blocked.rejection_reason is not None
+    assert "3 new entries" in blocked.rejection_reason
+
+    # Adding further to US.CARRIED (unrecorded opening fill) is still allowed at the cap.
+    add_carried = engine.evaluate_plan(
+        _target("US.CARRIED", 0.05), tradable_symbols=tradable, at=t6
+    )
+    assert add_carried.verdict is PlanVerdict.APPROVED

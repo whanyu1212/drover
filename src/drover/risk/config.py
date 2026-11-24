@@ -23,6 +23,8 @@ class RiskConfig(BaseModel):
     min_hold_minutes: int = Field(default=20, ge=0)
     max_orders_per_min: int = Field(default=8, gt=0)
     max_orders_per_day: int = Field(default=90, gt=0)
+    max_new_entries_per_window: int | None = Field(default=3, gt=0)
+    entry_pace_window_minutes: int = Field(default=15, gt=0)
     # Slices of the order caps that only risk reductions may use, so entries can never spend
     # the room exits need; entries keep 5/min and 60/day. Moomoo allows 15 placements per 30s
     # per account, well above these.
@@ -78,3 +80,5 @@ class RiskConfig(BaseModel):
 
 
 DEFAULT_RISK_CONFIG = RiskConfig()
+# Pre-entry-pace defaults preserved for v1 replay fixtures recorded before pacing existed.
+LEGACY_V1_RISK_CONFIG = RiskConfig(max_new_entries_per_window=None)

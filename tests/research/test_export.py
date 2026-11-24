@@ -47,7 +47,7 @@ from drover.research.replay import (
     file_sha256,
     run_replay,
 )
-from drover.risk.config import DEFAULT_RISK_CONFIG, RiskConfig
+from drover.risk.config import DEFAULT_RISK_CONFIG, LEGACY_V1_RISK_CONFIG, RiskConfig
 from tests.core.fixed_session import (
     FIRST_BAR_CLOSE,
     SESSION_CLOSE,
@@ -431,6 +431,20 @@ async def test_trigger_config_serialized_in_full(tmp_path: Path) -> None:
 
     legacy_session = export_database(path, SESSION_DATE, trigger_config=LEGACY_V1_TRIGGER_CONFIG)
     assert legacy_session.trigger_config == LEGACY_V1_TRIGGER_CONFIG
+
+
+async def test_risk_config_serialized_with_entry_pace_on_export(tmp_path: Path) -> None:
+    """Export freezes DEFAULT_RISK_CONFIG in full, including max_new_entries_per_window."""
+    path = tmp_path / "paper.db"
+    await record_session(path)
+
+    exported = export_database(path, SESSION_DATE)
+    assert exported.risk_config == DEFAULT_RISK_CONFIG
+    written = json.loads(exported.model_dump_json(exclude_defaults=True))["risk_config"]
+    assert written["max_new_entries_per_window"] == DEFAULT_RISK_CONFIG.max_new_entries_per_window
+    assert written["entry_pace_window_minutes"] == DEFAULT_RISK_CONFIG.entry_pace_window_minutes
+
+    assert LEGACY_V1_RISK_CONFIG.max_new_entries_per_window is None
 
 
 async def test_mismatched_config_refused(tmp_path: Path) -> None:

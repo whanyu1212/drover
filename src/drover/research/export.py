@@ -66,7 +66,7 @@ from drover.research.replay import (
     file_sha256,
     quote_source_limit,
 )
-from drover.risk.config import RiskConfig
+from drover.risk.config import DEFAULT_RISK_CONFIG, RiskConfig
 
 # Account history arrived in v9 and structured Decision turns in v10.
 MIN_SCHEMA_VERSION = 10
@@ -285,7 +285,7 @@ def export_session(
         ),
         initial_state_sha256=initial_sha256,
         risk_config=(
-            None
+            DEFAULT_RISK_CONFIG
             if risk_config is None
             else risk_config.model_copy(update={"kill_switch_path": None})
         ),
