@@ -5,7 +5,7 @@ import contextlib
 import contextvars
 import logging
 import threading
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Any, Literal, Never
@@ -373,12 +373,16 @@ class ThreeLaneScheduler:
                         with contextlib.suppress(asyncio.CancelledError):
                             await task
 
-    async def enforce_overnight_gate(self, *, at: datetime) -> list[str]:
+    async def enforce_overnight_gate(
+        self, *, at: datetime, symbols: Collection[str] | None = None
+    ) -> list[str]:
         """Flatten holdings and cancel targets missing overnight approval (spec section 7)."""
         async with self._lock_ctx():
             positions = await asyncio.to_thread(self._store.positions)
             plans = await asyncio.to_thread(self._store.plans)
             quotes = {q.symbol: q for q in await asyncio.to_thread(self._store.quotes)}
+            cash = await asyncio.to_thread(self._store.cash)
+            allowed = frozenset(symbols) if symbols is not None else None
             held_syms = {p.symbol for p in positions if p.qty > 0}
             plan_by_sym = {p.symbol: p for p in plans}
             flattened: list[str] = []
@@ -387,14 +391,24 @@ class ThreeLaneScheduler:
             closing = market_calendar.session_on_or_after(at).day
 
             for sym in sorted(held_syms):
+                if allowed is not None and sym not in allowed:
+                    continue
                 plan = plan_by_sym.get(sym)
                 approved = _valid_overnight_plan(plan, quotes.get(sym), closing)
-                if approved or _already_immediate_exit(plan):
+                cushion_err = self._risk.overnight_cushion_violation(
+                    sym, positions=positions, quotes=quotes, cash=cash
+                )
+                if (approved and cushion_err is None) or _already_immediate_exit(plan):
                     continue
+                detail = (
+                    cushion_err
+                    if approved and cushion_err is not None
+                    else _overnight_failure(plan, closing)
+                )
                 await self._save_gate_exit(
                     sym,
                     thesis=plan.thesis if plan is not None else "Pre-close overnight gate exit.",
-                    reason=f"{gate} overnight gate: {_overnight_failure(plan, closing)}.",
+                    reason=f"{gate} overnight gate: {detail}.",
                     at=at,
                     cfg_hash=cfg_hash,
                 )
@@ -403,7 +417,8 @@ class ThreeLaneScheduler:
 
             for plan in plans:
                 if (
-                    plan.symbol in held_syms
+                    (allowed is not None and plan.symbol not in allowed)
+                    or plan.symbol in held_syms
                     or plan.stance is not PlanStance.TARGET
                     or plan.overnight_session == closing
                 ):
@@ -792,7 +807,7 @@ class ThreeLaneScheduler:
         self._last_symbol_eval[symbol] = eval_at
         updated = applied_count > 0
         if _is_pre_close_window(eval_at):
-            flattened = await self.enforce_overnight_gate(at=self._clock())
+            flattened = await self.enforce_overnight_gate(at=self._clock(), symbols=(symbol,))
             updated = updated or bool(flattened)
         if updated:
             await self.converge_if_market_open()

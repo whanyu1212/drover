@@ -549,6 +549,52 @@ class RiskEngine:
             return cap
         return requested
 
+    def overnight_cushion_failure(
+        self,
+        *,
+        held: Position | None,
+        quote: Quote | None,
+        effective_weight: float,
+    ) -> str | None:
+        """Return a violation message if an overnight holding lacks the profit cushion."""
+        min_profit = self._config.min_overnight_profit_pct
+        if (
+            min_profit is None
+            or held is None
+            or held.qty <= 0
+            or held.avg_cost <= 0
+            or quote is None
+            or quote.last_price <= 0
+        ):
+            return None
+        unrealized_pct = (quote.last_price - held.avg_cost) / held.avg_cost
+        if (
+            unrealized_pct < min_profit
+            and effective_weight > self._config.overnight_unprofitable_max_weight
+        ):
+            return f"uPnL {unrealized_pct * 100:+.2f}% < {min_profit * 100:.1f}% cushion"
+        return None
+
+    def overnight_cushion_violation(
+        self,
+        symbol: str,
+        *,
+        positions: Sequence[Position],
+        quotes: Mapping[str, Quote],
+        cash: CashBalance | None,
+    ) -> str | None:
+        """Check overnight cushion for a currently held `symbol` against live marks."""
+        if cash is None:
+            return None
+        held = next((p for p in positions if p.symbol == symbol), None)
+        if held is None or held.qty <= 0:
+            return None
+        equity = mark_equity(cash, positions, quotes)
+        weight = _position_weight(held, quotes.get(symbol), equity)
+        return self.overnight_cushion_failure(
+            held=held, quote=quotes.get(symbol), effective_weight=weight
+        )
+
     def _enforce_overnight_cushion(
         self,
         hold_overnight: bool,
@@ -558,26 +604,13 @@ class RiskEngine:
         effective_weight: float,
         adjustments: list[str],
     ) -> bool:
-        min_profit = self._config.min_overnight_profit_pct
-        if (
-            not hold_overnight
-            or min_profit is None
-            or held is None
-            or held.qty <= 0
-            or held.avg_cost <= 0
-            or quote is None
-            or quote.last_price <= 0
-        ):
-            return hold_overnight
-        unrealized_pct = (quote.last_price - held.avg_cost) / held.avg_cost
-        if (
-            unrealized_pct < min_profit
-            and effective_weight > self._config.overnight_unprofitable_max_weight
-        ):
-            adjustments.append(
-                f"cleared hold_overnight (uPnL {unrealized_pct * 100:+.2f}% "
-                f"< {min_profit * 100:.1f}% cushion)"
-            )
+        if not hold_overnight:
+            return False
+        violation = self.overnight_cushion_failure(
+            held=held, quote=quote, effective_weight=effective_weight
+        )
+        if violation is not None:
+            adjustments.append(f"cleared hold_overnight ({violation})")
             return False
         return True
 

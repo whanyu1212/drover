@@ -2073,6 +2073,7 @@ async def test_overnight_gate_edge_cases_preserve_valid_targets_and_flat_keeps(
         watchlist=("US.NVDA", "US.META", "US.TSLA", "US.AMZN", "US.MSFT"),
     )
     for sym, price in (
+        ("US.NVDA", 144.0),
         ("US.META", 490.0),
         ("US.TSLA", 250.0),
         ("US.AMZN", 200.0),
@@ -2202,6 +2203,7 @@ async def test_gate_exits_lapsed_approvals(tmp_path: Path) -> None:
             OrderRequest(symbol=sym, side=OrderSide.BUY, qty=100, limit_price=141.0, ref=sym)
         )
         broker.fill(oid, 100, 141.0)
+    broker.set_quote(_quote("US.META", 144.0, clock.now))
     await core.startup()
     store.save_plan(_keep("US.NVDA"), approved_weight=None, updated_at=friday)
     store.save_plan(_keep("US.META"), approved_weight=None, updated_at=clock.now)
@@ -2277,6 +2279,7 @@ async def test_stale_pre_close_review_dropped(tmp_path: Path) -> None:
         OrderRequest(symbol="US.NVDA", side=OrderSide.BUY, qty=100, limit_price=141.0, ref="p:1")
     )
     broker.fill(oid, 100, 141.0)
+    broker.set_quote(_quote("US.NVDA", 144.0, clock.now))
     await core.startup()
     store.save_plan(_keep("US.NVDA"), approved_weight=None, updated_at=clock.now)
     await core.step()
@@ -2308,6 +2311,7 @@ async def test_stale_pre_close_drop_keeps_today(tmp_path: Path) -> None:
         OrderRequest(symbol="US.NVDA", side=OrderSide.BUY, qty=100, limit_price=141.0, ref="p:1")
     )
     broker.fill(oid, 100, 141.0)
+    broker.set_quote(_quote("US.NVDA", 144.0, clock.now))
     await core.startup()
     store.save_plan(_keep("US.NVDA"), approved_weight=None, updated_at=clock.now)
     await core.step()
@@ -4965,6 +4969,106 @@ async def test_lane2_pre_close_cleared_overnight_flattens_before_converging(
 
     plan = store.plan("US.NVDA")
     assert plan is not None and plan.stance is PlanStance.EXIT
+    open_orders = store.orders(open_only=True)
+    assert [(o.symbol, o.side, o.qty) for o in open_orders] == [("US.NVDA", OrderSide.SELL, 100)]
+    store.close()
+
+
+async def test_lane2_pre_close_gate_waits_for_pending_review_on_other_holdings(
+    tmp_path: Path,
+) -> None:
+    """Lane 2 pre-close gating only checks the evaluated symbol, sparing unreviewed holdings."""
+    clock = Clock(datetime(2026, 11, 16, 20, 44, 50, tzinfo=UTC))  # 15:44:50 ET (pre-gate)
+
+    async def runner(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]) -> AgentRun:
+        if "=== US.NVDA ===" in prompt:
+            # Turn crosses into the 15:45 ET pre-close window while running.
+            clock.now = datetime(2026, 11, 16, 20, 46, tzinfo=UTC)
+            await _submit(
+                tools,
+                {
+                    "symbol": "US.NVDA",
+                    "stance": "TARGET",
+                    "target_weight": 0.10,
+                    "urgency": "IMMEDIATE",
+                    "stop_price": 135.0,
+                    "hold_overnight": True,
+                    "confidence": 0.85,
+                    "thesis": "Add.",
+                    "invalidation": "Below 135.",
+                    "reason": "Add.",
+                },
+            )
+        return AgentRun(num_turns=1, credits=0.04, duration_s=0.4)
+
+    broker, store, core = _make_core(tmp_path, clock, runner, watchlist=("US.NVDA", "US.AAPL"))
+    b1 = await broker.place_limit_order(
+        OrderRequest(symbol="US.NVDA", side=OrderSide.BUY, qty=100, limit_price=140.0, ref="s1")
+    )
+    b2 = await broker.place_limit_order(
+        OrderRequest(symbol="US.AAPL", side=OrderSide.BUY, qty=100, limit_price=200.0, ref="s2")
+    )
+    broker.fill(b1, 100, 140.0)
+    broker.fill(b2, 100, 200.0)
+    broker.set_quote(_quote("US.NVDA", 141.0, clock.now))
+    broker.set_quote(_quote("US.AAPL", 205.0, clock.now))
+    await core.startup()
+    store.record_session_event("portfolio_review_open", clock.now)
+    store.add_trigger(PendingTrigger(type=TriggerType.PRICE_BREAK, symbol="US.NVDA", ts=clock.now))
+
+    await core.step()
+
+    nvda_plan = store.plan("US.NVDA")
+    assert nvda_plan is not None and nvda_plan.stance is PlanStance.EXIT
+    assert store.plan("US.AAPL") is None
+    open_orders = store.orders(open_only=True)
+    assert [(o.symbol, o.side, o.qty) for o in open_orders] == [("US.NVDA", OrderSide.SELL, 100)]
+    store.close()
+
+
+async def test_continuous_gate_rechecks_overnight_profit_cushion(tmp_path: Path) -> None:
+    """An approved overnight position that loses its profit cushion before close is flattened."""
+    clock = Clock(datetime(2026, 11, 16, 20, 46, tzinfo=UTC))  # 15:46 ET
+
+    async def runner(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]) -> AgentRun:
+        if "=== US.NVDA ===" in prompt:
+            await _submit(
+                tools,
+                {
+                    "symbol": "US.NVDA",
+                    "stance": "KEEP",
+                    "stop_price": 135.0,
+                    "hold_overnight": True,
+                    "confidence": 0.85,
+                    "thesis": "Strong leader.",
+                    "invalidation": "Below 135.",
+                    "reason": "Hold overnight.",
+                },
+            )
+        return AgentRun(num_turns=1, credits=0.04, duration_s=0.4)
+
+    broker, store, core = _make_core(tmp_path, clock, runner, watchlist=("US.NVDA",))
+    b1 = await broker.place_limit_order(
+        OrderRequest(symbol="US.NVDA", side=OrderSide.BUY, qty=100, limit_price=140.0, ref="s1")
+    )
+    broker.fill(b1, 100, 140.0)
+    broker.set_quote(_quote("US.NVDA", 142.8, clock.now))  # +2.0% cushion at 15:46 ET
+    await core.startup()
+    store.record_session_event("portfolio_review_open", clock.now)
+
+    await core.step()
+    approved = store.plan("US.NVDA")
+    assert approved is not None and approved.hold_overnight is True
+    assert store.orders(open_only=True) == []
+
+    # Price drops to +0.5% uPnL at 15:50 ET with no new agent turn -> continuous gate flattens.
+    clock.now = datetime(2026, 11, 16, 20, 50, tzinfo=UTC)
+    broker.set_quote(_quote("US.NVDA", 140.7, clock.now))
+    await core.step()
+
+    flattened = store.plan("US.NVDA")
+    assert flattened is not None and flattened.stance is PlanStance.EXIT
+    assert "cushion" in flattened.reason
     open_orders = store.orders(open_only=True)
     assert [(o.symbol, o.side, o.qty) for o in open_orders] == [("US.NVDA", OrderSide.SELL, 100)]
     store.close()
