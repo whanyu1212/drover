@@ -1146,3 +1146,125 @@ body {
     justify-content: space-between;
   }
 }
+
+/* Recorded-session replay bar */
+.qt-replay-launch {
+  appearance: none;
+  font-family: var(--qt-mono);
+  font-size: 11px;
+  font-weight: 700;
+  padding: 3px 9px;
+  border-radius: 4px;
+  border: 1px solid var(--qt-accent);
+  background: var(--qt-accent-soft);
+  color: var(--qt-accent);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.qt-replay-launch:hover {
+  opacity: 0.9;
+}
+
+.qt-replay-bar {
+  background: var(--qt-panel);
+  border-bottom: 1px solid var(--qt-border-bright);
+  padding: 8px 0;
+}
+.qt-replay-inner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+}
+.qt-replay-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+  flex: 1 1 360px;
+}
+.qt-replay-badge {
+  background: var(--qt-accent-soft);
+  color: var(--qt-accent);
+  border: 1px solid var(--qt-accent);
+  font-weight: 700;
+}
+.qt-replay-tag {
+  background: var(--qt-well);
+  color: var(--qt-fg);
+  border: 1px solid var(--qt-border-bright);
+  font-family: var(--qt-mono);
+  font-size: 10px;
+  font-weight: 700;
+}
+.qt-replay-caption {
+  font-size: 12px;
+  color: var(--qt-fg);
+  line-height: 1.35;
+}
+.qt-replay-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.qt-replay-transport {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.qt-replay-btn,
+.qt-replay-exit {
+  appearance: none;
+  font-family: var(--qt-mono);
+  font-size: 11px;
+  font-weight: 700;
+  padding: 4px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--qt-border-bright);
+  background: var(--qt-well);
+  color: var(--qt-fg);
+  cursor: pointer;
+}
+.qt-replay-btn:hover,
+.qt-replay-exit:hover {
+  border-color: var(--qt-accent);
+}
+.qt-replay-btn-primary {
+  border-color: var(--qt-accent);
+  background: var(--qt-accent-soft);
+  color: var(--qt-accent);
+  min-width: 60px;
+}
+.qt-replay-exit {
+  color: var(--qt-muted);
+}
+.qt-replay-scrubber {
+  width: 120px;
+  accent-color: var(--qt-accent);
+  cursor: pointer;
+}
+.qt-replay-counter {
+  font-size: 11px;
+  color: var(--qt-muted);
+  min-width: 44px;
+  text-align: center;
+}
+.qt-replay-speeds .qt-seg-btn {
+  padding: 2px 7px;
+  font-size: 11px;
+}
+
+@media (max-width: 700px) {
+  .qt-replay-controls {
+    width: 100%;
+    justify-content: space-between;
+  }
+  .qt-replay-scrubber {
+    flex: 1 1 100px;
+    width: auto;
+    min-width: 80px;
+  }
+}
