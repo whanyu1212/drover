@@ -14,11 +14,12 @@ import sqlite3
 import threading
 from collections.abc import Collection, Generator, Sequence
 from contextlib import contextmanager
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from itertools import groupby
 from pathlib import Path
 from typing import Any, Literal, cast
 
+from drover.core.market_calendar import NEW_YORK
 from drover.core.models import (
     AccountObservation,
     AgentRunRecord,
@@ -51,6 +52,7 @@ from drover.core.models import (
     ScreenRecord,
     SessionActivity,
     SessionReport,
+    SessionSummary,
     SymbolPlan,
     TriggerType,
     Urgency,
@@ -1205,20 +1207,7 @@ class StateStore:
             rows = self._db.execute(
                 "SELECT * FROM watchlist_history ORDER BY revision_id"
             ).fetchall()
-        return [
-            WatchlistRevision(
-                revision_id=row["revision_id"],
-                updated_at=_dt(row["updated_us"]),
-                source=cast(Literal["screen", "fixed", "startup"], row["source"]),
-                screen_id=row["screen_id"],
-                symbols=_decode_strings(row["symbols_json"]),
-                entries=tuple(
-                    WatchlistEntry.model_validate(entry)
-                    for entry in json.loads(row["entries_json"])
-                ),
-            )
-            for row in rows
-        ]
+        return [_row_to_watchlist_revision(row) for row in rows]
 
     def record_screen(
         self,
@@ -1250,19 +1239,7 @@ class StateStore:
         """Every recorded screen pass, oldest first."""
         with self._lock:
             rows = self._db.execute("SELECT * FROM screen_history ORDER BY screen_id").fetchall()
-        return [
-            ScreenRecord(
-                screen_id=row["screen_id"],
-                phase=cast(Literal["pre_open", "post_open"], row["phase"]),
-                bootstrap=bool(row["bootstrap"]),
-                at=_dt(row["at_us"]),
-                universe_count=row["universe_count"],
-                candidates=tuple(
-                    RankedCandidate.model_validate(c) for c in json.loads(row["candidates_json"])
-                ),
-            )
-            for row in rows
-        ]
+        return [_row_to_screen(row) for row in rows]
 
     def watchlist_updated_at(self) -> datetime | None:
         with self._lock:
@@ -1823,7 +1800,9 @@ class StateStore:
                 ),
             )
 
-    def dashboard_state(self, *, limit: int = 100, equity_limit: int = 2500) -> DashboardState:
+    def dashboard_state(
+        self, *, limit: int = 100, equity_limit: int = 2500, at: datetime | None = None
+    ) -> DashboardState:
         """Read bounded dashboard state from one SQLite snapshot, including on a WAL reader."""
         if not 1 <= limit <= 500 or not 1 <= equity_limit <= 5000:
             raise ValueError("dashboard limits require 1..500 rows and 1..5000 equity points")
@@ -1872,6 +1851,59 @@ class StateStore:
                     else tuple(entry.symbol for entry in watchlist)
                 )
                 tradable = tuple(sorted(set(active) | {p.symbol for p in positions}))
+                quotes = tuple(self.quotes(limit=limit))
+                agent_runs = tuple(self.agent_runs(limit=limit))
+                run_ids = [run.run_id for run in agent_runs if run.run_id is not None]
+                consumed_by_run: dict[int, list[PendingTrigger]] = {}
+                if run_ids:
+                    placeholders = ",".join("?" for _ in run_ids)
+                    ct_rows = self._db.execute(
+                        f"SELECT * FROM triggers WHERE consumed_by_run_id IN ({placeholders}) "
+                        "ORDER BY ts_us, trigger_id",
+                        tuple(run_ids),
+                    ).fetchall()
+                    for row in ct_rows:
+                        rid = int(row["consumed_by_run_id"])
+                        consumed_by_run.setdefault(rid, []).append(_row_to_trigger(row))
+                plan_hist_rows = self._db.execute(
+                    "SELECT * FROM plan_history ORDER BY plan_id DESC LIMIT ?", (limit * 2,)
+                ).fetchall()
+                screen_rows = self._db.execute(
+                    "SELECT * FROM screen_history ORDER BY screen_id DESC LIMIT ?",
+                    (min(limit, 20),),
+                ).fetchall()
+                rev_rows = self._db.execute(
+                    "SELECT * FROM watchlist_history ORDER BY revision_id DESC LIMIT ?",
+                    (min(limit, 20),),
+                ).fetchall()
+                rt_rows = (
+                    self._db.execute(
+                        "SELECT * FROM risk_transitions "
+                        "ORDER BY at_us DESC, transition_id DESC LIMIT ?",
+                        (min(limit, 50),),
+                    ).fetchall()
+                    if self.schema_version >= 11
+                    else []
+                )
+                plans = tuple(self.plans(limit=limit))
+                spark_symbols = sorted(
+                    set(tradable) | {p.symbol for p in plans} | {q.symbol for q in quotes}
+                )
+                sparkline_bars: dict[str, tuple[float, ...]] = {}
+                if spark_symbols:
+                    placeholders = ",".join("?" for _ in spark_symbols)
+                    bar_rows = self._db.execute(
+                        "SELECT symbol, close FROM ("
+                        "  SELECT symbol, close, end_us, "
+                        "  ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY end_us DESC) AS rn "
+                        f"  FROM bars WHERE interval = ? AND symbol IN ({placeholders})"
+                        ") WHERE rn <= 24 ORDER BY symbol, end_us ASC",
+                        (BarInterval.M15.value, *spark_symbols),
+                    ).fetchall()
+                    grouped_bars: dict[str, list[float]] = {}
+                    for row in bar_rows:
+                        grouped_bars.setdefault(row["symbol"], []).append(float(row["close"]))
+                    sparkline_bars = {sym: tuple(vals) for sym, vals in grouped_bars.items()}
                 return DashboardState(
                     tradable_symbols=tradable[:limit],
                     buy_inputs=self.risk_inputs(quote_symbols=tradable)
@@ -1879,8 +1911,8 @@ class StateStore:
                     else None,
                     cash=self.cash(),
                     positions=tuple(positions[:limit]),
-                    quotes=tuple(self.quotes(limit=limit)),
-                    plans=tuple(self.plans(limit=limit)),
+                    quotes=quotes,
+                    plans=plans,
                     watchlist=tuple(watchlist[:limit]),
                     risk_state=self.risk_state(),
                     orders=tuple(self.orders(limit=limit, current_first=True)),
@@ -1894,7 +1926,7 @@ class StateStore:
                     ).fetchone()[0],
                     fills=tuple(self.fills(limit=limit)),
                     triggers=tuple(_row_to_trigger(row) for row in triggers),
-                    agent_runs=tuple(self.agent_runs(limit=limit)),
+                    agent_runs=agent_runs,
                     equity=tuple(_row_to_equity(row) for row in reversed(equity)),
                     runtime=runtime,
                     lane_activity=tuple(
@@ -1912,9 +1944,69 @@ class StateStore:
                     quotes_received_at=self._read_sync_time("quotes_received"),
                     quote_receipts={row["symbol"]: _dt(row["received_us"]) for row in receipts},
                     heartbeat_at=self.last_heartbeat(),
+                    consumed_triggers={rid: tuple(items) for rid, items in consumed_by_run.items()},
+                    plan_history=tuple(_row_to_plan(row) for row in plan_hist_rows),
+                    screens=tuple(_row_to_screen(row) for row in screen_rows),
+                    watchlist_revisions=tuple(_row_to_watchlist_revision(row) for row in rev_rows),
+                    risk_transitions=tuple(_row_to_risk_transition(row) for row in rt_rows),
+                    sparkline_bars=sparkline_bars,
+                    session_summary=_session_summary(self._db, at) if at is not None else None,
                 )
             finally:
                 self._db.rollback()
+
+
+def _session_summary(db: sqlite3.Connection, at: datetime) -> SessionSummary:
+    """Compute full NY-session aggregates in SQLite independently of display row limits."""
+    ny_day = at.astimezone(NEW_YORK).date()
+    start_us = _us(datetime.combine(ny_day, time(0), tzinfo=NEW_YORK))
+    end_us = _us(datetime.combine(ny_day + timedelta(days=1), time(0), tzinfo=NEW_YORK))
+
+    run_rows = db.execute(
+        "SELECT credits, rejected_json FROM agent_runs WHERE started_us >= ? AND started_us < ?",
+        (start_us, end_us),
+    ).fetchall()
+    credits_list = [float(r["credits"]) for r in run_rows if r["credits"] is not None]
+    rejected_errors = tuple(err for r in run_rows for err in _decode_strings(r["rejected_json"]))
+
+    plan_rows = db.execute(
+        "SELECT stance, adjustments_json FROM plan_history "
+        "WHERE updated_us >= ? AND updated_us < ? AND originating_run_id IS NOT NULL",
+        (start_us, end_us),
+    ).fetchall()
+    keeps = sum(1 for r in plan_rows if r["stance"] == PlanStance.KEEP.value)
+    plan_adjustments = tuple(
+        adjs
+        for r in plan_rows
+        if (adjs := tuple(str(item) for item in json.loads(r["adjustments_json"])))
+    )
+
+    fill_rows = db.execute(
+        "SELECT f.side, f.qty, f.price, o.arrival_price "
+        "FROM fills f JOIN orders o ON f.order_id = o.order_id "
+        "WHERE f.ts_us >= ? AND f.ts_us < ? "
+        "AND o.arrival_price IS NOT NULL AND o.arrival_price > 0",
+        (start_us, end_us),
+    ).fetchall()
+    weighted = 0.0
+    value = 0.0
+    for row in fill_rows:
+        arrival = float(row["arrival_price"])
+        price = float(row["price"])
+        qty = int(row["qty"])
+        sign = 1.0 if row["side"] == OrderSide.BUY.value else -1.0
+        notional = qty * price
+        weighted += sign * (price - arrival) / arrival * 1e4 * notional
+        value += notional
+
+    return SessionSummary(
+        runs=len(run_rows),
+        credits=sum(credits_list) if credits_list else None,
+        rejected_errors=rejected_errors,
+        plan_adjustments=plan_adjustments,
+        keeps=keeps,
+        avg_slippage_bps=round(weighted / value, 2) if value > 0 else None,
+    )
 
 
 def _insert_trigger(db: sqlite3.Connection, trigger: PendingTrigger) -> PendingTrigger:
@@ -2094,6 +2186,32 @@ def _row_to_plan(row: sqlite3.Row) -> SymbolPlan:
         updated_at=_dt(row["updated_us"]),
         originating_run_id=row["originating_run_id"],
         adjustments=tuple(str(item) for item in json.loads(row["adjustments_json"])),
+    )
+
+
+def _row_to_watchlist_revision(row: sqlite3.Row) -> WatchlistRevision:
+    return WatchlistRevision(
+        revision_id=row["revision_id"],
+        updated_at=_dt(row["updated_us"]),
+        source=cast(Literal["screen", "fixed", "startup"], row["source"]),
+        screen_id=row["screen_id"],
+        symbols=_decode_strings(row["symbols_json"]),
+        entries=tuple(
+            WatchlistEntry.model_validate(entry) for entry in json.loads(row["entries_json"])
+        ),
+    )
+
+
+def _row_to_screen(row: sqlite3.Row) -> ScreenRecord:
+    return ScreenRecord(
+        screen_id=row["screen_id"],
+        phase=cast(Literal["pre_open", "post_open"], row["phase"]),
+        bootstrap=bool(row["bootstrap"]),
+        at=_dt(row["at_us"]),
+        universe_count=row["universe_count"],
+        candidates=tuple(
+            RankedCandidate.model_validate(c) for c in json.loads(row["candidates_json"])
+        ),
     )
 
 

@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from pydantic.alias_generators import to_camel
 
 from drover.core.models import PortfolioRiskMode
+from drover.risk.config import DEFAULT_RISK_CONFIG
 
 
 class ResponseModel(BaseModel):
@@ -58,6 +59,7 @@ class SymbolPlanItem(ResponseModel):
     current_weight: float | None
     approved_weight: float | None
     stop: float | None
+    stop_distance_pct: float | None = None
     band: tuple[float, float] | None
     watch: float | None
     tp: float | None
@@ -70,12 +72,17 @@ class SymbolPlanItem(ResponseModel):
     invalidation: str
 
 
+class ChartFillMarker(ResponseModel):
+    kind: Literal["up", "down"]
+    label: str
+
+
 class EquityTick(ResponseModel):
     t: str
     eq: float
     spy_ret: float | None = None
     exp: float | None = None
-    fill: None = None
+    fill: ChartFillMarker | None = None
 
 
 class ChartTick(ResponseModel):
@@ -105,12 +112,26 @@ class McpCallTrace(ResponseModel):
     ms: float
 
 
+class ExecutionPlanDiff(ResponseModel):
+    symbol: str
+    plan_id: int
+    prev_stance: str | None = None
+    stance: str
+    prev_weight: float | None = None
+    requested_weight: float | None = None
+    approved_weight: float | None = None
+    prev_stop: float | None = None
+    stop: float | None = None
+    tp: float | None = None
+    adjustments: tuple[str, ...] = ()
+
+
 class ExecutionRecord(ResponseModel):
     id: str
     time: str
-    lane: Literal["L1", "L2"]
+    lane: Literal["L0", "L1", "L2"]
     sym: str
-    tags: tuple[Literal["target_exit", "keep", "clamped_blocked"], ...] = ()
+    tags: tuple[Literal["target_exit", "keep", "clamped_blocked", "l0_screen", "noop"], ...] = ()
     pill_text: str
     pill_tone: Literal["emerald", "amber", "crimson"]
     n1: str
@@ -120,6 +141,26 @@ class ExecutionRecord(ResponseModel):
     thesis: str
     stats: str
     mcp: tuple[McpCallTrace, ...] = ()
+    kind: Literal["agent_run", "l0_exit", "screen", "risk_transition"] = "agent_run"
+    headline: str = ""
+    invalidation: str = ""
+    is_noop: bool = False
+    model: str | None = None
+    slippage_bps: float | None = None
+    plan_diffs: tuple[ExecutionPlanDiff, ...] = ()
+
+
+class DisciplineMetrics(ResponseModel):
+    stops_covered: int = 0
+    held_count: int = 0
+    guardrails_fired: int = 0
+    clamps_count: int = 0
+    vetoes_count: int = 0
+    zero_churn_keeps: int = 0
+    avg_slippage_bps: float | None = None
+    session_credits: float | None = None
+    session_runs: int = 0
+    pending_triggers: int = 0
 
 
 class WorkingOrder(ResponseModel):
@@ -155,6 +196,7 @@ class TerminalSnapshot(ResponseModel):
     clock_label: str
     nlv: float | None = None
     nlv_ret_text: str = "Unavailable"
+    alpha_text: str = ""
     day_pnl: float | None = None
     day_pnl_pct: float | None = None
     drawdown_text: str = "Drawdown unavailable"
@@ -169,6 +211,9 @@ class TerminalSnapshot(ResponseModel):
     lane1_badge: str = "UNKNOWN"
     lane2_summary: str = "No recorded activity"
     lane2_badge: str = "UNKNOWN"
+    risk_defensive_pct: float = -DEFAULT_RISK_CONFIG.defensive_day_loss_pct * 100
+    risk_halt_pct: float = -DEFAULT_RISK_CONFIG.halted_day_loss_pct * 100
+    discipline: DisciplineMetrics = Field(default_factory=DisciplineMetrics)
     regime: tuple[RegimeQuote, ...] = ()
     plans: tuple[SymbolPlanItem, ...] = ()
     logs: tuple[ConsoleLogItem, ...] = ()
