@@ -145,3 +145,62 @@ test('accepts timestamp tolerance edges', () => {
     h.stop();
   }
 });
+
+test('accepts enriched executions and discipline metrics', () => {
+  const exec = {
+    id: 'l0-plan-12',
+    time: 'Nov 17 10:15:00',
+    lane: 'L0',
+    sym: 'NVDA',
+    tags: ['target_exit', 'l0_screen'],
+    pillText: 'STOP EXIT',
+    pillTone: 'crimson',
+    n1: 'Lane 0 virtual stop triggered',
+    n2: 'EXIT 0.0% · IMMEDIATE',
+    n3: 'AUTO (Lane 0 deterministic)',
+    n4: 'SELL 100 filled @ $138.00 · +2.5 bps',
+    thesis: 'Stop hit',
+    stats: '0 credits · deterministic',
+    mcp: [],
+    kind: 'l0_exit',
+    headline: 'Lane 0 virtual stop triggered · SELL 100',
+    invalidation: 'Virtual stop breached',
+    isNoop: false,
+    model: null,
+    slippageBps: 2.5,
+    planDiffs: [
+      {
+        symbol: 'NVDA',
+        planId: 12,
+        prevStance: 'KEEP',
+        stance: 'EXIT',
+        prevWeight: 10.0,
+        requestedWeight: 0.0,
+        approvedWeight: 0.0,
+        prevStop: 138.0,
+        stop: null,
+        tp: null,
+        adjustments: [],
+      },
+    ],
+  };
+  const discipline = {
+    stopsCovered: 3,
+    heldCount: 3,
+    guardrailsFired: 2,
+    clampsCount: 1,
+    vetoesCount: 1,
+    zeroChurnKeeps: 4,
+    avgSlippageBps: 1.5,
+    sessionCredits: 0.12,
+    sessionRuns: 8,
+    pendingTriggers: 0,
+  };
+  assert.ok(parseTerminalSnapshot(snapshot({ executions: [exec], discipline, riskDefensivePct: -2.0, riskHaltPct: -3.5 })));
+  assert.equal(parseTerminalSnapshot(snapshot({ discipline: { ...discipline, stopsCovered: 'bad' } })), null);
+  assert.equal(parseTerminalSnapshot(snapshot({ executions: [{ ...exec, planDiffs: [{}] }] })), null);
+  assert.equal(parseTerminalSnapshot(snapshot({ executions: [{ ...exec, lane: 'L9' }] })), null);
+  assert.equal(parseTerminalSnapshot(snapshot({ executions: [{ ...exec, kind: 'bogus' }] })), null);
+  assert.equal(parseTerminalSnapshot(snapshot({ executions: [{ ...exec, headline: { bad: 1 } }] })), null);
+  assert.equal(parseTerminalSnapshot(snapshot({ executions: [{ ...exec, model: [] }] })), null);
+});

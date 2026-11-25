@@ -3,7 +3,9 @@
 import type {
   ChartSeries,
   ConsoleLogItem,
+  DisciplineMetrics,
   EquityTick,
+  ExecutionPlanDiff,
   ExecutionRecord,
   McpCallTrace,
   PlanStance,
@@ -52,6 +54,9 @@ export interface TerminalSnapshot {
   lane1Badge?: string;
   lane2Summary?: string;
   lane2Badge?: string;
+  riskDefensivePct?: number;
+  riskHaltPct?: number;
+  discipline?: DisciplineMetrics;
   regime: readonly RegimeQuote[];
   plans: readonly SymbolPlanItem[];
   logs: readonly ConsoleLogItem[];
@@ -66,6 +71,8 @@ const VALID_STANCES = new Set<PlanStance>(['TARGET', 'KEEP', 'WATCH', 'EXIT']);
 const VALID_URGENCIES = new Set(['PASSIVE', 'NORMAL', 'IMMEDIATE']);
 const VALID_LOG_TONES = new Set(['emerald', 'cyan', 'amber', 'crimson']);
 const VALID_PILL_TONES = new Set(['emerald', 'amber', 'crimson']);
+const VALID_EXEC_LANES = new Set(['L0', 'L1', 'L2']);
+const VALID_EXEC_KINDS = new Set(['agent_run', 'l0_exit', 'screen', 'risk_transition']);
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -121,16 +128,56 @@ function isValidMcpTrace(value: unknown): value is McpCallTrace {
   return isObject(value) && hasStrings(value, ['tool', 'src']) && isNum(value.ms);
 }
 
+function isValidPlanDiff(value: unknown): value is ExecutionPlanDiff {
+  if (!isObject(value)) return false;
+  return (
+    hasStrings(value, ['symbol', 'stance']) &&
+    Number.isSafeInteger(value.planId) &&
+    (value.prevStance === null || isStr(value.prevStance)) &&
+    ['prevWeight', 'requestedWeight', 'approvedWeight', 'prevStop', 'stop', 'tp'].every(
+      (key) => value[key] === null || isNum(value[key]),
+    ) &&
+    Array.isArray(value.adjustments) &&
+    value.adjustments.every(isStr)
+  );
+}
+
 function isValidExecution(value: unknown): value is ExecutionRecord {
   if (!isObject(value)) return false;
   const reqStr = ['id', 'time', 'lane', 'sym', 'pillText', 'n1', 'n2', 'n3', 'n4', 'thesis', 'stats'];
   return (
     hasStrings(value, reqStr) &&
+    VALID_EXEC_LANES.has(String(value.lane)) &&
     VALID_PILL_TONES.has(String(value.pillTone)) &&
+    (value.kind === undefined || VALID_EXEC_KINDS.has(String(value.kind))) &&
+    ['headline', 'invalidation'].every((key) => value[key] === undefined || isStr(value[key])) &&
+    (value.model === undefined || value.model === null || isStr(value.model)) &&
     Array.isArray(value.tags) &&
     value.tags.every(isStr) &&
     Array.isArray(value.mcp) &&
-    value.mcp.every(isValidMcpTrace)
+    value.mcp.every(isValidMcpTrace) &&
+    (value.planDiffs === undefined || checkArray(value.planDiffs, isValidPlanDiff)) &&
+    (value.isNoop === undefined || typeof value.isNoop === 'boolean') &&
+    (value.slippageBps === undefined || value.slippageBps === null || isNum(value.slippageBps))
+  );
+}
+
+function isValidDiscipline(value: unknown): value is DisciplineMetrics {
+  if (!isObject(value)) return false;
+  const countKeys = [
+    'stopsCovered',
+    'heldCount',
+    'guardrailsFired',
+    'clampsCount',
+    'vetoesCount',
+    'zeroChurnKeeps',
+    'sessionRuns',
+    'pendingTriggers',
+  ];
+  return (
+    hasNumbers(value, countKeys) &&
+    (value.avgSlippageBps === null || isNum(value.avgSlippageBps)) &&
+    (value.sessionCredits === null || isNum(value.sessionCredits))
   );
 }
 
@@ -237,6 +284,13 @@ export function parseTerminalSnapshot(raw: unknown): TerminalSnapshot | null {
   if (!isObject(raw) || !hasValidCoreFields(raw)) return null;
   if (!hasValidMetadata(raw) || !isValidHealth(raw.health)) return null;
   if (raw.buyStatus !== undefined && !isValidBuyStatus(raw.buyStatus)) return null;
+  if (raw.discipline !== undefined && !isValidDiscipline(raw.discipline)) return null;
+  if (
+    (raw.riskDefensivePct !== undefined && !isNum(raw.riskDefensivePct)) ||
+    (raw.riskHaltPct !== undefined && !isNum(raw.riskHaltPct))
+  ) {
+    return null;
+  }
   const optionalStrings = ['clockLabel', 'alphaText', 'drawdownText', 'sessionLowText', 'sessionHighText', 'stopsSummary', 'runsSummary', 'lane0Summary', 'lane0Badge', 'lane1Summary', 'lane1Badge', 'lane2Summary', 'lane2Badge'];
   if (!optionalStrings.every((key) => raw[key] === undefined || isStr(raw[key]))) return null;
   if (!checkArray(raw.orders, isValidOrder) || !checkArray(raw.issues, isValidIssue)) return null;
