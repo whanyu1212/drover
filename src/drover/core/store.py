@@ -868,6 +868,30 @@ class StateStore:
             for row in rows
         ]
 
+    def active_trigger_symbols(self, *, include_target_plans: bool = False) -> set[str]:
+        """Atomically read symbols with active holdings, open orders, or target plans."""
+        with self._lock:
+            symbols = {
+                row["symbol"]
+                for row in self._db.execute("SELECT symbol FROM positions WHERE qty > 0").fetchall()
+            }
+            symbols.update(
+                row["symbol"]
+                for row in self._db.execute(
+                    "SELECT DISTINCT symbol FROM orders WHERE status IN (?, ?)",
+                    _OPEN_STATUSES,
+                ).fetchall()
+            )
+            if include_target_plans:
+                symbols.update(
+                    row["symbol"]
+                    for row in self._db.execute(
+                        "SELECT symbol FROM symbol_plans WHERE stance=? AND approved_weight > 0",
+                        (PlanStance.TARGET.value,),
+                    ).fetchall()
+                )
+        return symbols
+
     def save_cash(self, cash: CashBalance, at: datetime, *, snapshot: bool) -> None:
         """Store the latest balance; with `snapshot`, also add it to the equity curve."""
         with self._transaction() as db:

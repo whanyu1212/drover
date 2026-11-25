@@ -45,7 +45,9 @@ class TriggerConfig(BaseModel):
     min_baseline_bars: int = Field(default=5, gt=0)
     bar_deadband_change_pct: float = Field(default=0.005, ge=0.0, lt=1.0)
     bar_deadband_range_pct: float = Field(default=0.01, ge=0.0, lt=1.0)
+    flat_bar_close_cooldown_s: float = Field(default=1800.0, ge=0.0)
     news_poll_every_s: float = Field(default=180.0, gt=0.0)
+    flat_news_cooldown_s: float = Field(default=1200.0, ge=0.0)
 
     @classmethod
     def from_json_file(cls, path: Path) -> Self:
@@ -53,12 +55,14 @@ class TriggerConfig(BaseModel):
 
 
 DEFAULT_TRIGGER_CONFIG = TriggerConfig()
-# Pre-PR defaults preserved for v1 replay fixtures serialized before `trigger_config` existed.
+# Pre-PR defaults preserved for v1 replay fixtures serialized before newer trigger gates existed.
 LEGACY_V1_TRIGGER_CONFIG = TriggerConfig(
     cooldown_s=45.0,
     watch_hysteresis_pct=0.002,
     bar_deadband_change_pct=0.003,
     bar_deadband_range_pct=0.005,
+    flat_bar_close_cooldown_s=0.0,
+    flat_news_cooldown_s=0.0,
 )
 
 
@@ -80,6 +84,8 @@ class TriggerDetector:
         self._last_vol_spike_at: dict[str, datetime] = {}
         self._seen_bars: set[tuple[str, BarInterval, datetime]] = set()
         self._seen_news: dict[str, set[tuple[str, str]]] = {}
+        self._last_bar_close_at: dict[str, datetime] = {}
+        self._last_news_at: dict[str, datetime] = {}
         self._next_news_poll: datetime | None = None
 
     async def prime_quotes(
@@ -191,6 +197,11 @@ class TriggerDetector:
         if not closed_bars:
             return []
         tradable = frozenset(tradable_symbols)
+        active_bar_close = (
+            await asyncio.to_thread(self._store.active_trigger_symbols, include_target_plans=True)
+            if self._config.flat_bar_close_cooldown_s > 0.0
+            else None
+        )
         emitted: list[PendingTrigger] = []
         for bar in closed_bars:
             if bar.symbol not in tradable:
@@ -210,9 +221,16 @@ class TriggerDetector:
             spike = await self._maybe_vol_spike(bar, prior, at=at)
             if spike is not None:
                 emitted.append(spike)
-            bar_close = await self._maybe_bar_close(bar, at=at)
-            if bar_close is not None:
-                emitted.append(bar_close)
+            is_flat = active_bar_close is not None and bar.symbol not in active_bar_close
+            if not is_flat or _cooldown_elapsed_for(
+                self._last_bar_close_at.get(bar.symbol),
+                bar.end,
+                self._config.flat_bar_close_cooldown_s,
+            ):
+                bar_close = await self._maybe_bar_close(bar, at=at)
+                if bar_close is not None:
+                    self._last_bar_close_at[bar.symbol] = bar.end
+                    emitted.append(bar_close)
         return emitted
 
     async def _maybe_vol_spike(
@@ -285,16 +303,24 @@ class TriggerDetector:
         if not force and self._next_news_poll is not None and at < self._next_news_poll:
             return []
         self._next_news_poll = at + timedelta(seconds=self._config.news_poll_every_s)
+        held_or_open = (
+            await asyncio.to_thread(self._store.active_trigger_symbols)
+            if self._config.flat_news_cooldown_s > 0.0
+            else None
+        )
         emitted: list[PendingTrigger] = []
         for symbol in sorted(set(tradable_symbols)):
             already_primed = symbol in self._seen_news
-            trigger = await self._poll_symbol_news(symbol, at=at, emit=already_primed)
+            is_flat = held_or_open is not None and symbol not in held_or_open
+            trigger = await self._poll_symbol_news(
+                symbol, at=at, emit=already_primed, is_flat=is_flat
+            )
             if trigger is not None:
                 emitted.append(trigger)
         return emitted
 
     async def _poll_symbol_news(
-        self, symbol: str, *, at: datetime, emit: bool
+        self, symbol: str, *, at: datetime, emit: bool, is_flat: bool = False
     ) -> PendingTrigger | None:
         try:
             items = await self._broker.get_news(symbol, limit=5)
@@ -312,8 +338,12 @@ class TriggerDetector:
                 new_items.append(item)
         if not emit or not new_items:
             return None
+        if is_flat and not _cooldown_elapsed_for(
+            self._last_news_at.get(symbol), at, self._config.flat_news_cooldown_s
+        ):
+            return None
         newest = new_items[0]
-        return await asyncio.to_thread(
+        persisted = await asyncio.to_thread(
             self._store.add_trigger,
             PendingTrigger(
                 type=TriggerType.NEWS,
@@ -326,11 +356,17 @@ class TriggerDetector:
                 },
             ),
         )
+        self._last_news_at[symbol] = at
+        return persisted
 
     def _cooldown_elapsed(self, last_ts: datetime | None, at: datetime) -> bool:
-        if last_ts is None:
-            return True
-        return at - last_ts >= timedelta(seconds=self._config.cooldown_s)
+        return _cooldown_elapsed_for(last_ts, at, self._config.cooldown_s)
+
+
+def _cooldown_elapsed_for(last_ts: datetime | None, at: datetime, seconds: float) -> bool:
+    if last_ts is None or seconds <= 0.0:
+        return True
+    return at - last_ts >= timedelta(seconds=seconds)
 
 
 def _watch_levels(
