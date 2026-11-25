@@ -30,9 +30,76 @@ import '../styles/workspace.css';
       <div class="ws-metric">
         <span class="ws-label">Available capital</span>
         <strong id="exp-cash" class="qt-num ws-cash">$640,055 cash</strong>
-        <span id="exp-books" class="ws-label">4 books · unlevered</span>
+        <span id="exp-books" class="ws-label">4 positions · unlevered</span>
       </div>
     </section>
+
+    <section class="ws-lanes" aria-label="Three-lane architecture status">
+      <div class="qt-panel qt-lane-card">
+        <div style="min-width: 0;">
+          <div style="display: flex; align-items: center; gap: 8px;">
+            <span id="l0-led" class="qt-led" style="width: 8px; height: 8px; border-radius: 50%; background: var(--qt-emerald); flex-shrink: 0;"></span>
+            <span class="qt-mono text-fg" style="font-weight: 700;">L0 · Fast reflexes</span>
+          </div>
+          <div id="l0-sub" class="qt-mono text-muted ws-lane-sub">4 stops armed · 1 converging order</div>
+        </div>
+        <span id="l0-pill" class="qt-pill" style="background: var(--qt-emerald-soft); color: var(--qt-emerald);">3.8ms ACTIVE</span>
+      </div>
+
+      <div class="qt-panel qt-lane-card">
+        <div style="min-width: 0;">
+          <div style="display: flex; align-items: center; gap: 8px;">
+            <span id="l1-led" style="width: 8px; height: 8px; border-radius: 50%; background: var(--qt-cyan); flex-shrink: 0;"></span>
+            <span class="qt-mono text-fg" style="font-weight: 700;">L1 · Portfolio &amp; screen</span>
+          </div>
+          <div id="l1-sub" class="qt-mono text-muted ws-lane-sub">08:45 &amp; 10:05 SCREEN OK · 6 active</div>
+        </div>
+        <span id="l1-pill" class="qt-pill" style="background: var(--qt-cyan-soft); color: var(--qt-cyan);">15:45 ARMED</span>
+      </div>
+
+      <div id="l2-status-card" class="qt-panel qt-lane-card">
+        <div style="min-width: 0;">
+          <div style="display: flex; align-items: center; gap: 8px;">
+            <span id="l2-led" style="width: 8px; height: 8px; border-radius: 50%; background: var(--qt-muted); flex-shrink: 0;"></span>
+            <span class="qt-mono text-fg" style="font-weight: 700;">L2 · Symbol mailbox</span>
+          </div>
+          <div id="l2-sub" class="qt-mono text-muted ws-lane-sub">0 pending · 2 cooldown · last: AMZN</div>
+        </div>
+        <span id="l2-pill" class="qt-pill" style="background: var(--qt-well); border: 1px solid var(--qt-border); color: var(--qt-muted);">IDLE</span>
+      </div>
+    </section>
+
+    <section class="qt-panel ws-discipline" aria-label="Risk and execution discipline">
+      <div class="ws-disc-item">
+        <span class="ws-label">Stop coverage</span>
+        <div class="ws-disc-val">
+          <strong id="disc-stops" class="qt-mono text-emerald">4 / 4</strong>
+          <span id="disc-stops-sub" class="ws-label">held positions armed</span>
+        </div>
+      </div>
+      <a href="/decisions?filter=clamped_blocked" class="ws-disc-item ws-disc-link">
+        <span class="ws-label">Guardrails fired ↗</span>
+        <div class="ws-disc-val">
+          <strong id="disc-guardrails" class="qt-mono text-amber">2</strong>
+          <span id="disc-guardrails-sub" class="ws-label">1 clamp · 1 veto</span>
+        </div>
+      </a>
+      <a href="/decisions?filter=keep" class="ws-disc-item ws-disc-link">
+        <span class="ws-label">0-Churn keeps ↗</span>
+        <div class="ws-disc-val">
+          <strong id="disc-keeps" class="qt-mono text-emerald">3</strong>
+          <span id="disc-keeps-sub" class="ws-label">trailed stops, 0 orders</span>
+        </div>
+      </a>
+      <div class="ws-disc-item">
+        <span class="ws-label">Execution &amp; cost</span>
+        <div class="ws-disc-val">
+          <strong id="disc-exec" class="qt-mono text-fg">+1.1 bps</strong>
+          <span id="disc-exec-sub" class="ws-label">avg slip · 0.21 cr (5 runs)</span>
+        </div>
+      </div>
+    </section>
+
     <section id="buy-status" class="qt-panel ws-buy-status" data-status="unavailable" aria-labelledby="buy-status-heading">
       <div class="ws-buy-status-heading">
         <h2 id="buy-status-heading">New buys</h2>
@@ -44,6 +111,7 @@ import '../styles/workspace.css';
         <ul id="buy-status-symbols"></ul>
       </details>
     </section>
+
     <div class="ws-main-grid">
       <section class="qt-panel ws-chart" aria-label="Portfolio performance">
         <div class="ws-chart-heading">
@@ -58,7 +126,7 @@ import '../styles/workspace.css';
         </div>
         <div class="ws-chart-meta">
           <span><i class="ws-line"></i> Drover</span>
-          <span id="benchmark-legend"><i class="ws-line ws-benchmark"></i> SPY · normalized</span>
+          <span id="benchmark-legend"><i class="ws-line ws-benchmark"></i> <span id="benchmark-legend-text">SPY · normalized</span></span>
           <span id="nlv-alpha-group" class="ws-alpha">Total · <span id="nlv-alpha-pill">+62 bps vs SPY</span></span>
         </div>
         <div id="hud-chart-readout" class="qt-readout-bar ws-readout" aria-live="off"></div>
@@ -98,7 +166,7 @@ import '../styles/workspace.css';
         <div id="ws-watchlist" class="ws-watchlist"></div>
         <div class="ws-risk">
           <div class="ws-side-heading">
-            <h2>Risk overview</h2>
+            <h2>Risk circuit</h2>
             <span id="shield-state-tag" class="text-emerald">NORMAL (+0.60%)</span>
           </div>
           <div class="ws-risk-track">
@@ -108,8 +176,8 @@ import '../styles/workspace.css';
             <i id="shield-cursor" style="left:78%"></i>
           </div>
           <div class="ws-risk-labels">
-            <span>Halt −3.5%</span>
-            <span>Defensive −2.0%</span>
+            <span id="risk-halt-label">Halt −3.5%</span>
+            <span id="risk-def-label">Defensive −2.0%</span>
           </div>
           <div class="ws-risk-note">
             <span id="shield-stops">L0: 3.8ms · 4/4 stops</span>
@@ -125,11 +193,12 @@ import '../styles/workspace.css';
         </div>
       </aside>
     </div>
+
     <section class="qt-panel ws-positions" aria-label="Positions and watchlist">
       <div class="ws-section-heading">
         <div>
           <h2>Positions &amp; plans</h2>
-          <p>Select a position to view its thesis and price levels.</p>
+          <p>Select a position to inspect its full thesis, price levels, and activity history.</p>
         </div>
         <div id="qt-wb-filters" class="ws-filters" role="group" aria-label="Filter positions">
           <button type="button" data-wb-filter="all" class="qt-seg-btn"></button>
@@ -141,7 +210,7 @@ import '../styles/workspace.css';
         <table class="qt-table ws-table">
           <thead>
             <tr>
-              <th>Symbol</th>
+              <th>Symbol &amp; thesis</th>
               <th>Last price</th>
               <th>Allocation / target</th>
               <th>Risk levels</th>
@@ -153,55 +222,37 @@ import '../styles/workspace.css';
         </table>
       </div>
     </section>
-    <section class="qt-panel ws-positions" aria-label="Open orders">
-      <div class="ws-section-heading"><h2>Open orders</h2></div>
-      <div id="live-orders" class="ws-diagnostics-content">Connect a live session to view orders.</div>
-    </section>
-    <section class="qt-panel ws-positions" aria-label="Session issues">
-      <div class="ws-section-heading"><h2>Session issues</h2></div>
-      <div id="live-issues" class="ws-diagnostics-content">Connect a live session to view issues.</div>
-    </section>
+
+    <div class="ws-status-row">
+      <details id="orders-drawer" class="qt-panel ws-status-drawer">
+        <summary>
+          <span class="ws-status-title">Open orders</span>
+          <span id="orders-count-pill" class="qt-pill qt-mono">0</span>
+        </summary>
+        <div id="live-orders" class="ws-diagnostics-content">
+          <p class="text-muted">No open orders (connect a live session to monitor working orders).</p>
+        </div>
+      </details>
+      <details id="issues-drawer" class="qt-panel ws-status-drawer">
+        <summary>
+          <span class="ws-status-title">Session issues</span>
+          <span id="issues-count-pill" class="qt-pill qt-mono">0</span>
+        </summary>
+        <div id="live-issues" class="ws-diagnostics-content">
+          <p class="text-muted">No recorded issues.</p>
+        </div>
+      </details>
+    </div>
+
     <details class="qt-panel ws-diagnostics">
       <summary>
-        <span>Runtime diagnostics</span>
-        <span class="ws-label">Execution lanes &amp; event log</span>
+        <span>Runtime event log</span>
+        <span id="runtime-health-summary" class="ws-label">SQLite WAL stream &amp; session range</span>
       </summary>
       <div class="ws-diagnostics-content">
         <div style="display: flex; align-items: center; justify-content: space-between; padding-bottom: 10px; border-bottom: 1px solid var(--qt-border);">
           <span class="qt-mono text-fg" style="font-size: 14px; font-weight: 700;">Runtime status</span>
           <span id="runtime-health" class="qt-mono text-muted" style="font-size: 12px;">Demo scheduler</span>
-        </div>
-        <div style="display: flex; flex-direction: column; gap: 8px;">
-          <div class="qt-well qt-lane-card">
-            <div style="min-width: 0;">
-              <div style="display: flex; align-items: center; gap: 8px;">
-                <span class="qt-led" style="width: 8px; height: 8px; border-radius: 50%; background: var(--qt-emerald);"></span>
-                <span class="qt-mono text-fg" style="font-weight: 700;">L0 · Execution</span>
-              </div>
-              <div id="l0-sub" class="qt-mono text-muted" style="margin-top: 2px;">4 stops armed · 1 converging order</div>
-            </div>
-            <span id="l0-pill" class="qt-pill" style="background: var(--qt-emerald-soft); color: var(--qt-emerald);">3.8ms ACTIVE</span>
-          </div>
-          <div class="qt-well qt-lane-card">
-            <div style="min-width: 0;">
-              <div style="display: flex; align-items: center; gap: 8px;">
-                <span style="width: 8px; height: 8px; border-radius: 50%; background: var(--qt-cyan);"></span>
-                <span class="qt-mono text-fg" style="font-weight: 700;">L1 · Portfolio</span>
-              </div>
-              <div id="l1-sub" class="qt-mono text-muted" style="margin-top: 2px;">08:45 &amp; 10:05 SCREEN OK · 9 active</div>
-            </div>
-            <span id="l1-pill" class="qt-pill" style="background: var(--qt-cyan-soft); color: var(--qt-cyan);">15:45 ARMED</span>
-          </div>
-          <div id="l2-status-card" class="qt-well qt-lane-card">
-            <div style="min-width: 0;">
-              <div style="display: flex; align-items: center; gap: 8px;">
-                <span id="l2-led" style="width: 8px; height: 8px; border-radius: 50%; background: var(--qt-muted);"></span>
-                <span class="qt-mono text-fg" style="font-weight: 700;">L2 · Symbol mailbox</span>
-              </div>
-              <div id="l2-sub" class="qt-mono text-muted" style="margin-top: 2px;">0 dirty · 2 cooldown · last: AMZN</div>
-            </div>
-            <span id="l2-pill" class="qt-pill" style="background: var(--qt-panel); border: 1px solid var(--qt-border); color: var(--qt-muted);">IDLE</span>
-          </div>
         </div>
         <div class="qt-well qt-console">
           <div class="qt-console-head">
@@ -228,6 +279,7 @@ import '../styles/workspace.css';
   import { formatAvailablePriceLevels } from '../lib/priceLevels';
   import { isCurrentSnapshot, type BuyStatus, type TerminalSnapshot } from '../lib/sseStatus';
   import { computeDonutArcs, computeRulerPositions, polylinePoints } from '../lib/svgGeometry';
+  import { computeRiskCursorPct, computeStopDistancePct, formatStopDistance, truncateThesis } from '../lib/workspaceMetrics';
 
   const app = document.getElementById('quant-app') as HTMLElement | null;
   let plans: SymbolPlanItem[] = INITIAL_PLANS.map((p) => ({ ...p, spark: [...p.spark] }));
@@ -237,6 +289,10 @@ import '../styles/workspace.css';
   let simActive = false;
   let simRunning = false;
   let simTimers: number[] = [];
+  let ordersHadItems = false;
+  let issuesHadItems = false;
+  let lastWatchlistHtml = '';
+  let lastTbodyHtml = '';
 
   const DONUT_PALETTE = new Map<string, string>([
     ['AAPL', 'var(--qt-cyan)'],
@@ -269,39 +325,74 @@ import '../styles/workspace.css';
     if (el) el.textContent = value;
   }
 
+  function styleLaneIndicator(
+    ledId: string,
+    pillId: string,
+    badge: string,
+    healthyTone: 'emerald' | 'cyan',
+  ): void {
+    const led = document.getElementById(ledId);
+    const pill = document.getElementById(pillId);
+    const upper = badge.trim().toUpperCase();
+    let tone: 'emerald' | 'cyan' | 'amber' | 'crimson' | 'muted' = healthyTone;
+    if (upper === 'FAILED') tone = 'crimson';
+    else if (upper === 'STALE') tone = 'amber';
+    else if (upper === 'UNKNOWN' || upper === 'UNAVAILABLE' || upper === 'IDLE') tone = 'muted';
+
+    if (led) led.style.background = `var(--qt-${tone})`;
+    if (pill) {
+      pill.textContent = badge;
+      pill.style.background = tone === 'muted' ? 'var(--qt-well)' : `var(--qt-${tone}-soft)`;
+      pill.style.color = `var(--qt-${tone})`;
+    }
+  }
+
   function resetLane2CardStyles(pillText: string, subText: string): void {
     const l2Card = document.getElementById('l2-status-card');
-    const l2Led = document.getElementById('l2-led');
-    const l2Pill = document.getElementById('l2-pill');
     if (l2Card) l2Card.style.borderColor = 'var(--qt-border)';
-    if (l2Led) l2Led.style.background = 'var(--qt-muted)';
-    if (l2Pill) {
-      l2Pill.textContent = pillText;
-      l2Pill.style.background = 'var(--qt-panel)';
-      l2Pill.style.color = 'var(--qt-muted)';
-    }
+    styleLaneIndicator('l2-led', 'l2-pill', pillText, 'emerald');
     setText('l2-sub', subText);
   }
 
-  function syncShieldRisk(mode: RiskMode | null, pctText?: string): void {
+  function syncShieldRisk(
+    mode: RiskMode | null,
+    pctText?: string,
+    dayPnlPct: number | null = null,
+    defPct = -2.0,
+    haltPct = -3.5,
+  ): void {
     const tag = document.getElementById('shield-state-tag');
     const cursor = document.getElementById('shield-cursor');
+    setText('risk-halt-label', `Halt ${haltPct.toFixed(1).replace('-', '−')}%`);
+    setText('risk-def-label', `Defensive ${defPct.toFixed(1).replace('-', '−')}%`);
     if (!tag || !cursor) return;
-    if (mode === null) { tag.textContent = 'Unavailable'; tag.style.color = 'var(--qt-muted)'; cursor.hidden = true; return; }
+    if (mode === null) {
+      tag.textContent = 'Unavailable';
+      tag.style.color = 'var(--qt-muted)';
+      cursor.hidden = true;
+      return;
+    }
     cursor.hidden = false;
+    const pos = computeRiskCursorPct(mode, dayPnlPct, defPct, haltPct);
+    if (pos !== null) cursor.style.left = `${pos}%`;
     if (mode === 'NORMAL') {
       tag.textContent = `NORMAL (${pctText ?? '+0.60%'})`;
       tag.style.color = 'var(--qt-emerald)';
-      cursor.style.left = '78%';
     } else if (mode === 'DEFENSIVE') {
       tag.textContent = `DEFENSIVE (${pctText ?? '−2.15%'})`;
       tag.style.color = 'var(--qt-amber)';
-      cursor.style.left = '33%';
     } else {
       tag.textContent = `HALTED (${pctText ?? '−3.60%'})`;
       tag.style.color = 'var(--qt-crimson)';
-      cursor.style.left = '8%';
     }
+  }
+
+  function renderDemoDiscipline(stopsArmed: string, guardrails: number, keeps: number, slipText: string, subExec: string): void {
+    setText('disc-stops', stopsArmed);
+    setText('disc-guardrails', String(guardrails));
+    setText('disc-keeps', String(keeps));
+    setText('disc-exec', slipText);
+    setText('disc-exec-sub', subExec);
   }
 
   function renderDonut(): void {
@@ -339,8 +430,13 @@ import '../styles/workspace.css';
   }
 
   function laserRulerHtml(p: SymbolPlanItem): string {
+    const dist = computeStopDistancePct(p.stop, p.last, p.stopDistancePct);
+    const distText = formatStopDistance(dist);
+    const distCls = dist !== null && dist > -1.0 && p.qty > 0 ? 'text-amber' : 'text-muted';
+    const distHtml = distText ? `<div class="qt-mono ws-stop-dist ${distCls}">${escapeHtml(distText)}</div>` : '';
+
     if (p.stop === null || p.last === null || p.watch === null || p.tp === null) {
-      return `<span class="qt-mono text-muted">${escapeHtml(formatAvailablePriceLevels(p))}</span>`;
+      return `<div><span class="qt-mono text-muted">${escapeHtml(formatAvailablePriceLevels(p))}</span>${distHtml}</div>`;
     }
     const r = computeRulerPositions(p.stop, p.last, p.watch, p.tp, p.band);
     const bandHtml =
@@ -363,6 +459,7 @@ import '../styles/workspace.css';
           <span class="text-cyan">${midLabel}</span>
           <span class="text-emerald">TP ${p.tp.toFixed(2)}</span>
         </div>
+        ${distHtml}
       </div>`;
   }
 
@@ -387,6 +484,10 @@ import '../styles/workspace.css';
       const bg = i < Math.round((p.confidence ?? 0) * 10) ? 'var(--qt-amber)' : 'var(--qt-border)';
       return `<span style="flex: 1; height: 8px; border-radius: 2px; background: ${bg};"></span>`;
     }).join('');
+    const thesisPreview = truncateThesis(p.thesis, 84);
+    const previewHtml = thesisPreview
+      ? `<div class="ws-thesis-preview text-muted">${escapeHtml(thesisPreview)}</div>`
+      : '';
 
     const main = `
       <tr data-wb-row="${symEsc}" class="qt-main-row ${flashCls}">
@@ -397,6 +498,7 @@ import '../styles/workspace.css';
             ${p.holdOvernight ? '<span class="qt-pill" style="background: var(--qt-cyan-soft); color: var(--qt-cyan);">O/N</span>' : ''}
           </div>
           <div class="text-muted" style="font-size: 12px; margin-top: 3px;">${escapeHtml(p.name)} · <span class="qt-mono">${p.qty > 0 ? `${p.qty} sh` : 'flat'}</span></div>
+          ${previewHtml}
         </td>
         <td data-label="Last price">
           <div style="display: flex; align-items: center; gap: 10px;">
@@ -416,7 +518,15 @@ import '../styles/workspace.css';
           <div class="qt-mono text-muted" style="font-size: 12px; margin-top: 3px;">${p.avgCost !== null ? `avg $${p.avgCost.toFixed(2)}` : 'Average cost unavailable'}</div>
         </td>
         <td style="text-align: right;">
-          <button type="button" class="qt-well qt-mono text-cyan" style="font-size: 12px; font-weight: 700; padding: 4px 10px; cursor: pointer;" aria-expanded="${isExp}">
+          <button
+            type="button"
+            data-wb-toggle="${symEsc}"
+            aria-controls="wb-detail-${symEsc}"
+            aria-label="${isExp ? `Collapse ${symEsc} plan details` : `Expand ${symEsc} plan details`}"
+            class="qt-well qt-mono text-cyan"
+            style="font-size: 12px; font-weight: 700; padding: 4px 10px; cursor: pointer;"
+            aria-expanded="${isExp}"
+          >
             ${isExp ? 'Close ↑' : 'Details ↓'}
           </button>
         </td>
@@ -424,14 +534,14 @@ import '../styles/workspace.css';
 
     if (!isExp) return main;
     return `${main}
-      <tr class="ws-detail-row" style="background: var(--qt-well);">
+      <tr id="wb-detail-${symEsc}" class="ws-detail-row" style="background: var(--qt-well);">
         <td colspan="6" style="padding: 14px 16px;">
           <div class="qt-drawer-grid">
             <div class="qt-panel qt-kv-grid">
-              <span class="text-muted">plan_id</span><span class="text-cyan" style="text-align: right;">${escapeHtml(p.planId)}</span>
+              <span class="text-muted">plan_id</span><span class="text-cyan" style="text-align: right;">${escapeHtml(p.planId || '—')}</span>
               <span class="text-muted">urgency</span><span class="text-fg" style="text-align: right;">${escapeHtml(p.urgency)}</span>
               <span class="text-muted">overnight_gate</span><span class="text-fg" style="text-align: right;">${p.holdOvernight ? 'TRUE (O/N)' : 'FALSE (EXIT 15:45)'}</span>
-              <span class="text-muted">order_ref</span><span class="text-amber" style="text-align: right;">${escapeHtml(p.orderRef)}</span>
+              <span class="text-muted">order_ref</span><span class="text-amber" style="text-align: right;">${escapeHtml(p.orderRef || '—')}</span>
               <span class="text-muted">confidence</span>
               <div style="display: flex; align-items: center; gap: 8px;">
                 <div style="display: flex; gap: 2px; flex: 1;">${confBars}</div>
@@ -441,16 +551,58 @@ import '../styles/workspace.css';
             <div class="qt-panel" style="padding: 12px; display: flex; flex-direction: column; gap: 8px; font-size: 12px;">
               <div><span class="qt-mono text-cyan" style="font-weight: 700;">Thesis · </span><span class="text-fg">${escapeHtml(p.thesis)}</span></div>
               <div style="padding-top: 8px; border-top: 1px solid var(--qt-border);"><span class="qt-mono text-crimson" style="font-weight: 700;">Invalidation · </span><span class="text-muted">${escapeHtml(p.invalidation)}</span></div>
+              <div style="padding-top: 4px; display: flex; justify-content: flex-end;">
+                <a href="/decisions?symbol=${encodeURIComponent(p.sym)}" data-wb-activity="${symEsc}" class="qt-mono text-cyan ws-activity-link">View ${symEsc} activity ↗</a>
+              </div>
             </div>
           </div>
         </td>
       </tr>`;
   }
 
+  function captureFocusedMatrixControl(tbody: HTMLElement): { kind: 'toggle' | 'activity'; sym: string } | null {
+    const active = document.activeElement as HTMLElement | null;
+    if (!active || !tbody.contains(active)) return null;
+    if (active.dataset.wbToggle) return { kind: 'toggle', sym: active.dataset.wbToggle };
+    if (active.dataset.wbActivity) return { kind: 'activity', sym: active.dataset.wbActivity };
+    return null;
+  }
+
+  function restoreFocusedMatrixControl(
+    tbody: HTMLElement,
+    target: { kind: 'toggle' | 'activity'; sym: string } | null,
+  ): void {
+    if (!target) return;
+    const selector = target.kind === 'toggle' ? '[data-wb-toggle]' : '[data-wb-activity]';
+    const attr = target.kind === 'toggle' ? 'wbToggle' : 'wbActivity';
+    const match = Array.from(tbody.querySelectorAll<HTMLElement>(selector)).find(
+      (el) => el.dataset[attr] === target.sym,
+    );
+    match?.focus({ preventScroll: true });
+  }
+
   function renderMatrix(): void {
     const watchlist = document.getElementById('ws-watchlist');
     if (watchlist) {
-      watchlist.innerHTML = plans.map((p) => `<div class="ws-watch-row"><div><strong>${escapeHtml(p.sym)}</strong><span>${escapeHtml(p.name)}</span></div><div><strong class="qt-mono">${p.last === null ? '—' : p.last.toFixed(2)}</strong><span class="qt-mono" style="color:var(--qt-${(p.dayPct ?? 0) >= 0 ? 'emerald' : 'crimson'})">${formatSignedPct(p.dayPct)}</span></div></div>`).join('') || '<p class="text-muted">No symbols available</p>';
+      const nextWatchHtml =
+        plans
+          .map((p) => {
+            const clr = (p.dayPct ?? 0) >= 0 ? 'var(--qt-emerald)' : 'var(--qt-crimson)';
+            const hasSpark = (p.spark?.length ?? 0) >= 2;
+            const sparkSvg = hasSpark
+              ? `<svg class="ws-watch-spark" width="36" height="14" viewBox="0 0 36 14" aria-hidden="true"><polyline fill="none" stroke="${clr}" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" points="${polylinePoints(p.spark, 36, 14, 1.5)}"></polyline></svg>`
+              : '<span class="ws-watch-spark" style="width: 36px; height: 14px; display: inline-block;" aria-hidden="true"></span>';
+            return `<div class="ws-watch-row">
+              <div><strong>${escapeHtml(p.sym)}</strong><span>${escapeHtml(p.name)}</span></div>
+              ${sparkSvg}
+              <div><strong class="qt-mono">${p.last === null ? '—' : p.last.toFixed(2)}</strong><span class="qt-mono" style="color:${clr}">${formatSignedPct(p.dayPct)}</span></div>
+            </div>`;
+          })
+          .join('') || '<p class="text-muted" style="padding: 12px 16px;">No symbols available</p>';
+      if (nextWatchHtml !== lastWatchlistHtml) {
+        lastWatchlistHtml = nextWatchHtml;
+        watchlist.innerHTML = nextWatchHtml;
+      }
     }
     const heldN = plans.filter((p) => p.qty > 0).length;
     const watchN = plans.length - heldN;
@@ -469,15 +621,21 @@ import '../styles/workspace.css';
     const visible = plans.filter((p) => wbFilter === 'all' || (wbFilter === 'held' ? p.qty > 0 : p.qty === 0));
     const tbody = document.getElementById('qt-wb-tbody');
     if (!tbody) return;
-    tbody.innerHTML = visible.map(renderRow).join('') || '<tr><td colspan="6" class="text-muted">No positions or plans in this view</td></tr>';
+    const nextBodyHtml = visible.map(renderRow).join('') || '<tr><td colspan="6" class="text-muted">No positions or plans in this view</td></tr>';
+    if (nextBodyHtml === lastTbodyHtml) return;
+    const focused = captureFocusedMatrixControl(tbody);
+    lastTbodyHtml = nextBodyHtml;
+    tbody.innerHTML = nextBodyHtml;
     tbody.querySelectorAll<HTMLTableRowElement>('[data-wb-row]').forEach((row) => {
-      row.addEventListener('click', () => {
+      row.addEventListener('click', (event) => {
+        if ((event.target as HTMLElement | null)?.closest('a')) return;
         const sym = row.dataset.wbRow ?? '';
         if (expanded.has(sym)) expanded.delete(sym);
         else expanded.add(sym);
         renderMatrix();
       });
     });
+    restoreFocusedMatrixControl(tbody, focused);
   }
 
   function clearSimTimers(): void {
@@ -503,6 +661,8 @@ import '../styles/workspace.css';
 
     plans = INITIAL_PLANS.map((p) => ({ ...p, spark: [...p.spark] }));
     logs = INITIAL_CONSOLE_LOGS.map((l) => ({ ...l }));
+    wbFilter = 'held';
+    document.getElementById('bento-nlv')?.classList.remove('qt-flash-emerald');
 
     setText('sim-btn', 'Run breakout demo');
     setText('hud-clock-node', 'Sample · 14:35 ET');
@@ -514,7 +674,10 @@ import '../styles/workspace.css';
     setText('shield-stops', 'L0: 3.8ms · 4/4 stops');
     setText('shield-runs', '5 runs · 0.21 cr');
     setText('l0-sub', '4 stops armed · 1 converging order');
-    resetLane2CardStyles('IDLE', '0 dirty · 2 cooldown · last: AMZN');
+    styleLaneIndicator('l0-led', 'l0-pill', '3.8ms ACTIVE', 'emerald');
+    styleLaneIndicator('l1-led', 'l1-pill', '15:45 ARMED', 'cyan');
+    resetLane2CardStyles('IDLE', '0 pending · 2 cooldown · last: AMZN');
+    renderDemoDiscipline('4 / 4', 2, 3, '+1.1 bps', 'avg slip · 0.21 cr (5 runs)');
 
     renderDonut();
     renderConsole();
@@ -624,9 +787,10 @@ import '../styles/workspace.css';
         setText('exp-pct', '39.9%');
         setText('exp-deployed', '$408,493 deployed');
         setText('exp-cash', '$616,019 cash');
-        setText('shield-stops', 'L0: 3.7ms · 5/5 stops');
+        setText('shield-stops', 'L0: 3.7ms · 4/4 stops');
         setText('shield-runs', '6 runs · 0.25 cr');
-        setText('l0-sub', '5 stops armed · 1 converging (AMZN)');
+        setText('l0-sub', '4 stops armed · 1 converging (AMZN)');
+        renderDemoDiscipline('4 / 4', 2, 3, '+1.0 bps', 'avg slip · 0.25 cr (6 runs)');
 
         const l2Led = document.getElementById('l2-led');
         const l2Pill = document.getElementById('l2-pill');
@@ -636,7 +800,7 @@ import '../styles/workspace.css';
           l2Pill.style.background = 'var(--qt-emerald-soft)';
           l2Pill.style.color = 'var(--qt-emerald)';
         }
-        setText('l2-sub', '0 dirty · NVDA 45s cooldown');
+        setText('l2-sub', '0 pending · NVDA 45s cooldown');
         logs.unshift({ ts: '10:12:14', tag: 'L0', tone: 'emerald', msg: 'FILLED 843 NVDA @ 142.41 · stop $138.80 live' });
 
         renderDonut();
@@ -697,10 +861,18 @@ import '../styles/workspace.css';
     }
 
     setText('nlv-val', snap.nlv === null ? '—' : `$${Math.round(snap.nlv).toLocaleString('en-US')}`);
-    setText('nlv-ret-pill', snap.nlvRetText || 'Unavailable');
+    const retPillEl = document.getElementById('nlv-ret-pill');
+    if (retPillEl) {
+      retPillEl.textContent = snap.nlvRetText || 'Unavailable';
+      retPillEl.style.color =
+        snap.dayPnl === null
+          ? 'var(--qt-muted)'
+          : snap.dayPnl >= 0
+            ? 'var(--qt-emerald)'
+            : 'var(--qt-crimson)';
+    }
     const returnLabel = document.getElementById('nlv-return-label');
     if (returnLabel) returnLabel.hidden = true;
-    document.querySelectorAll<HTMLElement>('.ws-risk-track, .ws-risk-labels').forEach((element) => { element.hidden = true; });
     const alphaGroup = document.getElementById('nlv-alpha-group');
     if (alphaGroup) alphaGroup.hidden = !snap.alphaText;
     const alphaEl = document.getElementById('nlv-alpha-pill');
@@ -734,10 +906,60 @@ import '../styles/workspace.css';
     setText('shield-stops', snap.stopsSummary ?? 'Unavailable');
     setText('shield-runs', snap.runsSummary ?? 'Unavailable');
     setText('l0-sub', snap.lane0Summary ?? 'Unavailable');
-    setText('l0-pill', snap.lane0Badge ?? 'Unavailable');
+    styleLaneIndicator('l0-led', 'l0-pill', snap.lane0Badge ?? 'Unavailable', 'emerald');
     setText('l1-sub', snap.lane1Summary ?? 'Unavailable');
-    setText('l1-pill', snap.lane1Badge ?? 'Unavailable');
+    styleLaneIndicator('l1-led', 'l1-pill', snap.lane1Badge ?? 'Unavailable', 'cyan');
     resetLane2CardStyles(snap.lane2Badge ?? 'Unavailable', snap.lane2Summary ?? 'Unavailable');
+
+    if (snap.discipline) {
+      const d = snap.discipline;
+      const stopsEl = document.getElementById('disc-stops');
+      if (stopsEl) {
+        stopsEl.textContent = `${d.stopsCovered} / ${d.heldCount}`;
+        stopsEl.className = `qt-mono ${d.heldCount > 0 && d.stopsCovered < d.heldCount ? 'text-amber' : 'text-emerald'}`;
+      }
+      setText('disc-stops-sub', d.heldCount === 0 ? 'portfolio flat' : d.stopsCovered === d.heldCount ? 'all held protected' : `${d.heldCount - d.stopsCovered} missing stop`);
+      const guardEl = document.getElementById('disc-guardrails');
+      if (guardEl) {
+        guardEl.textContent = String(d.guardrailsFired);
+        guardEl.className = `qt-mono ${d.guardrailsFired > 0 ? 'text-amber' : 'text-fg'}`;
+      }
+      setText('disc-guardrails-sub', `${d.clampsCount} clamp · ${d.vetoesCount} veto`);
+      setText('disc-keeps', String(d.zeroChurnKeeps));
+      setText('disc-keeps-sub', 'trailed stops, 0 orders');
+      setText('disc-exec', d.avgSlippageBps === null ? '—' : `${d.avgSlippageBps >= 0 ? '+' : '−'}${Math.abs(d.avgSlippageBps).toFixed(1)} bps`);
+      const crText = d.sessionCredits === null ? 'credits n/a' : `${d.sessionCredits.toFixed(2)} cr`;
+      setText('disc-exec-sub', `${crText} · ${d.sessionRuns} runs`);
+      if (d.pendingTriggers > 0) {
+        const l2Pill = document.getElementById('l2-pill');
+        const l2Led = document.getElementById('l2-led');
+        if (l2Pill) {
+          l2Pill.textContent = `${d.pendingTriggers} QUEUED`;
+          l2Pill.style.background = 'var(--qt-amber-soft)';
+          l2Pill.style.color = 'var(--qt-amber)';
+        }
+        if (l2Led) l2Led.style.background = 'var(--qt-amber)';
+      }
+    } else {
+      const heldPlans = snap.plans.filter((p) => p.qty > 0);
+      const stopsCovered = heldPlans.filter((p) => p.stop !== null).length;
+      const stopsEl = document.getElementById('disc-stops');
+      if (stopsEl) {
+        stopsEl.textContent = heldPlans.length > 0 ? `${stopsCovered} / ${heldPlans.length}` : '—';
+        stopsEl.className = `qt-mono ${heldPlans.length > 0 && stopsCovered < heldPlans.length ? 'text-amber' : heldPlans.length > 0 ? 'text-emerald' : 'text-muted'}`;
+      }
+      setText('disc-stops-sub', snap.stopsSummary ?? 'Stop coverage unavailable');
+      const guardEl = document.getElementById('disc-guardrails');
+      if (guardEl) {
+        guardEl.textContent = '—';
+        guardEl.className = 'qt-mono text-muted';
+      }
+      setText('disc-guardrails-sub', 'discipline summary unavailable');
+      setText('disc-keeps', '—');
+      setText('disc-keeps-sub', 'discipline summary unavailable');
+      setText('disc-exec', '—');
+      setText('disc-exec-sub', snap.runsSummary ?? 'runs unavailable');
+    }
 
     plans = snap.plans.map((p) => ({ ...p, spark: [...(p.spark ?? [])] }));
     logs = snap.logs.map((l) => ({ ...l }));
@@ -750,11 +972,56 @@ import '../styles/workspace.css';
       showBuyStatusUnavailable('This dashboard API does not report buy status.');
     }
     setText('runtime-health', `${snap.health.status} · market ${snap.health.marketSession}`);
+    setText('runtime-health-summary', `${snap.health.status} · ${snap.logs.length} events`);
+
+    const ordersDrawer = document.getElementById('orders-drawer') as HTMLDetailsElement | null;
     const orders = document.getElementById('live-orders');
-    if (orders) orders.innerHTML = snap.orders.map((order) => `<p><strong>${escapeHtml(order.symbol)}</strong> · ${escapeHtml(order.side)} ${order.quantity} · ${escapeHtml(order.orderType)} · ${escapeHtml(order.status)} · filled ${order.filledQuantity}${order.limitPrice === null ? '' : ` · limit $${order.limitPrice.toFixed(2)}`}${order.stopPrice === null ? '' : ` · stop $${order.stopPrice.toFixed(2)}`}</p>`).join('') || '<p class="text-muted">No open orders</p>';
+    setText('orders-count-pill', String(snap.orders.length));
+    if (orders) {
+      orders.innerHTML =
+        snap.orders
+          .map(
+            (order) =>
+              `<p><strong>${escapeHtml(order.symbol)}</strong> · ${escapeHtml(order.side)} ${order.quantity} · ${escapeHtml(order.orderType)} · ${escapeHtml(order.status)} · filled ${order.filledQuantity}${order.limitPrice === null ? '' : ` · limit $${order.limitPrice.toFixed(2)}`}${order.stopPrice === null ? '' : ` · stop $${order.stopPrice.toFixed(2)}`}</p>`,
+          )
+          .join('') || '<p class="text-muted">No open orders</p>';
+    }
+    if (ordersDrawer) {
+      if (snap.orders.length > 0 && !ordersHadItems) ordersDrawer.open = true;
+      else if (snap.orders.length === 0 && ordersHadItems) ordersDrawer.open = false;
+      ordersHadItems = snap.orders.length > 0;
+    }
+
+    const issuesDrawer = document.getElementById('issues-drawer') as HTMLDetailsElement | null;
     const issues = document.getElementById('live-issues');
-    if (issues) issues.innerHTML = snap.issues.map((issue) => `<p><strong>${escapeHtml(issue.severity.toUpperCase())}</strong>${issue.symbol ? ` · ${escapeHtml(issue.symbol)}` : ''} · ${escapeHtml(issue.message)}</p>`).join('') || '<p class="text-muted">No recorded issues</p>';
-    syncShieldRisk(snap.mode, dayPctText);
+    setText('issues-count-pill', String(snap.issues.length));
+    const issuesPill = document.getElementById('issues-count-pill');
+    if (issuesPill) {
+      issuesPill.style.color = snap.issues.length > 0 ? 'var(--qt-crimson)' : 'var(--qt-muted)';
+      issuesPill.style.background = snap.issues.length > 0 ? 'var(--qt-crimson-soft)' : 'var(--qt-well)';
+    }
+    if (issues) {
+      issues.innerHTML =
+        snap.issues
+          .map(
+            (issue) =>
+              `<p><strong>${escapeHtml(issue.severity.toUpperCase())}</strong>${issue.symbol ? ` · ${escapeHtml(issue.symbol)}` : ''} · ${escapeHtml(issue.message)}</p>`,
+          )
+          .join('') || '<p class="text-muted">No recorded issues</p>';
+    }
+    if (issuesDrawer) {
+      if (snap.issues.length > 0 && !issuesHadItems) issuesDrawer.open = true;
+      else if (snap.issues.length === 0 && issuesHadItems) issuesDrawer.open = false;
+      issuesHadItems = snap.issues.length > 0;
+    }
+
+    syncShieldRisk(
+      snap.mode,
+      dayPctText,
+      snap.dayPnlPct,
+      snap.riskDefensivePct ?? -2.0,
+      snap.riskHaltPct ?? -3.5,
+    );
     chartHandle.updateSeries(snap.series5d, snap.series1d);
     renderDonut();
     if (snap.grossExposurePct === null) { const donut = document.getElementById('alloc-donut'); if (donut) donut.innerHTML = ''; }
@@ -775,11 +1042,14 @@ import '../styles/workspace.css';
   window.addEventListener('drover:riskchange', (e) => {
     if (app?.dataset.liveStream === 'true') return;
     const mode = (e as CustomEvent<{ mode: RiskMode }>).detail?.mode;
-    if (mode) syncShieldRisk(mode);
+    if (mode) {
+      const fallbackPct = mode === 'HALTED' ? -3.6 : mode === 'DEFENSIVE' ? -2.15 : 0.6;
+      syncShieldRisk(mode, undefined, fallbackPct);
+    }
   });
 
   const initialMode = (app?.getAttribute('data-risk') as RiskMode) || 'NORMAL';
-  syncShieldRisk(initialMode);
+  syncShieldRisk(initialMode, undefined, initialMode === 'HALTED' ? -3.6 : initialMode === 'DEFENSIVE' ? -2.15 : 0.6);
   const chartHandle = mountEquityChart();
   renderDonut();
   renderConsole();

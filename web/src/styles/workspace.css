@@ -87,6 +87,68 @@
   font-size: 19px;
 }
 
+.ws-lanes {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.ws-lanes .qt-lane-card {
+  padding: 12px 14px;
+}
+
+.ws-lane-sub {
+  margin-top: 3px;
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ws-discipline {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  padding: 12px 16px;
+  gap: 14px;
+}
+
+.ws-disc-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding-left: 14px;
+  border-left: 1px solid var(--qt-border);
+  text-decoration: none;
+  color: inherit;
+}
+
+.ws-disc-item:first-child {
+  padding-left: 0;
+  border-left: 0;
+}
+
+.ws-disc-link {
+  border-radius: 4px;
+  transition: opacity 140ms ease;
+}
+
+.ws-disc-link:hover .ws-label:first-child {
+  color: var(--qt-accent);
+}
+
+.ws-disc-val {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 10px;
+}
+
+.ws-disc-val strong {
+  font-size: 16px;
+  font-weight: 700;
+}
+
 .ws-buy-status {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
@@ -244,10 +306,15 @@
 }
 
 .ws-watch-row {
-  display: flex;
-  justify-content: space-between;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
   gap: 8px;
   padding: 9px 16px;
+}
+
+.ws-watch-spark {
+  flex-shrink: 0;
 }
 
 .ws-watch-row:hover {
@@ -415,6 +482,71 @@
   margin-top: 4px;
 }
 
+.ws-thesis-preview {
+  font-size: 11px;
+  margin-top: 4px;
+  max-width: 44ch;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ws-stop-dist {
+  font-size: 10px;
+  margin-top: 4px;
+}
+
+.ws-activity-link {
+  text-decoration: none;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.ws-activity-link:hover {
+  text-decoration: underline;
+}
+
+.ws-status-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  align-items: start;
+}
+
+.ws-status-drawer > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: pointer;
+  padding: 12px 16px;
+  list-style: none;
+}
+
+.ws-status-drawer > summary::after {
+  content: '+';
+  color: var(--qt-muted);
+  margin-left: 4px;
+}
+
+.ws-status-drawer[open] > summary::after {
+  content: '−';
+}
+
+.ws-status-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--qt-fg);
+}
+
+.ws-status-drawer .qt-pill {
+  font-size: 11px;
+  background: var(--qt-well);
+  color: var(--qt-muted);
+  border: 1px solid var(--qt-border);
+  margin-left: auto;
+}
+
 .ws-diagnostics > summary {
   display: flex;
   align-items: center;
@@ -479,6 +611,22 @@
 }
 
 @media (max-width: 800px) {
+  .ws-lanes {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+  .ws-discipline {
+    grid-template-columns: 1fr 1fr;
+    gap: 14px 12px;
+  }
+  .ws-disc-item:nth-child(3) {
+    padding-left: 0;
+    border-left: 0;
+  }
+  .ws-status-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
   .ws-main-grid {
     grid-template-columns: minmax(0, 1fr);
   }

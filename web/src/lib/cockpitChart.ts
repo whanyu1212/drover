@@ -159,8 +159,8 @@ export function mountEquityChart(): EquityChartHandle {
     styleRangeButtons(range);
     const cfg = seriesMap[range];
     hoverGroup.setAttribute('opacity', '0');
-    const benchmark = document.getElementById('benchmark-legend');
-    if (benchmark) benchmark.textContent = cfg && cfg.benchmarkAvailable !== false ? 'SPY · normalized' : 'Benchmark unavailable';
+    const benchmarkText = document.getElementById('benchmark-legend-text') ?? document.getElementById('benchmark-legend');
+    if (benchmarkText) benchmarkText.textContent = cfg && cfg.benchmarkAvailable !== false ? 'SPY · normalized' : 'Benchmark unavailable';
     if (!cfg || cfg.points.length === 0) {
       projected = [];
       for (const id of ['qt-eq-line', 'qt-eq-area', 'qt-spy-line', 'qt-exp-line', 'qt-exp-area']) setAttr(id, 'd', '');
