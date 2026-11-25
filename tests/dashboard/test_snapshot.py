@@ -1019,3 +1019,218 @@ def test_regime_sparklines_retained_with_large_tradable_universe(database: Path)
     snap = read_snapshot(database, at=NOW, stream_id="one", sequence=1)
     spy = next(r for r in snap.regime if r.sym == "SPY")
     assert spy.pts == (499.0, 500.0)
+
+
+def test_chart_bounds_include_normalized_spy_benchmark(database: Path) -> None:
+    t1 = NOW - timedelta(minutes=20)
+    t2 = NOW - timedelta(minutes=10)
+    with closing(StateStore(database)) as store:
+        store.upsert_quotes(
+            [
+                Quote(
+                    symbol="US.SPY",
+                    last_price=500.0,
+                    prev_close=500.0,
+                    open=500.0,
+                    high=500.0,
+                    low=500.0,
+                    volume=1000,
+                    ts=t1,
+                )
+            ],
+            received_at=t1,
+        )
+        store.publish_account(
+            [],
+            [Position(symbol="US.AAPL", qty=10, avg_cost=90, market_value=1000)],
+            CashBalance(cash=9000, buying_power=9000, total_assets=10000, market_value=1000),
+            at=t1,
+            snapshot=True,
+        )
+        store.upsert_quotes(
+            [
+                Quote(
+                    symbol="US.SPY",
+                    last_price=510.0,
+                    prev_close=500.0,
+                    open=500.0,
+                    high=510.0,
+                    low=500.0,
+                    volume=1500,
+                    ts=t2,
+                )
+            ],
+            received_at=t2,
+        )
+        store.publish_account(
+            [],
+            [Position(symbol="US.AAPL", qty=10, avg_cost=90, market_value=1000)],
+            CashBalance(cash=9000, buying_power=9000, total_assets=10000, market_value=1000),
+            at=t2,
+            snapshot=True,
+        )
+        with sqlite3.connect(database) as conn:
+            conn.execute("DELETE FROM equity_snapshots WHERE spy_price IS NULL")
+
+    snap = read_snapshot(database, at=NOW, stream_id="one", sequence=1)
+    assert snap.series1d is not None
+    assert snap.series1d.benchmark_available is True
+    # Normalized SPY moves from $10,000 to $10,200 while portfolio stays flat at $10,000.
+    assert snap.series1d.y_min < 10000
+    assert snap.series1d.y_max > 10200
+
+
+def test_mixed_symbol_side_fills_grouped_separately(database: Path) -> None:
+    from drover.core.models import PlanStance, PlanUpdate, Urgency
+
+    t1 = NOW - timedelta(minutes=5)
+    with closing(StateStore(database)) as store:
+        run_id = store.record_agent_run(
+            AgentRunRecord(
+                lane=1,
+                role="portfolio_review",
+                symbols=("US.AAPL", "US.MSFT"),
+                prompt="",
+                accepted_count=2,
+                rejected_errors=(),
+                duration_s=2.0,
+                started_at=t1,
+            )
+        )
+        p1 = store.save_plan(
+            PlanUpdate(
+                symbol="US.AAPL",
+                stance=PlanStance.TARGET,
+                target_weight=0.10,
+                stop_price=95.0,
+                confidence=0.8,
+                thesis="Add AAPL",
+                invalidation="Below 95",
+                reason="Rebalance",
+            ),
+            approved_weight=0.10,
+            updated_at=t1 + timedelta(seconds=1),
+            originating_run_id=run_id,
+        )
+        p2 = store.save_plan(
+            PlanUpdate(
+                symbol="US.MSFT",
+                stance=PlanStance.EXIT,
+                urgency=Urgency.IMMEDIATE,
+                confidence=0.9,
+                thesis="Exit MSFT",
+                invalidation="Target hit",
+                reason="Rebalance",
+            ),
+            approved_weight=0.0,
+            updated_at=t1 + timedelta(seconds=2),
+            originating_run_id=run_id,
+        )
+        store.apply_orders(
+            [
+                Order(
+                    order_id="ord-aapl",
+                    symbol="US.AAPL",
+                    side=OrderSide.BUY,
+                    qty=10,
+                    limit_price=100.0,
+                    status=OrderStatus.FILLED,
+                    status_code=3,
+                    filled_qty=10,
+                    avg_fill_price=100.0,
+                    ref=f"plan-{p1.plan_id}:1",
+                    created_at=t1 + timedelta(seconds=3),
+                    updated_at=t1 + timedelta(seconds=4),
+                    arrival_price=100.0,
+                ),
+                Order(
+                    order_id="ord-msft",
+                    symbol="US.MSFT",
+                    side=OrderSide.SELL,
+                    qty=20,
+                    limit_price=200.0,
+                    status=OrderStatus.FILLED,
+                    status_code=3,
+                    filled_qty=20,
+                    avg_fill_price=200.0,
+                    ref=f"plan-{p2.plan_id}:1",
+                    created_at=t1 + timedelta(seconds=3),
+                    updated_at=t1 + timedelta(seconds=5),
+                    arrival_price=200.0,
+                ),
+            ],
+            synced_at=t1 + timedelta(seconds=5),
+        )
+
+    snap = read_snapshot(database, at=NOW, stream_id="one", sequence=1)
+    ex = next(e for e in snap.executions if e.id == f"run-{run_id}")
+    assert ex.pill_text == "FILLED"
+    assert ex.n4 == "BUY 10 AAPL @ $100.00, SELL 20 MSFT @ $200.00 · +0.0 bps"
+    assert ex.headline == ex.n4
+
+
+def test_session_discipline_totals_ignore_recent_row_limits(database: Path) -> None:
+    from drover.core.models import PlanStance, PlanUpdate
+
+    t0 = NOW - timedelta(minutes=30)
+    with closing(StateStore(database)) as store:
+        for i in range(105):
+            run_id = store.record_agent_run(
+                AgentRunRecord(
+                    lane=2,
+                    role="decision",
+                    symbols=("US.AAPL",),
+                    prompt="",
+                    accepted_count=1,
+                    rejected_errors=("entry pace limit: 3 new entries",),
+                    credits=0.01,
+                    duration_s=1.0,
+                    started_at=t0 + timedelta(seconds=i),
+                )
+            )
+            plan = store.save_plan(
+                PlanUpdate(
+                    symbol="US.AAPL",
+                    stance=PlanStance.KEEP,
+                    stop_price=95.0,
+                    confidence=0.8,
+                    thesis="Keep",
+                    invalidation="Below 95",
+                    reason="Check",
+                ),
+                approved_weight=None,
+                updated_at=t0 + timedelta(seconds=i, milliseconds=500),
+                originating_run_id=run_id,
+                adjustments=("tightened stop_price 94.0 -> 95.0",),
+            )
+            store.apply_orders(
+                [
+                    Order(
+                        order_id=f"ord-limit-{i}",
+                        symbol="US.AAPL",
+                        side=OrderSide.BUY,
+                        qty=1,
+                        limit_price=100.0,
+                        status=OrderStatus.FILLED,
+                        status_code=3,
+                        filled_qty=1,
+                        avg_fill_price=100.1,
+                        ref=f"plan-{plan.plan_id}:1",
+                        created_at=t0 + timedelta(seconds=i),
+                        updated_at=t0 + timedelta(seconds=i, milliseconds=700),
+                        arrival_price=100.0,
+                    )
+                ],
+                synced_at=t0 + timedelta(seconds=i, milliseconds=700),
+            )
+
+    snap = read_snapshot(database, at=NOW, stream_id="one", sequence=1)
+    # Bounded timeline stays at <=100, while session totals reflect all 105 runs/plans/fills.
+    assert len(snap.executions) == 100
+    assert snap.discipline.session_runs == 105
+    assert snap.discipline.session_credits == pytest.approx(1.05)
+    assert snap.discipline.vetoes_count == 105
+    assert snap.discipline.clamps_count == 105
+    assert snap.discipline.guardrails_fired == 210
+    assert snap.discipline.zero_churn_keeps == 105
+    assert snap.discipline.avg_slippage_bps == pytest.approx(10.0)

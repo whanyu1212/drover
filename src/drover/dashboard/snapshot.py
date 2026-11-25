@@ -179,7 +179,7 @@ def read_snapshot(
                         ),
                     }
                 )
-            state = store.dashboard_state()
+            state = store.dashboard_state(at=at)
         finally:
             store.close()
     except sqlite3.Error:
@@ -367,14 +367,17 @@ def _chart(points: tuple[EquitySnapshot, ...], fills: Sequence[Fill] = ()) -> Ch
     valid = [point for point in points if point.total_assets > 0]
     if not valid:
         return None
-    low = min(point.total_assets for point in valid)
-    high = max(point.total_assets for point in valid)
+    benchmark_available = all(p.spy_price is not None and p.spy_price > 0 for p in valid)
+    spy_base = valid[0].spy_price if benchmark_available else None
+    eq_base = valid[0].total_assets
+    values = [point.total_assets for point in valid]
+    if benchmark_available and spy_base is not None and spy_base > 0:
+        values.extend(eq_base * (p.spy_price / spy_base) for p in valid if p.spy_price is not None)
+    low = min(values)
+    high = max(values)
     padding = max((high - low) * 0.1, high * 0.001)
     low, high = low - padding, high + padding
     ticks = tuple(sorted({0, len(valid) // 2, len(valid) - 1}))
-
-    benchmark_available = all(p.spy_price is not None and p.spy_price > 0 for p in valid)
-    spy_base = valid[0].spy_price if benchmark_available else None
 
     fill_by_idx: dict[int, ChartFillMarker] = {}
     if fills:
@@ -467,6 +470,26 @@ def _summarize_plans(plans: Sequence[SymbolPlan]) -> str:
     return f"{len(plans)} plans ({items}{suffix})"
 
 
+def _summarize_fills(fills: Sequence[Fill], slippage_bps: float | None) -> str:
+    grouped: dict[tuple[str, OrderSide], tuple[int, float]] = {}
+    for fill in fills:
+        key = (fill.symbol, fill.side)
+        prev_qty, prev_notional = grouped.get(key, (0, 0.0))
+        grouped[key] = (prev_qty + fill.qty, prev_notional + fill.qty * fill.price)
+    slip = f" · {slippage_bps:+.1f} bps" if slippage_bps is not None else ""
+    if len(grouped) == 1:
+        (_, side), (qty, notional) = next(iter(grouped.items()))
+        avg_px = notional / qty if qty > 0 else fills[-1].price
+        return f"{side.value} {qty} filled @ ${avg_px:.2f}{slip}"
+    parts = [
+        f"{side.value} {qty} {_short(sym)} @ ${notional / qty:.2f}"
+        for (sym, side), (qty, notional) in list(grouped.items())[:2]
+        if qty > 0
+    ]
+    extra = f" (+{len(grouped) - 2} more)" if len(grouped) > 2 else ""
+    return f"{', '.join(parts)}{extra}{slip}"
+
+
 def _summarize_execution(
     orders: Sequence[Order],
     fills: Sequence[Fill],
@@ -474,12 +497,7 @@ def _summarize_execution(
     slippage_bps: float | None,
 ) -> str:
     if fills:
-        total_qty = sum(f.qty for f in fills)
-        avg_px = (
-            sum(f.qty * f.price for f in fills) / total_qty if total_qty > 0 else fills[-1].price
-        )
-        slip = f" · {slippage_bps:+.1f} bps" if slippage_bps is not None else ""
-        return f"{fills[-1].side.value} {total_qty} filled @ ${avg_px:.2f}{slip}"
+        return _summarize_fills(fills, slippage_bps)
     if orders:
         order = orders[0]
         px = f" @ ${order.limit_price:.2f}" if order.limit_price is not None else ""
@@ -594,7 +612,9 @@ def _agent_execution(
     elif has_clamp:
         pill_text, pill_tone = "CLAMPED", "amber"
     elif linked_fills:
-        pill_text, pill_tone = f"FILLED · {linked_fills[-1].side.value}", "emerald"
+        sides = {fill.side for fill in linked_fills}
+        pill_text = f"FILLED · {linked_fills[-1].side.value}" if len(sides) == 1 else "FILLED"
+        pill_tone = "emerald"
     elif linked_orders:
         pill_text, pill_tone = "CONVERGING", "amber"
     elif has_target_exit:
@@ -830,6 +850,26 @@ def _discipline_metrics(
     held_count: int,
     order_by_id: Mapping[str, Order],
 ) -> DisciplineMetrics:
+    if state.session_summary is not None:
+        summary = state.session_summary
+        clamps = sum(
+            1
+            for adjs in summary.plan_adjustments
+            if any(_is_guardrail_adjustment(adj) for adj in adjs)
+        )
+        vetoes = sum(1 for err in summary.rejected_errors if _classify_rejection(err)[1])
+        return DisciplineMetrics(
+            stops_covered=covered,
+            held_count=held_count,
+            guardrails_fired=clamps + vetoes,
+            clamps_count=clamps,
+            vetoes_count=vetoes,
+            zero_churn_keeps=summary.keeps,
+            avg_slippage_bps=summary.avg_slippage_bps,
+            session_credits=round(summary.credits, 4) if summary.credits is not None else None,
+            session_runs=summary.runs,
+            pending_triggers=len(state.triggers),
+        )
     session_date = at.astimezone(NEW_YORK).date()
     session_runs = [
         r for r in state.agent_runs if r.started_at.astimezone(NEW_YORK).date() == session_date

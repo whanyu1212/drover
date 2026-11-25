@@ -812,6 +812,17 @@ class SessionReport(_Model):
         return self.net_return_pct - self.spy_return_pct
 
 
+class SessionSummary(_Model):
+    """Full-session totals computed in SQLite independently of recent-row display limits."""
+
+    runs: int = 0
+    credits: float | None = None
+    rejected_errors: tuple[str, ...] = ()
+    plan_adjustments: tuple[tuple[str, ...], ...] = ()
+    keeps: int = 0
+    avg_slippage_bps: float | None = None
+
+
 class DashboardState(_Model):
     # Buy checks cover the active universe, independently of the display row limits.
     tradable_symbols: tuple[str, ...]
@@ -846,3 +857,4 @@ class DashboardState(_Model):
     sparkline_bars: dict[str, tuple[float, ...]] = Field(
         default_factory=dict[str, tuple[float, ...]]
     )
+    session_summary: SessionSummary | None = None
