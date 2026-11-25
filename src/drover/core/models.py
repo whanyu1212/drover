@@ -836,3 +836,13 @@ class DashboardState(_Model):
     quotes_received_at: datetime | None
     quote_receipts: dict[str, datetime]
     heartbeat_at: datetime | None
+    consumed_triggers: dict[int, tuple[PendingTrigger, ...]] = Field(
+        default_factory=dict[int, tuple[PendingTrigger, ...]]
+    )
+    plan_history: tuple[SymbolPlan, ...] = ()
+    screens: tuple[ScreenRecord, ...] = ()
+    watchlist_revisions: tuple[WatchlistRevision, ...] = ()
+    risk_transitions: tuple[RiskTransition, ...] = ()
+    sparkline_bars: dict[str, tuple[float, ...]] = Field(
+        default_factory=dict[str, tuple[float, ...]]
+    )

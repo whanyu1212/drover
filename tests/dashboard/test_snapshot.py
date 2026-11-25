@@ -499,3 +499,523 @@ def test_legacy_snapshot_defaults_unavailable(database: Path) -> None:
     restored = TerminalSnapshot.model_validate(previous)
     assert restored.buy_status.status == "unavailable"
     assert restored.buy_status.blocked_symbols == ()
+
+
+def test_causal_agent_run_trace_and_mcp_redaction(database: Path) -> None:
+    from drover.core.models import (
+        Bar,
+        BarInterval,
+        PendingTrigger,
+        PlanStance,
+        PlanUpdate,
+        TriggerType,
+        Urgency,
+    )
+
+    t1 = NOW - timedelta(minutes=10)
+    t2 = NOW - timedelta(minutes=5)
+    with closing(StateStore(database)) as store:
+        prior_update = PlanUpdate(
+            symbol="US.AAPL",
+            stance=PlanStance.KEEP,
+            stop_price=92.0,
+            confidence=0.7,
+            thesis="Initial hold",
+            invalidation="Loss of 92",
+            reason="Initial",
+        )
+        store.save_plan(
+            prior_update,
+            approved_weight=None,
+            updated_at=t1,
+            originating_run_id=None,
+        )
+
+        tr1 = store.add_trigger(
+            PendingTrigger(type=TriggerType.PRICE_BREAK, symbol="US.AAPL", ts=t2)
+        )
+        tr2 = store.add_trigger(
+            PendingTrigger(type=TriggerType.NEWS, symbol="US.AAPL", ts=t2 + timedelta(seconds=1))
+        )
+        assert tr1.trigger_id is not None and tr2.trigger_id is not None
+
+        run_id = store.record_agent_run(
+            AgentRunRecord(
+                lane=2,
+                role="decision",
+                symbols=("US.AAPL",),
+                prompt="secret-prompt-body",
+                tool_calls_json=json.dumps(
+                    [
+                        {
+                            "name": "mcp__drover__get_market_context",
+                            "args": {"secret_arg": "do-not-leak"},
+                            "denied_because": None,
+                            "output": "secret-output-body",
+                            "duration_ms": 3.44,
+                        },
+                        {
+                            "name": "mcp__drover__get_news_digest",
+                            "args": {"symbol": "US.AAPL"},
+                            "denied_because": "secret-denial-reason",
+                            "output": None,
+                            "duration_ms": 1.2,
+                        },
+                    ]
+                ),
+                accepted_count=1,
+                rejected_errors=("US.NVDA held 5.0m < 20m minimum hold period",),
+                num_turns=2,
+                credits=0.04,
+                duration_s=3.5,
+                started_at=t2,
+                model="qoder-pro",
+            ),
+            consumed_trigger_ids=(tr1.trigger_id, tr2.trigger_id),
+        )
+        plan = store.save_plan(
+            PlanUpdate(
+                symbol="US.AAPL",
+                stance=PlanStance.TARGET,
+                target_weight=0.18,
+                urgency=Urgency.IMMEDIATE,
+                limit_band=(99.5, 100.5),
+                stop_price=95.0,
+                take_profit_price=108.0,
+                confidence=0.85,
+                thesis="Breakout above 100",
+                invalidation="Close below 95",
+                reason="Breakout",
+            ),
+            approved_weight=0.15,
+            updated_at=t2 + timedelta(seconds=2),
+            originating_run_id=run_id,
+            adjustments=("clamped weight 0.180 -> 0.150 (single-name cap)",),
+        )
+        store.apply_orders(
+            [
+                Order(
+                    order_id="ord-100",
+                    symbol="US.AAPL",
+                    side=OrderSide.BUY,
+                    qty=5,
+                    limit_price=100.2,
+                    status=OrderStatus.FILLED,
+                    status_code=3,
+                    filled_qty=5,
+                    avg_fill_price=100.1,
+                    ref=f"plan-{plan.plan_id}:1",
+                    created_at=t2 + timedelta(seconds=3),
+                    updated_at=t2 + timedelta(seconds=4),
+                    arrival_price=100.0,
+                )
+            ],
+            synced_at=t2 + timedelta(seconds=4),
+        )
+        store.upsert_bars(
+            [
+                Bar(
+                    symbol="US.AAPL",
+                    interval=BarInterval.M15,
+                    end=t1,
+                    open=98.0,
+                    high=99.5,
+                    low=97.5,
+                    close=99.0,
+                    volume=100,
+                ),
+                Bar(
+                    symbol="US.AAPL",
+                    interval=BarInterval.M15,
+                    end=t2,
+                    open=99.0,
+                    high=100.5,
+                    low=98.8,
+                    close=100.1,
+                    volume=200,
+                ),
+            ],
+            now=t2,
+        )
+
+    snap = read_snapshot(database, at=NOW, stream_id="one", sequence=1)
+    body = snap.model_dump_json(by_alias=True)
+    for secret in (
+        "secret-prompt-body",
+        "do-not-leak",
+        "secret-output-body",
+        "secret-denial-reason",
+    ):
+        assert secret not in body
+
+    run_exec = next(e for e in snap.executions if e.id == f"run-{run_id}")
+    assert run_exec.lane == "L2"
+    assert run_exec.sym == "AAPL"
+    assert run_exec.pill_text == "VETOED"
+    assert run_exec.pill_tone == "crimson"
+    assert run_exec.n1 == "PRICE_BREAK + NEWS (2 coalesced)"
+    assert run_exec.n2 == "TARGET 15.0% · stop $95.00"
+    assert "clamped weight 0.180 -> 0.150" in run_exec.n3
+    assert "VETO: min-hold period" in run_exec.n3
+    assert run_exec.n4 == "BUY 5 filled @ $100.10 · +10.0 bps"
+    assert run_exec.slippage_bps == pytest.approx(10.0)
+    assert run_exec.thesis == "Breakout above 100"
+    assert run_exec.invalidation == "Close below 95"
+    assert run_exec.model == "qoder-pro"
+    assert len(run_exec.plan_diffs) == 1
+    diff = run_exec.plan_diffs[0]
+    assert diff.prev_stance == "KEEP"
+    assert diff.stance == "TARGET"
+    assert diff.requested_weight == pytest.approx(18.0)
+    assert diff.approved_weight == pytest.approx(15.0)
+    assert diff.prev_stop == 92.0
+    assert diff.stop == 95.0
+    assert [(m.tool, m.src, m.ms) for m in run_exec.mcp] == [
+        ("get_market_context", "SQLite Cache", 3.4),
+        ("get_news_digest", "News Cache (denied)", 1.2),
+    ]
+
+    aapl = next(p for p in snap.plans if p.sym == "AAPL")
+    assert aapl.stop_distance_pct == pytest.approx(-5.0)
+    assert aapl.spark == (99.0, 100.1)
+
+    assert snap.discipline.stops_covered == 1
+    assert snap.discipline.held_count == 1
+    assert snap.discipline.clamps_count == 1
+    assert snap.discipline.vetoes_count == 1
+    assert snap.discipline.guardrails_fired == 2
+    assert snap.discipline.avg_slippage_bps == pytest.approx(10.0)
+    assert snap.discipline.session_credits == pytest.approx(0.04)
+    assert snap.discipline.session_runs == 1
+
+
+def test_timeline_merges_l0_screen_and_risk_transitions(database: Path) -> None:
+    from drover.core.models import (
+        PlanStance,
+        PlanUpdate,
+        RankedCandidate,
+        RiskTransition,
+        Urgency,
+    )
+
+    t1 = NOW - timedelta(minutes=15)
+    t2 = NOW - timedelta(minutes=10)
+    t3 = NOW - timedelta(minutes=5)
+    with closing(StateStore(database)) as store:
+        screen_id = store.record_screen(
+            phase="post_open",
+            bootstrap=True,
+            at=t1,
+            universe_count=120,
+            candidates=[
+                RankedCandidate(
+                    symbol="US.NVDA",
+                    name="NVIDIA",
+                    last_price=140.0,
+                    move_pct=2.1,
+                    change_20d_pct=8.4,
+                    rvol=2.5,
+                    range_pct=3.0,
+                    avg_turnover_20d=5e9,
+                    market_cap=3e12,
+                    screen_score=0.91,
+                    seed_watch_levels=(142.0,),
+                    seed_stop_price=136.0,
+                )
+            ],
+        )
+        store.replace_watchlist(
+            [
+                WatchlistEntry(
+                    symbol="US.NVDA",
+                    thesis="RS leader",
+                    watch_levels=(142.0,),
+                    stop_price=136.0,
+                    screen_score=0.91,
+                )
+            ],
+            updated_at=t1 + timedelta(seconds=5),
+            screen_id=screen_id,
+        )
+        store.save_plan(
+            PlanUpdate(
+                symbol="US.AAPL",
+                stance=PlanStance.EXIT,
+                urgency=Urgency.IMMEDIATE,
+                confidence=1.0,
+                thesis="Stop hit",
+                invalidation="Virtual stop breached",
+                reason="Lane 0 stop_loss 95.00 breached at 94.80",
+            ),
+            approved_weight=0.0,
+            updated_at=t2,
+            originating_run_id=None,
+        )
+        risk = store.risk_state()
+        assert risk is not None
+        store.save_risk_state(
+            risk.model_copy(update={"mode": PortfolioRiskMode.DEFENSIVE, "updated_at": t3}),
+            transition=RiskTransition(
+                at=t3,
+                previous_mode=PortfolioRiskMode.NORMAL,
+                mode=PortfolioRiskMode.DEFENSIVE,
+                reason="day_loss_limit",
+                equity=9700,
+                day_start_equity=9900,
+                session_peak_equity=10100,
+                broker_equity=9700,
+                broker_market_value=900,
+                position_market_value=900,
+                account_received_at=t3,
+                cash_received_at=t3,
+                oldest_held_quote_at=t3,
+                missing_held_quotes=0,
+            ),
+        )
+
+    snap = read_snapshot(database, at=NOW, stream_id="one", sequence=1)
+    kinds = [e.kind for e in snap.executions]
+    assert kinds == ["risk_transition", "l0_exit", "screen"]
+    assert snap.executions[0].pill_text == "NORMAL → DEFENSIVE"
+    assert snap.executions[1].pill_text == "STOP EXIT"
+    assert snap.executions[1].lane == "L0"
+    assert snap.executions[2].pill_text == "SCREEN · 1 ARMED"
+    assert snap.executions[2].lane == "L1"
+
+
+def test_chart_projects_spy_benchmark_alpha_and_fill_markers(database: Path) -> None:
+    t1 = NOW - timedelta(minutes=20)
+    t2 = NOW - timedelta(minutes=10)
+    with closing(StateStore(database)) as store:
+        store.upsert_quotes(
+            [
+                Quote(
+                    symbol="US.SPY",
+                    last_price=500.0,
+                    prev_close=498.0,
+                    open=499.0,
+                    high=501.0,
+                    low=498.0,
+                    volume=1000,
+                    ts=t1,
+                )
+            ],
+            received_at=t1,
+        )
+        store.publish_account(
+            [],
+            [Position(symbol="US.AAPL", qty=10, avg_cost=90, market_value=1000)],
+            CashBalance(cash=9000, buying_power=9000, total_assets=10000, market_value=1000),
+            at=t1,
+            snapshot=True,
+        )
+        store.upsert_quotes(
+            [
+                Quote(
+                    symbol="US.SPY",
+                    last_price=505.0,
+                    prev_close=498.0,
+                    open=499.0,
+                    high=505.0,
+                    low=498.0,
+                    volume=1500,
+                    ts=t2,
+                )
+            ],
+            received_at=t2,
+        )
+        store.publish_account(
+            [],
+            [Position(symbol="US.AAPL", qty=10, avg_cost=90, market_value=1200)],
+            CashBalance(cash=9000, buying_power=9000, total_assets=10200, market_value=1200),
+            at=t2,
+            snapshot=True,
+        )
+        store.apply_orders(
+            [
+                Order(
+                    order_id="ord-chart-1",
+                    symbol="US.AAPL",
+                    side=OrderSide.BUY,
+                    qty=2,
+                    limit_price=100.0,
+                    status=OrderStatus.FILLED,
+                    status_code=3,
+                    filled_qty=2,
+                    avg_fill_price=100.0,
+                    ref="plan-1:1",
+                    created_at=t2,
+                    updated_at=t2,
+                )
+            ],
+            synced_at=t2,
+        )
+        # Clear initial snapshot without spy_price so the series has uniform SPY coverage.
+        with sqlite3.connect(database) as conn:
+            conn.execute("DELETE FROM equity_snapshots WHERE spy_price IS NULL")
+
+    snap = read_snapshot(database, at=NOW, stream_id="one", sequence=1)
+    assert snap.series1d is not None
+    assert snap.series1d.benchmark_available is True
+    assert snap.series1d.points[0].spy_ret == pytest.approx(0.0)
+    assert snap.series1d.points[-1].spy_ret == pytest.approx(1.0)
+    assert snap.series1d.points[-1].fill is not None
+    assert snap.series1d.points[-1].fill.kind == "up"
+    assert snap.series1d.points[-1].fill.label == "BUY AAPL 2"
+    assert snap.alpha_text == "+100 bps vs SPY"
+
+
+def test_noop_agent_run_marked_noop(database: Path) -> None:
+    with closing(StateStore(database)) as store:
+        store.record_agent_run(
+            AgentRunRecord(
+                lane=2,
+                role="decision",
+                symbols=("US.AAPL",),
+                prompt="",
+                accepted_count=0,
+                rejected_errors=(),
+                duration_s=1.2,
+                started_at=NOW,
+            )
+        )
+    snap = read_snapshot(database, at=NOW, stream_id="one", sequence=1)
+    assert len(snap.executions) == 1
+    ex = snap.executions[0]
+    assert ex.is_noop is True
+    assert ex.pill_text == "NO-OP"
+    assert "noop" in ex.tags
+
+
+def test_interrupted_and_unlinked_accepted_runs_not_noop(database: Path) -> None:
+    with closing(StateStore(database)) as store:
+        interrupted_id = store.record_agent_run(
+            AgentRunRecord(
+                lane=2,
+                role="decision",
+                symbols=("US.AAPL",),
+                prompt="",
+                accepted_count=0,
+                rejected_errors=(),
+                duration_s=0.8,
+                started_at=NOW - timedelta(minutes=2),
+                completed=False,
+            )
+        )
+        unlinked_id = store.record_agent_run(
+            AgentRunRecord(
+                lane=2,
+                role="decision",
+                symbols=("US.AAPL",),
+                prompt="",
+                accepted_count=1,
+                rejected_errors=(),
+                duration_s=1.5,
+                started_at=NOW - timedelta(minutes=1),
+                completed=True,
+            )
+        )
+    snap = read_snapshot(database, at=NOW, stream_id="one", sequence=1)
+    by_id = {e.id: e for e in snap.executions}
+    interrupted = by_id[f"run-{interrupted_id}"]
+    assert interrupted.is_noop is False
+    assert interrupted.pill_text == "Interrupted"
+    assert interrupted.pill_tone == "amber"
+    assert "noop" not in interrupted.tags
+
+    unlinked = by_id[f"run-{unlinked_id}"]
+    assert unlinked.is_noop is False
+    assert unlinked.pill_text == "Recorded"
+    assert unlinked.n2 == "1 accepted submissions"
+    assert unlinked.headline == "1 accepted submissions"
+
+
+def test_keep_carried_forward_stop_not_counted_as_clamp(database: Path) -> None:
+    from drover.core.models import PlanStance, PlanUpdate
+
+    with closing(StateStore(database)) as store:
+        run_id = store.record_agent_run(
+            AgentRunRecord(
+                lane=2,
+                role="decision",
+                symbols=("US.AAPL",),
+                prompt="",
+                accepted_count=1,
+                rejected_errors=(),
+                duration_s=1.4,
+                started_at=NOW - timedelta(minutes=1),
+            )
+        )
+        store.save_plan(
+            PlanUpdate(
+                symbol="US.AAPL",
+                stance=PlanStance.KEEP,
+                confidence=0.8,
+                thesis="Thesis intact",
+                invalidation="Close below 95",
+                reason="Keep stop",
+            ),
+            approved_weight=None,
+            updated_at=NOW - timedelta(seconds=30),
+            originating_run_id=run_id,
+            adjustments=("carried forward stop_price 95.0",),
+        )
+    snap = read_snapshot(database, at=NOW, stream_id="one", sequence=1)
+    ex = next(e for e in snap.executions if e.id == f"run-{run_id}")
+    assert ex.pill_text == "KEEP · 0 CHURN"
+    assert ex.pill_tone == "emerald"
+    assert "clamped_blocked" not in ex.tags
+    assert snap.discipline.clamps_count == 0
+    assert snap.discipline.guardrails_fired == 0
+    assert snap.discipline.zero_churn_keeps == 1
+
+
+def test_regime_sparklines_retained_with_large_tradable_universe(database: Path) -> None:
+    from drover.core.models import Bar, BarInterval
+
+    with closing(StateStore(database)) as store:
+        # Insert 100 tradable symbols alphabetically before US.SPY (US.A000 .. US.A099).
+        store.record_startup_watchlist([f"US.A{i:03}" for i in range(100)], at=NOW, fixed=True)
+        store.upsert_quotes(
+            [
+                Quote(
+                    symbol="US.SPY",
+                    last_price=500.0,
+                    prev_close=498.0,
+                    open=499.0,
+                    high=501.0,
+                    low=498.0,
+                    volume=1000,
+                    ts=NOW,
+                )
+            ],
+            received_at=NOW,
+        )
+        store.upsert_bars(
+            [
+                Bar(
+                    symbol="US.SPY",
+                    interval=BarInterval.M15,
+                    end=NOW - timedelta(minutes=15),
+                    open=498.0,
+                    high=499.5,
+                    low=497.5,
+                    close=499.0,
+                    volume=100,
+                ),
+                Bar(
+                    symbol="US.SPY",
+                    interval=BarInterval.M15,
+                    end=NOW,
+                    open=499.0,
+                    high=500.5,
+                    low=498.8,
+                    close=500.0,
+                    volume=120,
+                ),
+            ],
+            now=NOW,
+        )
+    snap = read_snapshot(database, at=NOW, stream_id="one", sequence=1)
+    spy = next(r for r in snap.regime if r.sym == "SPY")
+    assert spy.pts == (499.0, 500.0)
