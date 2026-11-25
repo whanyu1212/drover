@@ -28,7 +28,8 @@ test('computeStopDistancePct and formatStopDistance handle live and fallback val
   assert.equal(computeStopDistancePct(95, 100, -4.8), -4.8);
   assert.equal(computeStopDistancePct(null, 100), null);
   assert.equal(formatStopDistance(-2.54), '−2.5% to stop');
-  assert.equal(formatStopDistance(0), 'AT / ABOVE STOP');
+  assert.equal(formatStopDistance(0), 'AT / BELOW STOP');
+  assert.equal(formatStopDistance(1.2), 'AT / BELOW STOP');
   assert.equal(formatStopDistance(null), '');
 });
 

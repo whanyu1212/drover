@@ -55,7 +55,7 @@ export function computeStopDistancePct(
 /** Format stop distance percentage for compact display under the risk ruler. */
 export function formatStopDistance(distPct: number | null): string {
   if (distPct === null || !Number.isFinite(distPct)) return '';
-  if (distPct >= 0) return 'AT / ABOVE STOP';
+  if (distPct >= 0) return 'AT / BELOW STOP';
   return `−${Math.abs(distPct).toFixed(1)}% to stop`;
 }
 
