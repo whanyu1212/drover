@@ -117,7 +117,20 @@ test('public/replay/session.json conforms to ReplayBundle and TerminalSnapshot s
   assert.equal(bundle.frames.length, 10);
   for (let i = 0; i < bundle.frames.length; i++) {
     assert.equal(bundle.frames[i].snapshot.sequence, i + 1);
+    if (i > 0) {
+      assert.ok(
+        Date.parse(bundle.frames[i].snapshot.generatedAt) >
+          Date.parse(bundle.frames[i - 1].snapshot.generatedAt),
+        'frame timestamps must strictly increase',
+      );
+    }
   }
+  const msftEntry = bundle.frames.find((f) => f.highlight === 'RISK CLAMP');
+  const minHoldVeto = bundle.frames.find((f) => f.highlight === 'VETO');
+  assert.ok(msftEntry && minHoldVeto);
+  const deltaMin =
+    (Date.parse(minHoldVeto.snapshot.generatedAt) - Date.parse(msftEntry.snapshot.generatedAt)) / 60_000;
+  assert.ok(deltaMin > 0 && deltaMin < 20, `expected VETO within 20m min-hold window, got ${deltaMin}m`);
 });
 
 test('createReplayController handles play, pause, seek, step, speed, and destroy deterministically', () => {
