@@ -964,7 +964,7 @@ import '../styles/workspace.css';
     plans = snap.plans.map((p) => ({ ...p, spark: [...(p.spark ?? [])] }));
     logs = snap.logs.map((l) => ({ ...l }));
 
-    if (!isCurrentSnapshot(snap, Date.now())) {
+    if (app?.dataset.replayMode !== 'true' && !isCurrentSnapshot(snap, Date.now())) {
       showBuyStatusUnavailable('Waiting for live session data.');
     } else if (snap.buyStatus) {
       renderBuyStatus(snap.buyStatus);
@@ -1040,7 +1040,7 @@ import '../styles/workspace.css';
 
   document.getElementById('sim-btn')?.addEventListener('click', runSimulation);
   window.addEventListener('drover:riskchange', (e) => {
-    if (app?.dataset.liveStream === 'true') return;
+    if (app?.dataset.liveStream === 'true' || app?.dataset.replayMode === 'true') return;
     const mode = (e as CustomEvent<{ mode: RiskMode }>).detail?.mode;
     if (mode) {
       const fallbackPct = mode === 'HALTED' ? -3.6 : mode === 'DEFENSIVE' ? -2.15 : 0.6;

@@ -115,6 +115,7 @@ const apiUrl = import.meta.env.PUBLIC_API_URL || '';
             </div>
 
             <div class="qt-session-track">
+              <button id="replay-launch-btn" type="button" class="qt-replay-launch" aria-label="Replay a recorded trading session">▶ Replay session</button>
               <span id="hud-clock-node" class="qt-clock-node">Sample · 14:35 ET</span>
               <span class="qt-sse-pill" id="sse-status-pill" role="status">
                 <span id="sse-status-dot" aria-hidden="true"></span>
@@ -124,6 +125,32 @@ const apiUrl = import.meta.env.PUBLIC_API_URL || '';
           </div>
         </div>
       </header>
+
+      <div id="hud-replay-bar" class="qt-replay-bar" hidden>
+        <div class="qt-container qt-replay-inner">
+          <div class="qt-replay-meta">
+            <span class="qt-pill qt-replay-badge">RECORDED SESSION</span>
+            <span id="replay-session-date" class="qt-mono text-muted">2026-11-20</span>
+            <span id="replay-highlight" class="qt-pill qt-replay-tag"></span>
+            <span id="replay-caption" class="qt-replay-caption"></span>
+          </div>
+          <div class="qt-replay-controls">
+            <div class="qt-replay-transport" role="group" aria-label="Replay transport">
+              <button id="replay-prev" type="button" class="qt-replay-btn" aria-label="Previous milestone">‹ Prev</button>
+              <button id="replay-toggle" type="button" class="qt-replay-btn qt-replay-btn-primary" aria-label="Pause replay">Pause</button>
+              <button id="replay-next" type="button" class="qt-replay-btn" aria-label="Next milestone">Next ›</button>
+            </div>
+            <input id="replay-scrubber" class="qt-replay-scrubber" type="range" min="0" max="9" value="0" aria-label="Replay timeline milestone" />
+            <span id="replay-counter" class="qt-mono qt-replay-counter">1 / 10</span>
+            <div class="qt-seg-group qt-well qt-replay-speeds" role="group" aria-label="Replay speed">
+              <button type="button" data-replay-speed="1" class="qt-seg-btn" aria-pressed="true">1×</button>
+              <button type="button" data-replay-speed="2" class="qt-seg-btn" aria-pressed="false">2×</button>
+              <button type="button" data-replay-speed="4" class="qt-seg-btn" aria-pressed="false">4×</button>
+            </div>
+            <button id="replay-exit" type="button" class="qt-replay-exit" aria-label="Exit recorded session replay">Exit</button>
+          </div>
+        </div>
+      </div>
 
       <div id="hud-alert-bar" class="qt-alert-bar" hidden>
         <div class="qt-container qt-alert-inner">
@@ -149,8 +176,18 @@ const apiUrl = import.meta.env.PUBLIC_API_URL || '';
       import type { RegimeQuote, RiskMode } from '../data/terminalData';
       import { escapeHtml } from '../lib/htmlEscape';
       import { dispatchSnapshot, setDeferredLiveHook } from '../lib/liveBridge';
+      import {
+        createReplayController,
+        parseReplayBundle,
+        type ReplayBundle,
+        type ReplayController,
+        type ReplaySpeed,
+        type ReplayState,
+      } from '../lib/replaySession';
       import { connectOptionalSse, type SseConnectionState, type TerminalSnapshot } from '../lib/sseStatus';
       import { polylinePoints } from '../lib/svgGeometry';
+
+      const REPLAY_STORAGE_KEY = 'drover-replay-state';
 
       function updateAlertBanner(mode: RiskMode | null, isSimActive: boolean, simText: string): void {
         const bar = document.getElementById('hud-alert-bar');
@@ -234,11 +271,13 @@ const apiUrl = import.meta.env.PUBLIC_API_URL || '';
           });
         };
 
-        const applyRisk = (mode: RiskMode | null) => {
+        const applyRisk = (mode: RiskMode | null, persist = true) => {
           app.setAttribute('data-risk', mode ?? 'UNKNOWN');
-          try {
-            if (mode) sessionStorage.setItem('drover-terminal-risk', mode);
-          } catch {}
+          if (persist) {
+            try {
+              if (mode) sessionStorage.setItem('drover-terminal-risk', mode);
+            } catch {}
+          }
           document.querySelectorAll<HTMLButtonElement>('[data-risk-btn]').forEach((btn) => {
             const m = btn.dataset.riskBtn;
             const active = m === mode;
@@ -261,8 +300,66 @@ const apiUrl = import.meta.env.PUBLIC_API_URL || '';
           window.dispatchEvent(new CustomEvent('drover:riskchange', { detail: { mode } }));
         };
 
-        const lockDemoControls = (snap: TerminalSnapshot) => {
-          app.dataset.liveStream = 'true';
+        let replayController: ReplayController | null = null;
+        let replayStarting = false;
+
+        const replayLaunchBtn = document.getElementById('replay-launch-btn') as HTMLButtonElement | null;
+        const replayBar = document.getElementById('hud-replay-bar');
+        const replayDateEl = document.getElementById('replay-session-date');
+        const replayTagEl = document.getElementById('replay-highlight');
+        const replayCaptionEl = document.getElementById('replay-caption');
+        const replayPrevBtn = document.getElementById('replay-prev') as HTMLButtonElement | null;
+        const replayToggleBtn = document.getElementById('replay-toggle') as HTMLButtonElement | null;
+        const replayNextBtn = document.getElementById('replay-next') as HTMLButtonElement | null;
+        const replayScrubber = document.getElementById('replay-scrubber') as HTMLInputElement | null;
+        const replayCounterEl = document.getElementById('replay-counter');
+        const replayExitBtn = document.getElementById('replay-exit') as HTMLButtonElement | null;
+        const replaySpeedBtns = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-replay-speed]'));
+
+        const saveReplayPrefs = (index: number, speed: ReplaySpeed) => {
+          try {
+            sessionStorage.setItem(REPLAY_STORAGE_KEY, JSON.stringify({ active: true, index, speed }));
+          } catch {}
+        };
+
+        const clearReplayPrefs = () => {
+          try {
+            sessionStorage.removeItem(REPLAY_STORAGE_KEY);
+          } catch {}
+        };
+
+        const readReplayPrefs = (): { active: boolean; index: number; speed: ReplaySpeed } | null => {
+          try {
+            const raw = sessionStorage.getItem(REPLAY_STORAGE_KEY);
+            if (!raw) return null;
+            const parsed = JSON.parse(raw) as { active?: unknown; index?: unknown; speed?: unknown };
+            if (parsed.active !== true) return null;
+            const speed: ReplaySpeed = parsed.speed === 2 || parsed.speed === 4 ? parsed.speed : 1;
+            const index = typeof parsed.index === 'number' && Number.isInteger(parsed.index) && parsed.index >= 0 ? parsed.index : 0;
+            return { active: true, index, speed };
+          } catch {
+            return null;
+          }
+        };
+
+        const stopReplay = (preserveStorage = false) => {
+          replayController?.destroy();
+          replayController = null;
+          delete app.dataset.replayMode;
+          if (replayBar) replayBar.hidden = true;
+          if (!preserveStorage) clearReplayPrefs();
+        };
+
+        const lockDemoControls = (snap: TerminalSnapshot, source: 'live' | 'replay' = 'live') => {
+          if (source === 'live') {
+            app.dataset.liveStream = 'true';
+            delete app.dataset.replayMode;
+            stopReplay(false);
+            if (replayLaunchBtn) replayLaunchBtn.hidden = true;
+          } else {
+            delete app.dataset.liveStream;
+            app.dataset.replayMode = 'true';
+          }
           app.dataset.simActive = 'false';
           delete app.dataset.simBannerText;
           const simBtn = document.getElementById('sim-btn') as HTMLButtonElement | null;
@@ -270,14 +367,122 @@ const apiUrl = import.meta.env.PUBLIC_API_URL || '';
           document.querySelectorAll<HTMLButtonElement>('[data-risk-btn]').forEach((btn) => {
             btn.disabled = true;
             btn.setAttribute('aria-disabled', 'true');
-            btn.title = 'Controlled by live SSE stream';
+            btn.title = source === 'live' ? 'Controlled by live SSE stream' : 'Controlled by recorded session replay';
           });
           const clockEl = document.getElementById('hud-clock-node');
           if (clockEl) clockEl.textContent = snap.clockLabel ?? `${snap.sessionDate} · ${new Date(snap.generatedAt).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour12: false })} ET`;
           renderRegimeStrip(snap.regime);
           document.querySelectorAll<HTMLElement>('.qt-demo-controls').forEach((el) => { el.hidden = true; });
-          applyRisk(snap.mode);
+          applyRisk(snap.mode, false);
         };
+
+        const syncReplayUi = (bundle: ReplayBundle, state: ReplayState) => {
+          if (replayDateEl) replayDateEl.textContent = bundle.sessionDate;
+          if (replayTagEl) {
+            const hl = state.frame.highlight?.trim() ?? '';
+            replayTagEl.textContent = hl;
+            replayTagEl.hidden = !hl;
+          }
+          if (replayCaptionEl) replayCaptionEl.textContent = state.frame.caption;
+          if (replayScrubber) {
+            replayScrubber.max = String(Math.max(0, state.total - 1));
+            replayScrubber.value = String(state.index);
+          }
+          if (replayCounterEl) replayCounterEl.textContent = `${state.index + 1} / ${state.total}`;
+          if (replayToggleBtn) {
+            const label = state.playing ? 'Pause' : state.index >= state.total - 1 ? 'Replay' : 'Play';
+            replayToggleBtn.textContent = label;
+            replayToggleBtn.setAttribute('aria-label', state.playing ? 'Pause replay' : 'Play replay');
+          }
+          if (replayPrevBtn) replayPrevBtn.disabled = state.index <= 0;
+          if (replayNextBtn) replayNextBtn.disabled = state.index >= state.total - 1;
+          replaySpeedBtns.forEach((btn) => {
+            const active = Number(btn.dataset.replaySpeed) === state.speed;
+            btn.style.background = active ? 'var(--qt-panel)' : 'transparent';
+            btn.style.color = active ? 'var(--qt-fg)' : 'var(--qt-muted)';
+            btn.style.borderColor = active ? 'var(--qt-border-bright)' : 'transparent';
+            btn.setAttribute('aria-pressed', String(active));
+          });
+          saveReplayPrefs(state.index, state.speed);
+        };
+
+        const startReplay = async (opts: { autoPlay: boolean; index?: number; speed?: ReplaySpeed }) => {
+          if (replayStarting || app.dataset.liveStream === 'true') return;
+          replayStarting = true;
+          if (replayLaunchBtn) {
+            replayLaunchBtn.disabled = true;
+            replayLaunchBtn.textContent = 'Loading replay…';
+          }
+          try {
+            const resp = await fetch('/replay/session.json');
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+            const raw: unknown = await resp.json();
+            const bundle = parseReplayBundle(raw);
+            if (!bundle) throw new Error('Invalid replay bundle');
+            if (app.dataset.liveStream === 'true') return;
+
+            stopReplay(true);
+            app.dataset.replayMode = 'true';
+            if (replayLaunchBtn) replayLaunchBtn.hidden = true;
+            if (replayBar) replayBar.hidden = false;
+            setConnectionPill('mock', 'Recorded session', false);
+
+            replayController = createReplayController(
+              bundle,
+              (state) => {
+                syncReplayUi(bundle, state);
+                lockDemoControls(state.frame.snapshot, 'replay');
+                dispatchSnapshot(state.frame.snapshot);
+              },
+              undefined,
+              { index: opts.index ?? 0, speed: opts.speed },
+            );
+
+            if (opts.autoPlay) {
+              replayController.play();
+            } else {
+              replayController.seek(opts.index ?? 0);
+            }
+          } catch {
+            if (replayLaunchBtn) {
+              replayLaunchBtn.disabled = false;
+              replayLaunchBtn.textContent = 'Replay unavailable';
+            }
+          } finally {
+            replayStarting = false;
+          }
+        };
+
+        replayLaunchBtn?.addEventListener('click', () => {
+          void startReplay({ autoPlay: true });
+        });
+        replayPrevBtn?.addEventListener('click', () => {
+          replayController?.step(-1);
+        });
+        replayNextBtn?.addEventListener('click', () => {
+          replayController?.step(1);
+        });
+        replayToggleBtn?.addEventListener('click', () => {
+          replayController?.togglePlay();
+        });
+        replayScrubber?.addEventListener('input', () => {
+          const val = Number(replayScrubber.value);
+          if (Number.isFinite(val)) replayController?.seek(val);
+        });
+        replaySpeedBtns.forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const raw = Number(btn.dataset.replaySpeed);
+            if (raw === 1 || raw === 2 || raw === 4) {
+              replayController?.setSpeed(raw);
+            }
+          });
+        });
+        replayExitBtn?.addEventListener('click', () => {
+          stopReplay(false);
+          const nextUrl = new URL(window.location.href);
+          nextUrl.searchParams.delete('replay');
+          window.location.assign(nextUrl.toString());
+        });
 
         document.querySelectorAll<HTMLButtonElement>('[data-surface-btn]').forEach((btn) => {
           btn.addEventListener('click', () => {
@@ -315,18 +520,34 @@ const apiUrl = import.meta.env.PUBLIC_API_URL || '';
         applyRisk(rawRisk === 'DEFENSIVE' || rawRisk === 'HALTED' ? rawRisk : 'NORMAL');
 
         setDeferredLiveHook((snap) => {
-          lockDemoControls(snap);
+          lockDemoControls(snap, app.dataset.replayMode === 'true' ? 'replay' : 'live');
         });
 
         connectOptionalSse(
           app.dataset.apiUrl ?? '',
-          setConnectionPill,
+          (state, detail, currentSnapshot) => {
+            if (app.dataset.replayMode === 'true' && state !== 'live') return;
+            if (replayLaunchBtn && state === 'live') replayLaunchBtn.hidden = true;
+            setConnectionPill(state, detail, currentSnapshot);
+          },
           (snap) => {
+            if (app.dataset.replayMode === 'true') {
+              stopReplay(false);
+              if (replayLaunchBtn) replayLaunchBtn.hidden = true;
+            }
             if (!dispatchSnapshot(snap)) return false;
-            lockDemoControls(snap);
+            lockDemoControls(snap, 'live');
             return true;
           },
         );
+
+        const urlReplay = new URLSearchParams(window.location.search).get('replay') === '1';
+        const savedReplay = readReplayPrefs();
+        if (urlReplay) {
+          void startReplay({ autoPlay: true });
+        } else if (savedReplay?.active) {
+          void startReplay({ autoPlay: false, index: savedReplay.index, speed: savedReplay.speed });
+        }
       }
     </script>
   </body>
