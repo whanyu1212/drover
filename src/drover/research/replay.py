@@ -354,11 +354,18 @@ class ReplaySession(_ReplayModel):
     @field_validator("risk_config", mode="before")
     @classmethod
     def _legacy_risk_config(cls, value: object) -> object:
-        # Fixtures exported before entry pacing existed must not inherit the new pace limit.
+        # Fixtures exported before newer risk guards existed must not inherit their defaults.
         if isinstance(value, Mapping):
-            mapping = cast(Mapping[str, object], value)
-            if "max_new_entries_per_window" not in mapping:
-                return {**mapping, "max_new_entries_per_window": None}
+            mapping = dict(cast(Mapping[str, object], value))
+            for key in (
+                "max_new_entries_per_window",
+                "max_extended_day_gain_pct",
+                "max_extended_intraday_gain_pct",
+                "reentry_cooldown_minutes",
+                "min_overnight_profit_pct",
+                "min_stop_tighten_profit_pct",
+            ):
+                mapping.setdefault(key, None)
             return mapping
         return value
 

@@ -242,6 +242,9 @@ async def record_session(
             steps.append((news_at, publish_news))
         if scenario != "hold_overnight":
             steps.append((stop_at, lambda: set_price(broker, stop_at, 139.50)))
+        else:
+            # Lift above the +1.5% overnight profit cushion before the 15:45 ET gate.
+            steps.append((stop_at, lambda: set_price(broker, stop_at, 145.0)))
         steps.append((PRE_CLOSE + shift, lambda: None))
         if scenario != "hold_overnight":
             steps.append(

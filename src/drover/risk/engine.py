@@ -281,6 +281,7 @@ class RiskEngine:
                 held=held,
                 quote=quote,
                 prior=prior_plan,
+                current_weight=current_weight,
                 at=at,
                 originating_run_id=originating_run_id,
             )
@@ -329,6 +330,7 @@ class RiskEngine:
         held: Position | None,
         quote: Quote | None,
         prior: SymbolPlan | None,
+        current_weight: float,
         at: datetime,
         originating_run_id: int | None,
     ) -> PlanEvaluation:
@@ -339,7 +341,54 @@ class RiskEngine:
         if stop is None and held is not None and held.qty > 0 and prior and prior.stop_price:
             stop = prior.stop_price
             adjustments.append(f"carried forward stop_price {stop}")
-        effective = update.model_copy(update={"stop_price": stop})
+        tp = update.take_profit_price
+        if (
+            self._config.min_stop_tighten_profit_pct is not None
+            and held is not None
+            and held.qty > 0
+            and held.avg_cost > 0
+            and quote is not None
+            and quote.last_price > 0
+            and prior is not None
+        ):
+            unrealized_pct = (quote.last_price - held.avg_cost) / held.avg_cost
+            if (
+                stop is not None
+                and prior.stop_price is not None
+                and stop > prior.stop_price
+                and prior.stop_price < quote.last_price
+                and unrealized_pct < self._config.min_stop_tighten_profit_pct
+                and (quote.last_price - stop) / quote.last_price < self._config.min_stop_buffer_pct
+            ):
+                stop = prior.stop_price
+                adjustments.append(
+                    f"preserved stop_price {prior.stop_price} "
+                    f"(tightening inside {self._config.min_stop_buffer_pct * 100:.1f}% buffer "
+                    f"while uPnL < +{self._config.min_stop_tighten_profit_pct * 100:.1f}%)"
+                )
+            if (
+                tp is not None
+                and prior.take_profit_price is not None
+                and tp < prior.take_profit_price
+                and (tp - held.avg_cost) / held.avg_cost < self._config.min_stop_tighten_profit_pct
+            ):
+                tp = prior.take_profit_price
+                adjustments.append(
+                    f"preserved take_profit_price {prior.take_profit_price} "
+                    f"(lowering below +{self._config.min_stop_tighten_profit_pct * 100:.1f}% "
+                    "above cost)"
+                )
+
+        hold_overnight = self._enforce_overnight_cushion(
+            update.hold_overnight,
+            held=held,
+            quote=quote,
+            effective_weight=current_weight,
+            adjustments=adjustments,
+        )
+        effective = update.model_copy(
+            update={"stop_price": stop, "take_profit_price": tp, "hold_overnight": hold_overnight}
+        )
         saved = self._store.save_plan(
             effective,
             approved_weight=None,
@@ -400,11 +449,24 @@ class RiskEngine:
             is not None
         ):
             return _reject(pace_err)
+        if (
+            is_new_entry
+            and (cooldown_err := self._check_reentry_cooldown(update.symbol, at=at)) is not None
+        ):
+            return _reject(cooldown_err)
 
         adjustments: list[str] = []
+        requested = self._clamp_extended_weight(
+            update.target_weight,
+            quote=quote,
+            current_weight=current_weight,
+            adjustments=adjustments,
+        )
+        if requested is None:
+            return _reject("extended move cap blocks adding above current weight")
         approved_weight = self._clamp_weight(
             update.symbol,
-            requested=update.target_weight,
+            requested=requested,
             positions=positions,
             quotes=quotes,
             equity=equity,
@@ -433,7 +495,16 @@ class RiskEngine:
             max_distance_pct=self._config.max_stop_distance_pct,
             adjustments=adjustments,
         )
-        effective = update.model_copy(update={"stop_price": stop_price})
+        hold_overnight = self._enforce_overnight_cushion(
+            update.hold_overnight,
+            held=held,
+            quote=quote,
+            effective_weight=approved_weight,
+            adjustments=adjustments,
+        )
+        effective = update.model_copy(
+            update={"stop_price": stop_price, "hold_overnight": hold_overnight}
+        )
         saved = self._store.save_plan(
             effective,
             approved_weight=approved_weight,
@@ -445,6 +516,91 @@ class RiskEngine:
         return PlanEvaluation(
             verdict=PlanVerdict.APPROVED, plan=saved, adjustments=tuple(adjustments)
         )
+
+    def _clamp_extended_weight(
+        self,
+        requested: float,
+        *,
+        quote: Quote,
+        current_weight: float,
+        adjustments: list[str],
+    ) -> float | None:
+        if requested <= current_weight:
+            return requested
+        day_limit = self._config.max_extended_day_gain_pct
+        day_extended = (
+            day_limit is not None
+            and quote.prev_close > 0
+            and (quote.last_price - quote.prev_close) / quote.prev_close > day_limit
+        )
+        intraday_limit = self._config.max_extended_intraday_gain_pct
+        intraday_extended = (
+            intraday_limit is not None
+            and quote.open > 0
+            and (quote.last_price - quote.open) / quote.open > intraday_limit
+        )
+        if not (day_extended or intraday_extended):
+            return requested
+        cap = max(current_weight, self._config.extended_entry_max_weight)
+        if cap <= current_weight:
+            return None
+        if requested > cap:
+            adjustments.append(f"clamped weight {requested:.3f} -> {cap:.3f} (extended move cap)")
+            return cap
+        return requested
+
+    def _enforce_overnight_cushion(
+        self,
+        hold_overnight: bool,
+        *,
+        held: Position | None,
+        quote: Quote | None,
+        effective_weight: float,
+        adjustments: list[str],
+    ) -> bool:
+        min_profit = self._config.min_overnight_profit_pct
+        if (
+            not hold_overnight
+            or min_profit is None
+            or held is None
+            or held.qty <= 0
+            or held.avg_cost <= 0
+            or quote is None
+            or quote.last_price <= 0
+        ):
+            return hold_overnight
+        unrealized_pct = (quote.last_price - held.avg_cost) / held.avg_cost
+        if (
+            unrealized_pct < min_profit
+            and effective_weight > self._config.overnight_unprofitable_max_weight
+        ):
+            adjustments.append(
+                f"cleared hold_overnight (uPnL {unrealized_pct * 100:+.2f}% "
+                f"< {min_profit * 100:.1f}% cushion)"
+            )
+            return False
+        return True
+
+    def _check_reentry_cooldown(self, symbol: str, *, at: datetime) -> str | None:
+        cooldown = self._config.reentry_cooldown_minutes
+        if cooldown is None or cooldown <= 0:
+            return None
+        last_sell = max(
+            (
+                f.ts
+                for f in self._store.fills()
+                if f.symbol == symbol and f.side is OrderSide.SELL and f.ts <= at
+            ),
+            default=None,
+        )
+        if last_sell is None:
+            return None
+        elapsed = at - last_sell
+        required = timedelta(minutes=cooldown)
+        if elapsed < required:
+            mins = elapsed.total_seconds() / 60
+            return f"{symbol} exited {mins:.1f}m ago < {cooldown}m re-entry cooldown"
+        return None
 
     def _clamp_weight(
         self,

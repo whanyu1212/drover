@@ -994,9 +994,23 @@ async def test_legacy_v1_risk_config_ignores_entry_pace() -> None:
         {**base_payload, "risk_config": {"max_symbol_weight": 0.15}}
     )
     assert pre_pace.risk_config == LEGACY_V1_RISK_CONFIG
+    assert pre_pace.risk_config is not None
+    assert (
+        pre_pace.risk_config.max_extended_day_gain_pct,
+        pre_pace.risk_config.max_extended_intraday_gain_pct,
+        pre_pace.risk_config.reentry_cooldown_minutes,
+        pre_pace.risk_config.min_overnight_profit_pct,
+        pre_pace.risk_config.min_stop_tighten_profit_pct,
+    ) == (None, None, None, None, None)
     assert len((await run_replay(pre_pace)).plan_revisions) == 4
 
     paced = ReplaySession.model_validate(
         {**base_payload, "risk_config": DEFAULT_RISK_CONFIG.model_dump()}
     )
     assert len((await run_replay(paced)).plan_revisions) == 3
+
+    small_cap_legacy = ReplaySession.model_validate(
+        {**base_payload, "risk_config": {"max_symbol_weight": 0.02}}
+    )
+    assert small_cap_legacy.risk_config is not None
+    assert small_cap_legacy.risk_config.max_symbol_weight == 0.02

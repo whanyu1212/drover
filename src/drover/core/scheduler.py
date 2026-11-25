@@ -790,7 +790,11 @@ class ThreeLaneScheduler:
             consumed_trigger_ids=consumed_ids,
         )
         self._last_symbol_eval[symbol] = eval_at
-        if applied_count > 0:
+        updated = applied_count > 0
+        if _is_pre_close_window(eval_at):
+            flattened = await self.enforce_overnight_gate(at=self._clock())
+            updated = updated or bool(flattened)
+        if updated:
             await self.converge_if_market_open()
         return True
 

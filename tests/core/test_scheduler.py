@@ -977,10 +977,11 @@ async def test_closed_loop_walkthrough_entry_fill_keep_stop_exit(tmp_path: Path)
     [buy_order] = store.orders(open_only=True)
     assert buy_order.side is OrderSide.BUY and buy_order.qty == 843
 
-    # 2. Broker fills buy order -> next step emits FILL trigger -> agent submits KEEP stop=140.0
-    #    and bypasses routine 45s cooldown!
+    # 2. Broker fills buy order and price lifts +1.6% -> next step emits FILL trigger ->
+    #    agent submits KEEP stop=140.0, hold_overnight=True and bypasses routine 45s cooldown!
     clock.now += timedelta(seconds=5)
     broker.fill(buy_order.order_id, 843, 142.20)
+    broker.set_quote(_quote("US.NVDA", 144.50, clock.now))
     await core.step()
 
     plan_after_fill = store.plan("US.NVDA")
@@ -1114,9 +1115,9 @@ async def test_pre_close_overnight_gate_session_close_and_preopen_gating(tmp_pat
     assert screen_phases == ["pre_open", "post_open"]
 
     # 3. 15:46 ET pre-close PORTFOLIO_REVIEW + overnight gate:
-    #    NVDA stays KEEP (hold_overnight=True + stop 135), AAPL gets forced EXIT + SELL order!
+    #    NVDA (+1.8% cushion) stays KEEP (hold_overnight=True + stop 135), AAPL gets forced EXIT!
     clock.now = datetime(2026, 11, 16, 20, 46, tzinfo=UTC)
-    broker.set_quote(_quote("US.NVDA", 141.0, clock.now))
+    broker.set_quote(_quote("US.NVDA", 142.5, clock.now))
     broker.set_quote(_quote("US.AAPL", 200.0, clock.now))
     await core.step()
 
@@ -4920,4 +4921,50 @@ async def test_regular_post_open_unrestricted_on_stale_watchlist_then_capped_whe
     second_syms = {w.symbol for w in store.watchlist()}
     assert len(second_syms & first_syms) == 3
     assert len(second_syms - first_syms) == 1
+    store.close()
+
+
+async def test_lane2_pre_close_cleared_overnight_flattens_before_converging(
+    tmp_path: Path,
+) -> None:
+    """When RiskEngine clears hold_overnight in pre-close, Lane 2 exits instead of buying."""
+    clock = Clock(datetime(2026, 11, 16, 20, 46, tzinfo=UTC))  # 15:46 ET
+
+    async def runner(role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]) -> AgentRun:
+        if "=== US.NVDA ===" in prompt:
+            await _submit(
+                tools,
+                {
+                    "symbol": "US.NVDA",
+                    "stance": "TARGET",
+                    "target_weight": 0.10,
+                    "urgency": "IMMEDIATE",
+                    "stop_price": 135.0,
+                    "hold_overnight": True,
+                    "confidence": 0.85,
+                    "thesis": "Add into close.",
+                    "invalidation": "Below 135.",
+                    "reason": "Add to position during pre-close.",
+                },
+            )
+        return AgentRun(num_turns=1, credits=0.04, duration_s=0.4)
+
+    broker, store, core = _make_core(tmp_path, clock, runner, watchlist=("US.NVDA",))
+    b1 = await broker.place_limit_order(
+        OrderRequest(symbol="US.NVDA", side=OrderSide.BUY, qty=100, limit_price=140.0, ref="s1")
+    )
+    broker.fill(b1, 100, 140.0)
+    broker.set_quote(_quote("US.NVDA", 141.0, clock.now))  # +0.71% < +1.5% cushion
+    await core.startup()
+    # Mark pre-close review done so the step runs the queued Lane 2 trigger directly.
+    store.record_session_event("portfolio_review_open", clock.now)
+    store.record_session_event("portfolio_review_pre_close", clock.now)
+    store.add_trigger(PendingTrigger(type=TriggerType.PRICE_BREAK, symbol="US.NVDA", ts=clock.now))
+
+    await core.step()
+
+    plan = store.plan("US.NVDA")
+    assert plan is not None and plan.stance is PlanStance.EXIT
+    open_orders = store.orders(open_only=True)
+    assert [(o.symbol, o.side, o.qty) for o in open_orders] == [("US.NVDA", OrderSide.SELL, 100)]
     store.close()

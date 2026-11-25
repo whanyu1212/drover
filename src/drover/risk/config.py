@@ -25,6 +25,14 @@ class RiskConfig(BaseModel):
     max_orders_per_day: int = Field(default=90, gt=0)
     max_new_entries_per_window: int | None = Field(default=3, gt=0)
     entry_pace_window_minutes: int = Field(default=15, gt=0)
+    max_extended_day_gain_pct: float | None = Field(default=0.12, gt=0.0, lt=5.0)
+    max_extended_intraday_gain_pct: float | None = Field(default=0.08, gt=0.0, lt=5.0)
+    extended_entry_max_weight: float = Field(default=0.03, gt=0.0, le=1.0)
+    reentry_cooldown_minutes: int | None = Field(default=45, ge=0)
+    min_overnight_profit_pct: float | None = Field(default=0.015, ge=-1.0, lt=1.0)
+    overnight_unprofitable_max_weight: float = Field(default=0.0, ge=0.0, le=1.0)
+    min_stop_tighten_profit_pct: float | None = Field(default=0.02, ge=0.0, lt=1.0)
+    min_stop_buffer_pct: float = Field(default=0.015, gt=0.0, lt=0.2)
     # Slices of the order caps that only risk reductions may use, so entries can never spend
     # the room exits need; entries keep 5/min and 60/day. Moomoo allows 15 placements per 30s
     # per account, well above these.
@@ -65,6 +73,16 @@ class RiskConfig(BaseModel):
             and self.reserved_review_credits >= self.max_daily_credits
         ):
             raise ValueError("reserved_review_credits must be smaller than max_daily_credits")
+        if (
+            self.max_extended_day_gain_pct is not None
+            or self.max_extended_intraday_gain_pct is not None
+        ) and self.extended_entry_max_weight > self.max_symbol_weight:
+            raise ValueError("extended_entry_max_weight cannot exceed max_symbol_weight")
+        if (
+            self.min_overnight_profit_pct is not None
+            and self.overnight_unprofitable_max_weight > self.max_symbol_weight
+        ):
+            raise ValueError("overnight_unprofitable_max_weight cannot exceed max_symbol_weight")
         return self
 
     def config_hash(self) -> str:
@@ -80,5 +98,12 @@ class RiskConfig(BaseModel):
 
 
 DEFAULT_RISK_CONFIG = RiskConfig()
-# Pre-entry-pace defaults preserved for v1 replay fixtures recorded before pacing existed.
-LEGACY_V1_RISK_CONFIG = RiskConfig(max_new_entries_per_window=None)
+# Pre-entry-pace and pre-guardrail defaults preserved for v1 replay fixtures.
+LEGACY_V1_RISK_CONFIG = RiskConfig(
+    max_new_entries_per_window=None,
+    max_extended_day_gain_pct=None,
+    max_extended_intraday_gain_pct=None,
+    reentry_cooldown_minutes=None,
+    min_overnight_profit_pct=None,
+    min_stop_tighten_profit_pct=None,
+)
