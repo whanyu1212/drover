@@ -21,6 +21,12 @@ const apiUrl = import.meta.env.PUBLIC_API_URL || '';
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
     <meta name="generator" content={Astro.generator} />
     {redirectUrl && <meta http-equiv="refresh" content={`0;url=${redirectUrl}`} />}
     <title>{title} · Drover</title>
@@ -250,6 +256,7 @@ const apiUrl = import.meta.env.PUBLIC_API_URL || '';
         const sseDot = document.getElementById('sse-status-dot');
         if (sseText) sseText.textContent = detail;
         if (!sseDot) return;
+        sseDot.dataset.live = state === 'live' ? 'true' : 'false';
         if (state === 'live') sseDot.style.background = 'var(--qt-emerald)';
         else if (state === 'connecting' || state === 'fallback') sseDot.style.background = 'var(--qt-amber)';
         else sseDot.style.background = 'var(--qt-cyan)';

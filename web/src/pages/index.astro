@@ -34,11 +34,12 @@ import '../styles/workspace.css';
       </div>
     </section>
 
+    <div class="ws-telemetry-rail">
     <section class="ws-lanes" aria-label="Three-lane architecture status">
       <div class="qt-panel qt-lane-card">
         <div style="min-width: 0;">
           <div style="display: flex; align-items: center; gap: 8px;">
-            <span id="l0-led" class="qt-led" style="width: 8px; height: 8px; border-radius: 50%; background: var(--qt-emerald); flex-shrink: 0;"></span>
+            <span id="l0-led" class="qt-led" data-tone="emerald" style="width: 8px; height: 8px; border-radius: 50%; background: var(--qt-emerald); flex-shrink: 0;"></span>
             <span class="qt-mono text-fg" style="font-weight: 700;">L0 · Fast reflexes</span>
           </div>
           <div id="l0-sub" class="qt-mono text-muted ws-lane-sub">4 stops armed · 1 converging order</div>
@@ -49,7 +50,7 @@ import '../styles/workspace.css';
       <div class="qt-panel qt-lane-card">
         <div style="min-width: 0;">
           <div style="display: flex; align-items: center; gap: 8px;">
-            <span id="l1-led" style="width: 8px; height: 8px; border-radius: 50%; background: var(--qt-cyan); flex-shrink: 0;"></span>
+            <span id="l1-led" class="qt-led" data-tone="cyan" style="width: 8px; height: 8px; border-radius: 50%; background: var(--qt-cyan); flex-shrink: 0;"></span>
             <span class="qt-mono text-fg" style="font-weight: 700;">L1 · Portfolio &amp; screen</span>
           </div>
           <div id="l1-sub" class="qt-mono text-muted ws-lane-sub">08:45 &amp; 10:05 SCREEN OK · 6 active</div>
@@ -60,7 +61,7 @@ import '../styles/workspace.css';
       <div id="l2-status-card" class="qt-panel qt-lane-card">
         <div style="min-width: 0;">
           <div style="display: flex; align-items: center; gap: 8px;">
-            <span id="l2-led" style="width: 8px; height: 8px; border-radius: 50%; background: var(--qt-muted); flex-shrink: 0;"></span>
+            <span id="l2-led" class="qt-led" data-tone="muted" style="width: 8px; height: 8px; border-radius: 50%; background: var(--qt-muted); flex-shrink: 0;"></span>
             <span class="qt-mono text-fg" style="font-weight: 700;">L2 · Symbol mailbox</span>
           </div>
           <div id="l2-sub" class="qt-mono text-muted ws-lane-sub">0 pending · 2 cooldown · last: AMZN</div>
@@ -111,6 +112,7 @@ import '../styles/workspace.css';
         <ul id="buy-status-symbols"></ul>
       </details>
     </section>
+    </div>
 
     <div class="ws-main-grid">
       <section class="qt-panel ws-chart" aria-label="Portfolio performance">
@@ -133,20 +135,32 @@ import '../styles/workspace.css';
         <svg id="qt-svg" viewBox="0 0 760 290" style="width: 100%; height: auto; display: block; overflow: visible;" role="img" aria-label="Dual-curve equity and gross exposure chart">
           <defs>
             <linearGradient id="qt-amber-grad" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stop-color="var(--qt-accent)" stop-opacity="0.13"></stop>
+              <stop offset="0%" stop-color="var(--qt-accent)" stop-opacity="0.22"></stop>
               <stop offset="100%" stop-color="var(--qt-accent)" stop-opacity="0.01"></stop>
             </linearGradient>
+            <pattern id="qt-plot-dots" width="16" height="16" patternUnits="userSpaceOnUse">
+              <circle cx="1.5" cy="1.5" r="0.9" fill="var(--qt-plot-dot)"></circle>
+            </pattern>
+            <pattern id="qt-exp-hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+              <line x1="0" y1="0" x2="0" y2="6" stroke="var(--qt-hatch-stroke)" stroke-width="1.5"></line>
+            </pattern>
           </defs>
-          <rect x="56" y="10" width="690" height="176" fill="transparent" stroke="var(--qt-border)" stroke-width="1" rx="4"></rect>
+          <rect x="56" y="10" width="690" height="176" fill="var(--qt-plot-well)" stroke="var(--qt-border)" stroke-width="1" rx="4"></rect>
+          <rect x="56" y="10" width="690" height="176" fill="url(#qt-plot-dots)" rx="4" style="pointer-events: none;"></rect>
           <g id="qt-eq-grid"></g>
           <path id="qt-eq-area" fill="url(#qt-amber-grad)"></path>
           <path id="qt-spy-line" fill="none" stroke="var(--qt-muted)" stroke-width="1.8" stroke-dasharray="5 4" opacity="0.9"></path>
           <path id="qt-eq-line" fill="none" stroke="var(--qt-accent)" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"></path>
           <g id="qt-eq-markers"></g>
+          <g id="qt-eq-tip" visibility="hidden" style="pointer-events: none;">
+            <circle id="qt-eq-tip-ring" cx="0" cy="0" r="6.5" fill="none" stroke="var(--qt-accent)" stroke-width="1.5" opacity="0.55"></circle>
+            <circle id="qt-eq-tip-dot" cx="0" cy="0" r="4" fill="var(--qt-accent)" stroke="var(--qt-panel)" stroke-width="1.8"></circle>
+          </g>
           <text x="56" y="206" fill="var(--qt-muted)" font-size="12" class="qt-mono">GROSS EXPOSURE %</text>
           <rect x="56" y="213" width="690" height="50" fill="var(--qt-well)" stroke="var(--qt-border)" stroke-width="1" rx="3"></rect>
           <g id="qt-exp-grid"></g>
-          <path id="qt-exp-area" fill="var(--qt-muted)" opacity="0.22"></path>
+          <path id="qt-exp-area" fill="var(--qt-muted)" opacity="0.16"></path>
+          <path id="qt-exp-hatch-area" fill="url(#qt-exp-hatch)" opacity="0.85"></path>
           <path id="qt-exp-line" fill="none" stroke="var(--qt-muted)" stroke-width="1.8"></path>
           <g id="qt-xaxis"></g>
           <g id="qt-hover" style="pointer-events: none;" opacity="0">
@@ -339,7 +353,10 @@ import '../styles/workspace.css';
     else if (upper === 'STALE') tone = 'amber';
     else if (upper === 'UNKNOWN' || upper === 'UNAVAILABLE' || upper === 'IDLE') tone = 'muted';
 
-    if (led) led.style.background = `var(--qt-${tone})`;
+    if (led) {
+      led.style.background = `var(--qt-${tone})`;
+      led.dataset.tone = tone;
+    }
     if (pill) {
       pill.textContent = badge;
       pill.style.background = tone === 'muted' ? 'var(--qt-well)' : `var(--qt-${tone}-soft)`;
@@ -349,7 +366,10 @@ import '../styles/workspace.css';
 
   function resetLane2CardStyles(pillText: string, subText: string): void {
     const l2Card = document.getElementById('l2-status-card');
-    if (l2Card) l2Card.style.borderColor = 'var(--qt-border)';
+    if (l2Card) {
+      l2Card.style.borderColor = '';
+      l2Card.style.boxShadow = '';
+    }
     styleLaneIndicator('l2-led', 'l2-pill', pillText, 'emerald');
     setText('l2-sub', subText);
   }
@@ -734,8 +754,11 @@ import '../styles/workspace.css';
         const l2Card = document.getElementById('l2-status-card');
         const l2Led = document.getElementById('l2-led');
         const l2Pill = document.getElementById('l2-pill');
-        if (l2Card) l2Card.style.borderColor = 'var(--qt-amber)';
-        if (l2Led) l2Led.style.background = 'var(--qt-amber)';
+        if (l2Card) l2Card.style.boxShadow = 'inset 0 2px 0 var(--qt-amber)';
+        if (l2Led) {
+          l2Led.style.background = 'var(--qt-amber)';
+          l2Led.dataset.tone = 'amber';
+        }
         if (l2Pill) {
           l2Pill.textContent = 'COALESCING';
           l2Pill.style.background = 'var(--qt-amber-soft)';
@@ -794,7 +817,10 @@ import '../styles/workspace.css';
 
         const l2Led = document.getElementById('l2-led');
         const l2Pill = document.getElementById('l2-pill');
-        if (l2Led) l2Led.style.background = 'var(--qt-emerald)';
+        if (l2Led) {
+          l2Led.style.background = 'var(--qt-emerald)';
+          l2Led.dataset.tone = 'emerald';
+        }
         if (l2Pill) {
           l2Pill.textContent = 'COOLDOWN';
           l2Pill.style.background = 'var(--qt-emerald-soft)';
@@ -938,7 +964,10 @@ import '../styles/workspace.css';
           l2Pill.style.background = 'var(--qt-amber-soft)';
           l2Pill.style.color = 'var(--qt-amber)';
         }
-        if (l2Led) l2Led.style.background = 'var(--qt-amber)';
+        if (l2Led) {
+          l2Led.style.background = 'var(--qt-amber)';
+          l2Led.dataset.tone = 'amber';
+        }
       }
     } else {
       const heldPlans = snap.plans.filter((p) => p.qty > 0);
