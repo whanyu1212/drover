@@ -369,6 +369,17 @@ class ReplaySession(_ReplayModel):
             return mapping
         return value
 
+    @field_validator("trigger_config", mode="before")
+    @classmethod
+    def _legacy_trigger_config(cls, value: object) -> object:
+        # Fixtures exported before flat-symbol trigger gating existed must keep legacy defaults.
+        if isinstance(value, Mapping):
+            mapping = dict(cast(Mapping[str, object], value))
+            mapping.setdefault("flat_bar_close_cooldown_s", 0.0)
+            mapping.setdefault("flat_news_cooldown_s", 0.0)
+            return mapping
+        return value
+
     @field_serializer("risk_config")
     def _whole_risk_config(self, config: RiskConfig | None) -> dict[str, object] | None:
         # Written in full even when defaults are excluded, so a later change to a

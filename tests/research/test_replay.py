@@ -1014,3 +1014,10 @@ async def test_legacy_v1_risk_config_ignores_entry_pace() -> None:
     )
     assert small_cap_legacy.risk_config is not None
     assert small_cap_legacy.risk_config.max_symbol_weight == 0.02
+
+    legacy_trigger = ReplaySession.model_validate(
+        {**base_payload, "trigger_config": {"cooldown_s": 45.0}}
+    )
+    assert legacy_trigger.trigger_config is not None
+    assert legacy_trigger.trigger_config.flat_bar_close_cooldown_s == 0.0
+    assert legacy_trigger.trigger_config.flat_news_cooldown_s == 0.0

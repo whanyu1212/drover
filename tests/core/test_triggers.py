@@ -8,16 +8,21 @@ from drover.broker.fake import FakeBroker
 from drover.core.models import (
     Bar,
     BarInterval,
+    CashBalance,
     NewsDigestItem,
+    Order,
+    OrderSide,
+    OrderStatus,
     PlanStance,
     PlanUpdate,
+    Position,
     Quote,
     TriggerType,
     Urgency,
     WatchlistEntry,
 )
 from drover.core.store import StateStore
-from drover.core.triggers import TriggerConfig, TriggerDetector
+from drover.core.triggers import LEGACY_V1_TRIGGER_CONFIG, TriggerConfig, TriggerDetector
 
 T0 = datetime(2026, 11, 16, 15, 0, tzinfo=UTC)
 
@@ -228,10 +233,10 @@ async def test_price_break_cooldown_preserves_level_until_ready_and_skips_regime
     assert second[0].details["level"] == 143.0
 
 
-async def test_vol_spike_and_bar_close_deadband(
-    env: tuple[FakeBroker, StateStore, TriggerDetector],
-) -> None:
-    _, store, detector = env
+async def test_vol_spike_and_bar_close_deadband(tmp_path: Path) -> None:
+    broker = FakeBroker()
+    store = StateStore(tmp_path / "drover.db")
+    detector = TriggerDetector(store, broker, TriggerConfig(flat_bar_close_cooldown_s=0.0))
     # Baseline of 5 bars; wide-range doji tests range spike & wick deadband.
     history = [_bar("US.NVDA", T0 - timedelta(minutes=15 * (5 - i))) for i in range(5)]
     quiet = _bar(
@@ -325,7 +330,9 @@ async def test_news_primes_then_emits_once_per_batch_and_survives_errors(
 
     broker = FlakyNewsBroker()
     store = StateStore(tmp_path / "news.db")
-    detector = TriggerDetector(store, broker, TriggerConfig(news_poll_every_s=180.0))
+    detector = TriggerDetector(
+        store, broker, TriggerConfig(news_poll_every_s=180.0, flat_news_cooldown_s=0.0)
+    )
     old_item = NewsDigestItem(title="Old item", source="Wire", published_at=T0 - timedelta(hours=2))
     broker.set_news("US.NVDA", [old_item])
 
@@ -511,3 +518,129 @@ async def test_keep_plan_preserves_disarmed_levels(
     readded = await detector.on_quotes([_quote("US.NVDA", 141.9, t4)], tradable, at=t4)
     assert len(readded) == 1
     assert readded[0].details == {"level": 142.0, "direction": "down", "price": 141.9}
+
+
+async def test_flat_bar_close_cooldown_gates_flat_not_active(tmp_path: Path) -> None:
+    broker = FakeBroker()
+    store = StateStore(tmp_path / "bar_cooldown.db")
+    detector = TriggerDetector(store, broker)
+
+    history = [_bar("US.NVDA", T0 - timedelta(minutes=15 * (5 - i))) for i in range(5)]
+    b1 = _bar("US.NVDA", T0 + timedelta(minutes=15), open_p=100.0, close=101.0, volume=10_000)
+    # 15m later: non-quiet AND 3x volume spike; flat BAR_CLOSE must be suppressed, VOL_SPIKE kept.
+    b2 = _bar("US.NVDA", T0 + timedelta(minutes=30), open_p=101.0, close=102.0, volume=30_000)
+    # 30m after b1: flat BAR_CLOSE cooldown (1800s) elapsed -> BAR_CLOSE fires again.
+    b3 = _bar("US.NVDA", T0 + timedelta(minutes=45), open_p=102.0, close=103.0, volume=10_000)
+    store.upsert_bars([*history, b1, b2, b3], now=b3.end)
+
+    t1 = await detector.on_closed_bars([b1], ("US.NVDA",), at=b1.end + timedelta(seconds=8))
+    assert [t.type for t in t1] == [TriggerType.BAR_CLOSE]
+
+    t2 = await detector.on_closed_bars([b2], ("US.NVDA",), at=b2.end + timedelta(seconds=5))
+    assert [t.type for t in t2] == [TriggerType.VOL_SPIKE]
+
+    # Even though tick time is 1797s (< 1800s) after t1, bar.end is 1800s after b1.end.
+    t3 = await detector.on_closed_bars([b3], ("US.NVDA",), at=b3.end + timedelta(seconds=5))
+    assert [t.type for t in t3] == [TriggerType.BAR_CLOSE]
+
+    # Active symbols (held, open order, or active TARGET plan) emit consecutive 15m BAR_CLOSE.
+    cash = CashBalance(cash=900_000, buying_power=1_800_000, total_assets=1_000_000, market_value=0)
+    store.publish_account(
+        [],
+        [Position(symbol="US.HELD", qty=10, avg_cost=100.0, market_value=1_000.0)],
+        cash,
+        at=T0,
+    )
+    store.apply_orders(
+        [
+            Order(
+                order_id="o1",
+                symbol="US.OPEN",
+                side=OrderSide.BUY,
+                qty=10,
+                limit_price=100.0,
+                status=OrderStatus.SUBMITTED,
+                status_code=1,
+                filled_qty=0,
+                avg_fill_price=None,
+                ref="plan-o1:1",
+                created_at=T0,
+                updated_at=T0,
+            )
+        ],
+        synced_at=T0,
+    )
+    store.save_plan(
+        PlanUpdate(
+            symbol="US.PLAN",
+            stance=PlanStance.TARGET,
+            target_weight=0.05,
+            stop_price=95.0,
+            confidence=0.8,
+            thesis="Pending entry.",
+            invalidation="Below 95.",
+            reason="Active target.",
+        ),
+        approved_weight=0.05,
+        updated_at=T0,
+    )
+    for sym in ("US.HELD", "US.OPEN", "US.PLAN"):
+        a1 = _bar(sym, T0 + timedelta(minutes=15), open_p=100.0, close=101.0)
+        a2 = _bar(sym, T0 + timedelta(minutes=30), open_p=101.0, close=102.0)
+        store.upsert_bars([a1, a2], now=a2.end)
+        assert [t.type for t in await detector.on_closed_bars([a1], (sym,), at=a1.end)] == [
+            TriggerType.BAR_CLOSE
+        ]
+        assert [t.type for t in await detector.on_closed_bars([a2], (sym,), at=a2.end)] == [
+            TriggerType.BAR_CLOSE
+        ]
+
+
+async def test_flat_news_cooldown_rate_limits_flat_not_held(tmp_path: Path) -> None:
+    broker = FakeBroker()
+    store = StateStore(tmp_path / "news_cooldown.db")
+    detector = TriggerDetector(store, broker)
+    cash = CashBalance(cash=900_000, buying_power=1_800_000, total_assets=1_000_000, market_value=0)
+    store.publish_account(
+        [],
+        [Position(symbol="US.AAPL", qty=10, avg_cost=200.0, market_value=2_000.0)],
+        cash,
+        at=T0,
+    )
+
+    broker.set_news("US.NVDA", [NewsDigestItem(title="Old NVDA", source="Wire", published_at=T0)])
+    broker.set_news("US.AAPL", [NewsDigestItem(title="Old AAPL", source="Wire", published_at=T0)])
+    await detector.prime_news(("US.NVDA", "US.AAPL"), at=T0)
+
+    # At +3m: both emit first unseen news.
+    t1 = T0 + timedelta(minutes=3)
+    broker.set_news("US.NVDA", [NewsDigestItem(title="NVDA #1", source="Wire", published_at=t1)])
+    broker.set_news("US.AAPL", [NewsDigestItem(title="AAPL #1", source="Wire", published_at=t1)])
+    first = await detector.poll_news(("US.NVDA", "US.AAPL"), at=t1)
+    assert [(t.symbol, t.details["headline"]) for t in first] == [
+        ("US.AAPL", "AAPL #1"),
+        ("US.NVDA", "NVDA #1"),
+    ]
+
+    # At +6m (within 20m cooldown): flat US.NVDA is suppressed, held US.AAPL emits immediately.
+    t2 = T0 + timedelta(minutes=6)
+    broker.set_news("US.NVDA", [NewsDigestItem(title="NVDA #2", source="Wire", published_at=t2)])
+    broker.set_news("US.AAPL", [NewsDigestItem(title="AAPL #2", source="Wire", published_at=t2)])
+    second = await detector.poll_news(("US.NVDA", "US.AAPL"), at=t2)
+    assert [(t.symbol, t.details["headline"]) for t in second] == [("US.AAPL", "AAPL #2")]
+
+    # At +23m (20m after t1): suppressed "NVDA #2" was already marked seen so it does not replay.
+    t3 = T0 + timedelta(minutes=23)
+    after_no_new = await detector.poll_news(("US.NVDA",), at=t3)
+    assert after_no_new == []
+
+    # A brand new headline after cooldown expires emits normally.
+    t4 = T0 + timedelta(minutes=26)
+    broker.set_news("US.NVDA", [NewsDigestItem(title="NVDA #3", source="Wire", published_at=t4)])
+    after_new = await detector.poll_news(("US.NVDA",), at=t4)
+    assert [(t.symbol, t.details["headline"]) for t in after_new] == [("US.NVDA", "NVDA #3")]
+
+
+def test_legacy_v1_trigger_config_disables_flat_cooldowns() -> None:
+    assert LEGACY_V1_TRIGGER_CONFIG.flat_bar_close_cooldown_s == 0.0
+    assert LEGACY_V1_TRIGGER_CONFIG.flat_news_cooldown_s == 0.0
