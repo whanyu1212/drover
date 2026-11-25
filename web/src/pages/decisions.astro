@@ -91,6 +91,7 @@ const initialHtml = renderLedgerHtml(initialVisible, {
     filterExecutions,
     pickDefaultExpandedId,
     renderExecutionCards,
+    syncLedgerCache,
     type ExecutionFilter,
   } from '../lib/executionList';
   import { registerSnapshotConsumer } from '../lib/liveBridge';
@@ -270,6 +271,11 @@ const initialHtml = renderLedgerHtml(initialVisible, {
       mcpBtn.setAttribute('aria-expanded', String(nextOpen));
       const count = drawer.querySelectorAll('.qt-mcp-row').length;
       mcpBtn.textContent = nextOpen ? `HIDE MCP TRACE (${count}) ▴` : `MCP TRACE (${count}) ▾`;
+      syncLedgerCache(
+        listEl,
+        filterExecutions(records, { filter: activeFilter, symbol: activeSymbol, hideNoop }),
+        { expandedIds, expandedMcpIds },
+      );
       return;
     }
 
@@ -288,6 +294,11 @@ const initialHtml = renderLedgerHtml(initialVisible, {
     if (row) row.dataset.open = String(nextOpen);
     const chevron = rowBtn.querySelector('.qt-ledger-chevron');
     if (chevron) chevron.textContent = nextOpen ? '▾' : '▸';
+    syncLedgerCache(
+      listEl,
+      filterExecutions(records, { filter: activeFilter, symbol: activeSymbol, hideNoop }),
+      { expandedIds, expandedMcpIds },
+    );
   });
 
   updateSymbolOptions(true);

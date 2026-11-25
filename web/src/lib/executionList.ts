@@ -239,6 +239,35 @@ export function renderLedgerHtml(
 
 const LAST_HTML = new WeakMap<HTMLElement, string>();
 
+/** Synchronize the render cache after a local DOM toggle so unchanged SSE ticks skip rewrites. */
+export function syncLedgerCache(
+  container: HTMLElement,
+  records: readonly ExecutionRecord[],
+  options: RenderLedgerOptions,
+): void {
+  LAST_HTML.set(container, renderLedgerHtml(records, options));
+}
+
+function captureFocusedToggle(container: HTMLElement): { attr: 'rowToggle' | 'mcpToggle'; id: string } | null {
+  const active = container.ownerDocument?.activeElement as HTMLElement | null;
+  if (!active || !container.contains(active)) return null;
+  if (active.dataset.rowToggle) return { attr: 'rowToggle', id: active.dataset.rowToggle };
+  if (active.dataset.mcpToggle) return { attr: 'mcpToggle', id: active.dataset.mcpToggle };
+  return null;
+}
+
+function restoreFocusedToggle(
+  container: HTMLElement,
+  target: { attr: 'rowToggle' | 'mcpToggle'; id: string } | null,
+): void {
+  if (!target) return;
+  const selector = target.attr === 'rowToggle' ? '[data-row-toggle]' : '[data-mcp-toggle]';
+  const match = Array.from(container.querySelectorAll<HTMLButtonElement>(selector)).find(
+    (btn) => btn.dataset[target.attr] === target.id,
+  );
+  match?.focus({ preventScroll: true });
+}
+
 /** Render escaped ledger rows into the list container when content changes, preserving focus/state. */
 export function renderExecutionCards(
   container: HTMLElement,
@@ -263,6 +292,8 @@ export function renderExecutionCards(
   if (LAST_HTML.get(container) === nextHtml && container.children.length === records.length) {
     return;
   }
+  const focused = captureFocusedToggle(container);
   LAST_HTML.set(container, nextHtml);
   container.innerHTML = nextHtml;
+  restoreFocusedToggle(container, focused);
 }

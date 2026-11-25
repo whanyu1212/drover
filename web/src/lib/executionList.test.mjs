@@ -5,7 +5,9 @@ import {
   extractSymbols,
   filterExecutions,
   pickDefaultExpandedId,
+  renderExecutionCards,
   renderLedgerHtml,
+  syncLedgerCache,
 } from './executionList.ts';
 
 function rec(overrides = {}) {
@@ -120,4 +122,49 @@ test('renderLedgerHtml escapes untrusted strings and marks expanded row and plan
   assert.ok(html.includes('aria-expanded="true"'));
   assert.ok(html.includes('18.0% req → 15.0% approved'));
   assert.ok(html.includes('clamped &lt;18%&gt;'));
+});
+
+test('syncLedgerCache skips innerHTML rewrite and renderExecutionCards restores toggle focus on update', () => {
+  const rowBtn = {
+    dataset: { rowToggle: 'r1' },
+    focused: null,
+    focus(opts) {
+      this.focused = opts;
+    },
+  };
+  let htmlWrites = 0;
+  let storedHtml = '';
+  const fakeContainer = {
+    children: [{ id: 'r1' }],
+    ownerDocument: { activeElement: rowBtn },
+    contains(el) {
+      return el === rowBtn;
+    },
+    querySelectorAll(selector) {
+      return selector === '[data-row-toggle]' ? [rowBtn] : [];
+    },
+    get innerHTML() {
+      return storedHtml;
+    },
+    set innerHTML(val) {
+      htmlWrites += 1;
+      storedHtml = val;
+    },
+  };
+
+  const records = [rec({ id: 'r1' })];
+  const opts = { expandedIds: new Set(['r1']), expandedMcpIds: new Set() };
+  renderExecutionCards(fakeContainer, records, opts);
+  assert.equal(htmlWrites, 1);
+
+  // Simulate local toggle followed by syncLedgerCache: next SSE render must not rewrite innerHTML.
+  opts.expandedIds.delete('r1');
+  syncLedgerCache(fakeContainer, records, opts);
+  renderExecutionCards(fakeContainer, records, opts);
+  assert.equal(htmlWrites, 1);
+
+  // When data genuinely changes, innerHTML updates and focus returns to matching toggle button.
+  renderExecutionCards(fakeContainer, [rec({ id: 'r1', headline: 'Updated fill' })], opts);
+  assert.equal(htmlWrites, 2);
+  assert.deepEqual(rowBtn.focused, { preventScroll: true });
 });
