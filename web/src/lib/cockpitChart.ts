@@ -105,6 +105,19 @@ function updateChartPaths(pts: readonly ProjectedPoint[], xTicks: ChartSeries['x
   setAttr('qt-spy-line', 'd', spyPath);
   setAttr('qt-exp-line', 'd', expPath);
   setAttr('qt-exp-area', 'd', expArea);
+  setAttr('qt-exp-hatch-area', 'd', expArea);
+  const lastPt = pts[pts.length - 1];
+  if (lastPt) {
+    const xStr = lastPt.x.toFixed(1);
+    const yStr = lastPt.yEq.toFixed(1);
+    setAttr('qt-eq-tip-ring', 'cx', xStr);
+    setAttr('qt-eq-tip-ring', 'cy', yStr);
+    setAttr('qt-eq-tip-dot', 'cx', xStr);
+    setAttr('qt-eq-tip-dot', 'cy', yStr);
+    setAttr('qt-eq-tip', 'visibility', 'visible');
+  } else {
+    setAttr('qt-eq-tip', 'visibility', 'hidden');
+  }
   renderFillMarkers(pts);
   renderXAxisTicks(pts, xTicks);
 }
@@ -163,7 +176,8 @@ export function mountEquityChart(): EquityChartHandle {
     if (benchmarkText) benchmarkText.textContent = cfg && cfg.benchmarkAvailable !== false ? 'SPY · normalized' : 'Benchmark unavailable';
     if (!cfg || cfg.points.length === 0) {
       projected = [];
-      for (const id of ['qt-eq-line', 'qt-eq-area', 'qt-spy-line', 'qt-exp-line', 'qt-exp-area']) setAttr(id, 'd', '');
+      for (const id of ['qt-eq-line', 'qt-eq-area', 'qt-spy-line', 'qt-exp-line', 'qt-exp-area', 'qt-exp-hatch-area']) setAttr(id, 'd', '');
+      setAttr('qt-eq-tip', 'visibility', 'hidden');
       for (const id of ['qt-eq-grid', 'qt-exp-grid', 'qt-eq-markers', 'qt-xaxis']) { const el = document.getElementById(id); if (el) el.innerHTML = ''; }
       readout.textContent = 'No equity history available';
       return;
@@ -173,7 +187,7 @@ export function mountEquityChart(): EquityChartHandle {
     expGrid.innerHTML = buildExposureGridSvg();
     updateChartPaths(projected, cfg.xTicks);
     if (cfg.benchmarkAvailable === false || cfg.points.some((point) => point.spyRet === null)) setAttr('qt-spy-line', 'd', '');
-    if (cfg.points.some((point) => point.exp === null)) { setAttr('qt-exp-line', 'd', ''); setAttr('qt-exp-area', 'd', ''); }
+    if (cfg.points.some((point) => point.exp === null)) { setAttr('qt-exp-line', 'd', ''); setAttr('qt-exp-area', 'd', ''); setAttr('qt-exp-hatch-area', 'd', ''); }
     setAttr('qt-hspy', 'visibility', cfg.benchmarkAvailable === false || cfg.points.some((point) => point.spyRet === null) ? 'hidden' : 'visible');
     setAttr('qt-hexp', 'visibility', cfg.points.some((point) => point.exp === null) ? 'hidden' : 'visible');
     if (projected.length > 0) readout.innerHTML = formatReadout(projected[projected.length - 1], seriesMap[activeRange]?.benchmarkAvailable !== false);
