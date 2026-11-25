@@ -120,7 +120,8 @@ function isValidPlan(value: unknown): value is SymbolPlanItem {
     (value.avgCost === null || isNum(value.avgCost)) &&
     (value.pl === null || isNum(value.pl)) &&
     isValidBand(value.band) &&
-    isNumArray(value.spark)
+    isNumArray(value.spark) &&
+    (value.stopDistancePct === undefined || value.stopDistancePct === null || isNum(value.stopDistancePct))
   );
 }
 

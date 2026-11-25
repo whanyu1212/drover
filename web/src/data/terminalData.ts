@@ -43,6 +43,7 @@ export interface SymbolPlanItem {
   currentWeight: number | null;
   approvedWeight: number | null;
   stop: number | null;
+  stopDistancePct?: number | null;
   band: readonly [number, number] | null;
   watch: number | null;
   tp: number | null;

@@ -39,9 +39,10 @@ test('old server timestamps cannot be live', () => {
   const h = harness(); h.send(snapshot({ generatedAt: '2026-11-17T13:00:00Z', health: { ...snapshot().health, status: 'live' } })); assert.equal(h.statuses.at(-1)[0], 'fallback'); h.stop();
 });
 test('accepts nullable quote and plan fields', () => {
-  const plan = { sym: 'XYZ', name: 'XYZ', planId: '', stance: 'WATCH', holdOvernight: false, qty: 3, avgCost: null, last: null, dayPct: null, currentWeight: null, approvedWeight: null, stop: null, band: null, watch: null, tp: null, pl: null, orderRef: '', confidence: null, urgency: 'PASSIVE', spark: [], thesis: '', invalidation: '' };
+  const plan = { sym: 'XYZ', name: 'XYZ', planId: '', stance: 'WATCH', holdOvernight: false, qty: 3, avgCost: null, last: null, dayPct: null, currentWeight: null, approvedWeight: null, stop: null, stopDistancePct: null, band: null, watch: null, tp: null, pl: null, orderRef: '', confidence: null, urgency: 'PASSIVE', spark: [], thesis: '', invalidation: '' };
   assert.ok(parseTerminalSnapshot(snapshot({ plans: [plan] })));
   assert.equal(parseTerminalSnapshot(snapshot({ plans: [{ ...plan, stop: 'bad' }] })), null);
+  assert.equal(parseTerminalSnapshot(snapshot({ plans: [{ ...plan, stopDistancePct: 'bad' }] })), null);
 });
 test('accepts missing benchmark without inventing returns', () => {
   const series = { benchmarkAvailable: false, yMin: 99, yMax: 101, yLabels: [100], xTicks: [{ idx: 0, label: 'now' }], points: [{ t: 'now', eq: 100, spyRet: null, exp: null, fill: null }] };
