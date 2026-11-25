@@ -1,186 +1,333 @@
 ---
 import TerminalLayout from '../layouts/TerminalLayout.astro';
 import { INITIAL_EXECUTIONS } from '../data/terminalData';
-import { computeExecutionCounts } from '../lib/executionList';
+import {
+  computeExecutionCounts,
+  extractSymbols,
+  filterExecutions,
+  pickDefaultExpandedId,
+  renderLedgerHtml,
+} from '../lib/executionList';
 
-const counts = computeExecutionCounts(INITIAL_EXECUTIONS);
+const counts = computeExecutionCounts(INITIAL_EXECUTIONS, true);
+const symbols = extractSymbols(INITIAL_EXECUTIONS);
+const initialVisible = filterExecutions(INITIAL_EXECUTIONS, {
+  filter: 'all',
+  symbol: '',
+  hideNoop: true,
+});
+const defaultExpandedId = pickDefaultExpandedId(initialVisible);
+const initialHtml = renderLedgerHtml(initialVisible, {
+  expandedIds: new Set(defaultExpandedId ? [defaultExpandedId] : []),
+  expandedMcpIds: new Set(),
+});
 ---
 
 <TerminalLayout title="Activity" active="execution">
-  <section class="qt-panel" style="padding: 16px 18px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;">
-    <div>
-      <h1 class="qt-mono text-fg" style="font-size: 14px; font-weight: 700;">Trading activity</h1>
+  <section class="qt-panel qt-activity-header">
+    <div class="qt-activity-title-wrap">
+      <h1 class="qt-mono text-fg" style="font-size: 15px; font-weight: 700;">Trading activity</h1>
       <p id="activity-description" class="text-muted" style="font-size: 12px; margin-top: 4px;">
-        Follow each decision from trigger to execution. Open tool details when you need the underlying trace.
+        Expandable decision ledger: scan outcomes at a glance, then open any row for its 4-stage causal trace and MCP calls.
       </p>
     </div>
 
-    <div id="qt-dec-filters" style="display: flex; flex-wrap: wrap; gap: 6px;" role="group" aria-label="Filter execution decisions">
-      <button type="button" data-dec-filter="all" aria-pressed="true" class="qt-seg-btn" style="border: 1px solid var(--qt-border); padding: 6px 12px;">ALL · {counts.all}</button>
-      <button type="button" data-dec-filter="target_exit" aria-pressed="false" class="qt-seg-btn" style="border: 1px solid var(--qt-border); padding: 6px 12px;">TARGET / EXIT · {counts.target_exit}</button>
-      <button type="button" data-dec-filter="keep" aria-pressed="false" class="qt-seg-btn" style="border: 1px solid var(--qt-border); padding: 6px 12px;">KEEP · {counts.keep}</button>
-      <button type="button" data-dec-filter="clamped_blocked" aria-pressed="false" class="qt-seg-btn" style="border: 1px solid var(--qt-border); padding: 6px 12px;">CLAMPED / BLOCKED · {counts.clamped_blocked}</button>
+    <div class="qt-activity-kpis" aria-label="Session activity summary">
+      <button type="button" class="qt-well qt-kpi-chip" data-kpi-filter="target_exit" aria-pressed="false">
+        <span class="text-muted">Trades &amp; exits</span>
+        <strong id="kpi-trades" class="qt-mono text-fg">{counts.target_exit}</strong>
+      </button>
+      <button type="button" class="qt-well qt-kpi-chip" data-kpi-filter="clamped_blocked" aria-pressed="false">
+        <span class="text-muted">Guardrails</span>
+        <strong id="kpi-guardrails" class="qt-mono text-amber">{counts.clamped_blocked}</strong>
+      </button>
+      <button type="button" class="qt-well qt-kpi-chip" data-kpi-filter="keep" aria-pressed="false">
+        <span class="text-muted">0-Churn keeps</span>
+        <strong id="kpi-keeps" class="qt-mono text-emerald">{counts.keep}</strong>
+      </button>
+      <button type="button" class="qt-well qt-kpi-chip" data-kpi-filter="l0_screen" aria-pressed="false">
+        <span class="text-muted">L0 / Screens</span>
+        <strong id="kpi-l0" class="qt-mono text-cyan">{counts.l0_screen}</strong>
+      </button>
     </div>
   </section>
 
-  <section id="qt-dec-list" style="display: flex; flex-direction: column; gap: 14px;">
-    {INITIAL_EXECUTIONS.map((d) => {
-      const pillBg = `var(--qt-${d.pillTone}-soft)`;
-      const pillColor = `var(--qt-${d.pillTone})`;
-      const isOpen = false;
-      return (
-        <article class="qt-panel qt-exec-card" data-tags={d.tags.join(',')}>
-          <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;">
-            <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px;">
-              <span class="qt-mono text-muted" style="font-size: 12px;">{d.time}</span>
-              <span class="qt-well qt-mono text-cyan" style="font-size: 12px; padding: 2px 8px;">{d.lane}</span>
-              <span class="qt-mono text-fg" style="font-size: 14px; font-weight: 700;">{d.sym}</span>
-              <span class="qt-pill" style={`background: ${pillBg}; color: ${pillColor};`}>{d.pillText}</span>
-            </div>
-            <span class="qt-mono text-muted" style="font-size: 12px;">{d.stats}</span>
-          </div>
+  <section class="qt-panel qt-activity-controls" aria-label="Activity filters">
+    <div id="qt-dec-filters" class="qt-filter-pills" role="group" aria-label="Filter execution decisions">
+      <button type="button" data-dec-filter="all" aria-pressed="true" class="qt-seg-btn qt-filter-btn">ALL · {counts.all}</button>
+      <button type="button" data-dec-filter="target_exit" aria-pressed="false" class="qt-seg-btn qt-filter-btn">TRADES &amp; EXITS · {counts.target_exit}</button>
+      <button type="button" data-dec-filter="clamped_blocked" aria-pressed="false" class="qt-seg-btn qt-filter-btn">GUARDRAILS · {counts.clamped_blocked}</button>
+      <button type="button" data-dec-filter="keep" aria-pressed="false" class="qt-seg-btn qt-filter-btn">KEEP · {counts.keep}</button>
+      <button type="button" data-dec-filter="l0_screen" aria-pressed="false" class="qt-seg-btn qt-filter-btn">L0 / SCREEN · {counts.l0_screen}</button>
+    </div>
 
-          <div class="qt-pipeline-grid">
-            <div class="qt-well qt-pipe-node" style="border-left: 3px solid var(--qt-cyan);">
-              <div class="qt-mono text-cyan" style="margin-bottom: 3px;">01 TRIGGER_BURST</div>
-              <div class="text-fg" style="font-weight: 500;">{d.n1}</div>
-            </div>
-            <div class="qt-well qt-pipe-node" style="border-left: 3px solid var(--qt-amber);">
-              <div class="qt-mono text-amber" style="margin-bottom: 3px;">02 PLAN_UPDATE</div>
-              <div class="qt-mono text-fg" style="font-weight: 500;">{d.n2}</div>
-            </div>
-            <div class="qt-well qt-pipe-node" style="border-left: 3px solid var(--qt-crimson);">
-              <div class="qt-mono text-crimson" style="margin-bottom: 3px;">03 RISK_ENGINE</div>
-              <div class="text-fg" style="font-weight: 500;">{d.n3}</div>
-            </div>
-            <div class="qt-well qt-pipe-node" style="border-left: 3px solid var(--qt-emerald);">
-              <div class="qt-mono text-emerald" style="margin-bottom: 3px;">04 CONVERGENCE_EXEC</div>
-              <div class="qt-mono text-fg" style="font-weight: 500;">{d.n4}</div>
-            </div>
-          </div>
-
-          <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; font-size: 12px;">
-            <p class="text-muted" style="max-width: 78ch;">{d.thesis}</p>
-            <button
-              type="button"
-              data-mcp-toggle={d.id}
-              aria-expanded={String(isOpen)}
-              class="qt-well qt-mono text-cyan"
-              style="padding: 4px 10px; font-size: 12px; font-weight: 700; cursor: pointer;"
-            >
-              {isOpen ? 'HIDE MCP TELEMETRY ▴' : 'MCP TELEMETRY ▾'}
-            </button>
-          </div>
-
-          <div id={`mcp-${d.id}`} class="qt-well qt-mcp-drawer" hidden={!isOpen}>
-            <div class="qt-mono" style="display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; font-size: 12px;">
-              <span class="text-fg" style="font-weight: 700;">MEDIATED DROVER MCP CALL LATENCY</span>
-              <span class="text-emerald">tools=[] · HTML stripped · 0 broker tokens</span>
-            </div>
-            <div style="display: flex; flex-direction: column; gap: 8px;">
-              {d.mcp.map((m) => {
-                const pct = Math.max(4, Math.min(100, (m.ms / 150) * 100));
-                const clr = m.ms <= 10 ? 'var(--qt-emerald)' : 'var(--qt-cyan)';
-                return (
-                  <div class="qt-mcp-row">
-                    <span class="text-fg" style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">{m.tool}</span>
-                    <span class="text-muted">{m.src}</span>
-                    <div class="qt-latency-track">
-                      <div style={`height: 100%; border-radius: 999px; width: ${pct.toFixed(0)}%; background: ${clr};`}></div>
-                    </div>
-                    <span style={`text-align: right; font-weight: 700; color: ${clr};`}>{m.ms} ms</span>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        </article>
-      );
-    })}
+    <div class="qt-activity-subfilters">
+      <span id="qt-activity-telemetry" class="qt-mono text-muted qt-telemetry-pill" hidden></span>
+      <label class="qt-sym-label">
+        <span class="text-muted">Symbol</span>
+        <select id="qt-sym-filter" class="qt-well qt-mono qt-sym-select" aria-label="Filter by symbol">
+          <option value="">All symbols</option>
+          {symbols.map((sym) => <option value={sym}>{sym}</option>)}
+        </select>
+      </label>
+      <label class="qt-noop-toggle qt-well">
+        <input type="checkbox" id="qt-hide-noop" checked />
+        <span id="qt-hide-noop-label" class="qt-mono">Hide no-op ({counts.noop})</span>
+      </label>
+    </div>
   </section>
-  <p id="qt-dec-empty" class="qt-panel qt-mono text-muted" style="padding: 16px;" hidden>No execution records match this filter.</p>
+
+  <section id="qt-dec-list" class="qt-ledger-list" set:html={initialHtml} />
+  <p id="qt-dec-empty" class="qt-panel qt-mono text-muted" style="padding: 16px;" hidden>
+    No activity records match the current filters.
+  </p>
 </TerminalLayout>
 
 <script>
-  import type { ExecutionRecord } from '../data/terminalData';
-  import { computeExecutionCounts, renderExecutionCards } from '../lib/executionList';
+  import { INITIAL_EXECUTIONS, type ExecutionRecord } from '../data/terminalData';
+  import {
+    computeExecutionCounts,
+    extractSymbols,
+    filterExecutions,
+    pickDefaultExpandedId,
+    renderExecutionCards,
+    syncLedgerCache,
+    type ExecutionFilter,
+  } from '../lib/executionList';
   import { registerSnapshotConsumer } from '../lib/liveBridge';
+  import type { TerminalSnapshot } from '../lib/sseStatus';
+
+  const VALID_FILTERS = new Set<ExecutionFilter>([
+    'all',
+    'target_exit',
+    'clamped_blocked',
+    'keep',
+    'l0_screen',
+  ]);
 
   const filterBtns = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-dec-filter]'));
+  const kpiBtns = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-kpi-filter]'));
+  const symSelect = document.getElementById('qt-sym-filter') as HTMLSelectElement | null;
+  const hideNoopInput = document.getElementById('qt-hide-noop') as HTMLInputElement | null;
+  const hideNoopLabel = document.getElementById('qt-hide-noop-label');
+  const telemetryEl = document.getElementById('qt-activity-telemetry');
   const listEl = document.getElementById('qt-dec-list');
   const emptyEl = document.getElementById('qt-dec-empty');
-  let activeFilter = 'all';
 
-  function updateFilterLabels(records: readonly ExecutionRecord[]): void {
-    const c = computeExecutionCounts(records);
-    const labelMap: Record<string, string> = {
-      all: `ALL · ${c.all}`,
-      target_exit: `TARGET / EXIT · ${c.target_exit}`,
-      keep: `KEEP · ${c.keep}`,
-      clamped_blocked: `CLAMPED / BLOCKED · ${c.clamped_blocked}`,
-    };
-    filterBtns.forEach((btn) => {
-      const key = btn.dataset.decFilter ?? 'all';
-      if (labelMap[key]) btn.textContent = labelMap[key];
-    });
+  let records: readonly ExecutionRecord[] = INITIAL_EXECUTIONS;
+  let activeFilter: ExecutionFilter = 'all';
+  let activeSymbol = '';
+  let hideNoop = true;
+  let hasLiveInit = false;
+  let lastSnap: TerminalSnapshot | undefined;
+
+  const params = new URLSearchParams(window.location.search);
+  const urlFilter = params.get('filter') as ExecutionFilter | null;
+  const urlSym = (params.get('symbol') ?? '').trim();
+  if (urlFilter && VALID_FILTERS.has(urlFilter)) activeFilter = urlFilter;
+  if (urlSym) activeSymbol = urlSym;
+
+  const initialVisible = filterExecutions(records, { filter: activeFilter, symbol: activeSymbol, hideNoop });
+  const defaultId = pickDefaultExpandedId(initialVisible);
+  const expandedIds = new Set<string>(defaultId ? [defaultId] : []);
+  const expandedMcpIds = new Set<string>();
+
+  function syncUrlParams(): void {
+    const url = new URL(window.location.href);
+    if (activeFilter === 'all') url.searchParams.delete('filter');
+    else url.searchParams.set('filter', activeFilter);
+    if (!activeSymbol) url.searchParams.delete('symbol');
+    else url.searchParams.set('symbol', activeSymbol);
+    history.replaceState(null, '', url);
   }
 
-  function applyFilter(filter: string, syncUrl = true): void {
-    activeFilter = filter;
+  function updateSymbolOptions(preservePending = false): void {
+    if (!symSelect) return;
+    const available = extractSymbols(records);
+    const current = activeSymbol;
+    const opts = [new Option('All symbols', ''), ...available.map((s) => new Option(s, s))];
+    if (current && !available.includes(current) && preservePending) {
+      opts.push(new Option(current, current));
+    }
+    symSelect.replaceChildren(...opts);
+    if (current && (available.includes(current) || preservePending)) {
+      symSelect.value = current;
+    } else {
+      activeSymbol = '';
+      symSelect.value = '';
+    }
+  }
+
+  function updateControlsUi(snap: TerminalSnapshot | undefined = lastSnap): void {
+    const c = computeExecutionCounts(records, hideNoop);
+    const labelMap: Record<ExecutionFilter, string> = {
+      all: `ALL · ${c.all}`,
+      target_exit: `TRADES & EXITS · ${c.target_exit}`,
+      clamped_blocked: `GUARDRAILS · ${c.clamped_blocked}`,
+      keep: `KEEP · ${c.keep}`,
+      l0_screen: `L0 / SCREEN · ${c.l0_screen}`,
+    };
     filterBtns.forEach((btn) => {
-      const active = btn.dataset.decFilter === filter;
+      const key = btn.dataset.decFilter as ExecutionFilter | undefined;
+      if (key && labelMap[key]) btn.textContent = labelMap[key];
+      const active = key === activeFilter;
       btn.style.background = active ? 'var(--qt-accent-soft)' : 'var(--qt-well)';
       btn.style.color = active ? 'var(--qt-accent)' : 'var(--qt-muted)';
       btn.style.borderColor = active ? 'var(--qt-accent)' : 'var(--qt-border)';
       btn.setAttribute('aria-pressed', String(active));
     });
 
-    let shownCount = 0;
-    const cards = Array.from(document.querySelectorAll<HTMLElement>('#qt-dec-list article'));
-    cards.forEach((card) => {
-      const tags = (card.dataset.tags ?? '').split(',');
-      const hide = filter !== 'all' && !tags.includes(filter);
-      card.hidden = hide;
-      if (!hide) shownCount++;
-    });
-    if (emptyEl) emptyEl.hidden = shownCount > 0;
+    const setTxt = (id: string, val: number) => {
+      const el = document.getElementById(id);
+      if (el) el.textContent = String(val);
+    };
+    setTxt('kpi-trades', c.target_exit);
+    setTxt('kpi-guardrails', snap?.discipline ? snap.discipline.guardrailsFired : c.clamped_blocked);
+    setTxt('kpi-keeps', snap?.discipline ? snap.discipline.zeroChurnKeeps : c.keep);
+    setTxt('kpi-l0', c.l0_screen);
 
-    if (!syncUrl) return;
-    const url = new URL(window.location.href);
-    if (filter === 'all') url.searchParams.delete('filter');
-    else url.searchParams.set('filter', filter);
-    history.replaceState(null, '', url);
+    kpiBtns.forEach((btn) => {
+      const active = btn.dataset.kpiFilter === activeFilter;
+      btn.style.borderColor = active ? 'var(--qt-accent)' : 'var(--qt-border)';
+      btn.setAttribute('aria-pressed', String(active));
+    });
+
+    if (hideNoopLabel) hideNoopLabel.textContent = `Hide no-op (${c.noop})`;
+    if (hideNoopInput) hideNoopInput.checked = hideNoop;
+
+    if (telemetryEl) {
+      if (snap?.discipline) {
+        const d = snap.discipline;
+        const parts = [`${d.sessionRuns} runs`];
+        if (d.avgSlippageBps !== null) {
+          const sign = d.avgSlippageBps >= 0 ? '+' : '−';
+          parts.push(`slip ${sign}${Math.abs(d.avgSlippageBps).toFixed(1)} bps`);
+        }
+        if (d.sessionCredits !== null) parts.push(`${d.sessionCredits.toFixed(2)} cr`);
+        telemetryEl.textContent = parts.join(' · ');
+        telemetryEl.hidden = false;
+      } else {
+        telemetryEl.hidden = true;
+      }
+    }
+  }
+
+  function renderView(snap: TerminalSnapshot | undefined = lastSnap): void {
+    updateControlsUi(snap);
+    const visible = filterExecutions(records, {
+      filter: activeFilter,
+      symbol: activeSymbol,
+      hideNoop,
+    });
+    if (listEl) renderExecutionCards(listEl, visible, { expandedIds, expandedMcpIds });
+    if (emptyEl) emptyEl.hidden = visible.length > 0;
+  }
+
+  function setFilter(next: ExecutionFilter, sync = true): void {
+    activeFilter = next;
+    if (sync) syncUrlParams();
+    renderView();
   }
 
   filterBtns.forEach((btn) => {
-    btn.addEventListener('click', () => applyFilter(btn.dataset.decFilter ?? 'all', true));
+    btn.addEventListener('click', () => {
+      const raw = btn.dataset.decFilter as ExecutionFilter | undefined;
+      if (raw && VALID_FILTERS.has(raw)) setFilter(raw, true);
+    });
+  });
+
+  kpiBtns.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const raw = btn.dataset.kpiFilter as ExecutionFilter | undefined;
+      if (raw && VALID_FILTERS.has(raw)) {
+        setFilter(activeFilter === raw ? 'all' : raw, true);
+      }
+    });
+  });
+
+  symSelect?.addEventListener('change', () => {
+    activeSymbol = symSelect.value;
+    syncUrlParams();
+    renderView();
+  });
+
+  hideNoopInput?.addEventListener('change', () => {
+    hideNoop = hideNoopInput.checked;
+    renderView();
   });
 
   listEl?.addEventListener('click', (event) => {
-    const btn = (event.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-mcp-toggle]');
-    if (!btn) return;
-    const id = btn.dataset.mcpToggle;
-    const drawer = id ? document.getElementById(`mcp-${id}`) : null;
-    if (!drawer) return;
-    drawer.hidden = !drawer.hidden;
-    const open = !drawer.hidden;
-    btn.setAttribute('aria-expanded', String(open));
-    btn.textContent = open ? 'HIDE MCP TELEMETRY ▴' : 'MCP TELEMETRY ▾';
+    const target = event.target as HTMLElement | null;
+    const mcpBtn = target?.closest<HTMLButtonElement>('[data-mcp-toggle]');
+    if (mcpBtn) {
+      const id = mcpBtn.dataset.mcpToggle;
+      if (!id) return;
+      const drawer = document.getElementById(`mcp-${id}`);
+      if (!drawer) return;
+      const nextOpen = drawer.hidden;
+      drawer.hidden = !nextOpen;
+      if (nextOpen) expandedMcpIds.add(id);
+      else expandedMcpIds.delete(id);
+      mcpBtn.setAttribute('aria-expanded', String(nextOpen));
+      const count = drawer.querySelectorAll('.qt-mcp-row').length;
+      mcpBtn.textContent = nextOpen ? `HIDE MCP TRACE (${count}) ▴` : `MCP TRACE (${count}) ▾`;
+      syncLedgerCache(
+        listEl,
+        filterExecutions(records, { filter: activeFilter, symbol: activeSymbol, hideNoop }),
+        { expandedIds, expandedMcpIds },
+      );
+      return;
+    }
+
+    const rowBtn = target?.closest<HTMLButtonElement>('[data-row-toggle]');
+    if (!rowBtn) return;
+    const id = rowBtn.dataset.rowToggle;
+    if (!id) return;
+    const detail = document.getElementById(`detail-${id}`);
+    const row = rowBtn.closest<HTMLElement>('.qt-ledger-row');
+    if (!detail) return;
+    const nextOpen = detail.hidden;
+    detail.hidden = !nextOpen;
+    if (nextOpen) expandedIds.add(id);
+    else expandedIds.delete(id);
+    rowBtn.setAttribute('aria-expanded', String(nextOpen));
+    if (row) row.dataset.open = String(nextOpen);
+    const chevron = rowBtn.querySelector('.qt-ledger-chevron');
+    if (chevron) chevron.textContent = nextOpen ? '▾' : '▸';
+    syncLedgerCache(
+      listEl,
+      filterExecutions(records, { filter: activeFilter, symbol: activeSymbol, hideNoop }),
+      { expandedIds, expandedMcpIds },
+    );
   });
 
-  const initial = new URLSearchParams(window.location.search).get('filter') ?? 'all';
-  const valid = ['all', 'target_exit', 'keep', 'clamped_blocked'].includes(initial) ? initial : 'all';
-  applyFilter(valid, false);
+  updateSymbolOptions(true);
+  renderView();
 
   registerSnapshotConsumer((snap) => {
     if (!Array.isArray(snap.executions) || !listEl) return false;
-    renderExecutionCards(listEl, snap.executions);
-    updateFilterLabels(snap.executions);
-    applyFilter('all', false);
-    const filters = document.getElementById('qt-dec-filters');
-    if (filters) filters.hidden = true;
+    lastSnap = snap;
+    records = snap.executions;
+    updateSymbolOptions(false);
+    if (!hasLiveInit) {
+      hasLiveInit = true;
+      const visible = filterExecutions(records, {
+        filter: activeFilter,
+        symbol: activeSymbol,
+        hideNoop,
+      });
+      const hasVisibleExpanded = visible.some((r) => expandedIds.has(r.id));
+      if (!hasVisibleExpanded) {
+        const liveDefault = pickDefaultExpandedId(visible);
+        if (liveDefault) expandedIds.add(liveDefault);
+      }
+    }
     const description = document.getElementById('activity-description');
-    if (description) description.textContent = 'Recorded agent runs. Working orders and execution events are available in Workspace.';
+    if (description) {
+      description.textContent =
+        'Live session decision ledger: causal trigger-to-execution traces, risk guardrails, Lane 0 stops, and screens.';
+    }
+    renderView(snap);
     return true;
   });
 </script>

@@ -69,12 +69,41 @@ export interface McpCallTrace {
   ms: number;
 }
 
+export interface ExecutionPlanDiff {
+  symbol: string;
+  planId: number;
+  prevStance: string | null;
+  stance: string;
+  prevWeight: number | null;
+  requestedWeight: number | null;
+  approvedWeight: number | null;
+  prevStop: number | null;
+  stop: number | null;
+  tp: number | null;
+  adjustments: readonly string[];
+}
+
+export interface DisciplineMetrics {
+  stopsCovered: number;
+  heldCount: number;
+  guardrailsFired: number;
+  clampsCount: number;
+  vetoesCount: number;
+  zeroChurnKeeps: number;
+  avgSlippageBps: number | null;
+  sessionCredits: number | null;
+  sessionRuns: number;
+  pendingTriggers: number;
+}
+
+export type ExecutionTag = 'target_exit' | 'keep' | 'clamped_blocked' | 'l0_screen' | 'noop';
+
 export interface ExecutionRecord {
   id: string;
   time: string;
-  lane: 'L1' | 'L2';
+  lane: 'L0' | 'L1' | 'L2';
   sym: string;
-  tags: readonly ('target_exit' | 'keep' | 'clamped_blocked')[];
+  tags: readonly ExecutionTag[];
   pillText: string;
   pillTone: 'emerald' | 'amber' | 'crimson';
   n1: string;
@@ -84,6 +113,13 @@ export interface ExecutionRecord {
   thesis: string;
   stats: string;
   mcp: readonly McpCallTrace[];
+  kind?: 'agent_run' | 'l0_exit' | 'screen' | 'risk_transition';
+  headline?: string;
+  invalidation?: string;
+  isNoop?: boolean;
+  model?: string | null;
+  slippageBps?: number | null;
+  planDiffs?: readonly ExecutionPlanDiff[];
 }
 
 export const REGIME_QUOTES: readonly RegimeQuote[] = [
@@ -316,6 +352,11 @@ export const INITIAL_EXECUTIONS: readonly ExecutionRecord[] = [
     tags: ['target_exit'],
     pillText: 'CONVERGING · plan-44:1',
     pillTone: 'amber',
+    kind: 'agent_run',
+    headline: 'BUY 80 LMT @ $214.45 · converging 8.8% → 10.5%',
+    invalidation: 'Loss of $210.40 breakout shelf.',
+    model: 'qoder-pro',
+    slippageBps: 1.4,
     n1: 'PRICE_BREAK (+1.8% / 5m) + 2.4× RVOL',
     n2: 'TARGET 10.5% · NORMAL · [213.90, 215.10]',
     n3: 'PASS (10.5% ≤ 15% cap · +1.7% ≥ 1.5% band)',
@@ -323,6 +364,21 @@ export const INITIAL_EXECUTIONS: readonly ExecutionRecord[] = [
     thesis:
       'Breakout above opening range confirmed by institutional RVOL and QQQ strength; adding final 1.7% inside tight collar.',
     stats: '2 turns · 3.2s · 0.04 cr',
+    planDiffs: [
+      {
+        symbol: 'AMZN',
+        planId: 44,
+        prevStance: 'KEEP',
+        stance: 'TARGET',
+        prevWeight: 8.8,
+        requestedWeight: 10.5,
+        approvedWeight: 10.5,
+        prevStop: 208.5,
+        stop: 210.4,
+        tp: 221.0,
+        adjustments: [],
+      },
+    ],
     mcp: [
       { tool: 'get_market_context("AMZN,QQQ", "15m", 24)', src: 'SQLite Cache', ms: 3 },
       { tool: 'get_order_book("AMZN")', src: 'Broker MCP (2.3 bps)', ms: 118 },
@@ -337,6 +393,10 @@ export const INITIAL_EXECUTIONS: readonly ExecutionRecord[] = [
     tags: ['keep'],
     pillText: 'KEEP · 0 CHURN',
     pillTone: 'emerald',
+    kind: 'agent_run',
+    headline: '0 orders · stop trailed $135.40 → $136.20',
+    invalidation: '15m close below $136.20 opening-range support.',
+    model: 'qoder-pro',
     n1: 'VOL_SPIKE (3.1× 20-bar avg)',
     n2: 'KEEP · stop $136.20 · hold_overnight=True',
     n3: 'PASS (0 share delta · stop trailed up)',
@@ -344,11 +404,46 @@ export const INITIAL_EXECUTIONS: readonly ExecutionRecord[] = [
     thesis:
       'Volume spike was a single dark-pool print inside a balanced book; trailing virtual stop higher without paying spread.',
     stats: '2 turns · 4.1s · 0.04 cr',
+    planDiffs: [
+      {
+        symbol: 'NVDA',
+        planId: 41,
+        prevStance: 'TARGET',
+        stance: 'KEEP',
+        prevWeight: 9.4,
+        requestedWeight: null,
+        approvedWeight: 9.4,
+        prevStop: 135.4,
+        stop: 136.2,
+        tp: 146.5,
+        adjustments: [],
+      },
+    ],
     mcp: [
       { tool: 'get_order_book("NVDA")', src: 'Broker MCP (1.4 bps)', ms: 104 },
       { tool: 'get_news_digest("NVDA", 5)', src: '5m Cache (HTML strip)', ms: 4 },
       { tool: 'submit_plan(NVDA, KEEP)', src: 'Pydantic + Risk', ms: 1 },
     ],
+  },
+  {
+    id: 'qt-40',
+    time: '12:30:04 ET',
+    lane: 'L2',
+    sym: 'AAPL',
+    tags: ['noop'],
+    pillText: 'NO-OP',
+    pillTone: 'emerald',
+    kind: 'agent_run',
+    isNoop: true,
+    headline: 'Routine BAR_CLOSE check — no plan changes',
+    model: 'qoder-pro',
+    n1: 'BAR_CLOSE (15m)',
+    n2: '0 accepted submissions',
+    n3: '0 recorded errors',
+    n4: '0 orders · existing stop $225.40 intact',
+    thesis: 'Routine check — no plan changes proposed.',
+    stats: '1 turn · 1.6s · 0.02 cr',
+    mcp: [{ tool: 'get_market_context("AAPL,XLK", "15m", 12)', src: 'SQLite Cache', ms: 2 }],
   },
   {
     id: 'qt-39',
@@ -358,6 +453,10 @@ export const INITIAL_EXECUTIONS: readonly ExecutionRecord[] = [
     tags: ['target_exit', 'clamped_blocked'],
     pillText: 'VETOED · MIN-HOLD',
     pillTone: 'crimson',
+    kind: 'agent_run',
+    headline: 'VETO: 20m min-hold blocked EXIT · L0 stop $418.20 armed',
+    invalidation: 'Tick at or below $418.20 triggers immediate Lane 0 STOP_EXIT.',
+    model: 'qoder-pro',
     n1: 'PRICE_BREAK (−2.1% / 10m)',
     n2: 'EXIT (0.0%) · IMMEDIATE',
     n3: 'VETO: 20-min asymmetric hold (opened 12m ago)',
@@ -377,6 +476,11 @@ export const INITIAL_EXECUTIONS: readonly ExecutionRecord[] = [
     tags: ['target_exit', 'clamped_blocked'],
     pillText: 'CLAMPED 18% → 15%',
     pillTone: 'amber',
+    kind: 'agent_run',
+    headline: 'BUY 680 filled @ $136.50 · +1.2 bps (clamped 18% → 15%)',
+    invalidation: '15m close below $135.40.',
+    model: 'qoder-pro',
+    slippageBps: 1.2,
     n1: 'PRICE_BREAK + VOL_SPIKE + NEWS (3 coalesced)',
     n2: 'TARGET 18.0% · IMMEDIATE · stop $135.40',
     n3: 'CLAMPED: 18.0% → 15.0% single-name cap',
@@ -384,10 +488,46 @@ export const INITIAL_EXECUTIONS: readonly ExecutionRecord[] = [
     thesis:
       'High-conviction semiconductor catalyst aligned with SOXX breakout; risk engine clamped weight cleanly to 15.0%.',
     stats: '3 turns · 6.9s · 0.05 cr',
+    planDiffs: [
+      {
+        symbol: 'NVDA',
+        planId: 38,
+        prevStance: 'WATCH',
+        stance: 'TARGET',
+        prevWeight: 0,
+        requestedWeight: 18.0,
+        approvedWeight: 15.0,
+        prevStop: null,
+        stop: 135.4,
+        tp: 146.5,
+        adjustments: ['clamped weight 0.180 -> 0.150 (single-name cap)'],
+      },
+    ],
     mcp: [
       { tool: 'get_news_digest("NVDA", 5)', src: 'Broker MCP (sanitised)', ms: 130 },
       { tool: 'get_fundamentals_digest("NVDA")', src: 'Daily SQLite Cache', ms: 2 },
       { tool: 'submit_plan(NVDA, TARGET 18%)', src: 'Risk Clamp 15%', ms: 2 },
+    ],
+  },
+  {
+    id: 'qt-36',
+    time: '10:05:00 ET',
+    lane: 'L1',
+    sym: 'AVGO, META',
+    tags: ['l0_screen'],
+    pillText: 'SCREEN · 2 ARMED',
+    pillTone: 'emerald',
+    kind: 'screen',
+    headline: 'POST_OPEN SCREEN (142 scanned) → armed AVGO, META',
+    n1: 'POST_OPEN SCREEN (142 scanned)',
+    n2: '2 flat watchlist slots rotated',
+    n3: 'PASS (liquidity & sector filters)',
+    n4: 'AVGO ($182.00 pivot), META ($590.00 pivot)',
+    thesis: 'High-RS semiconductor and large-cap tech leaders promoted after opening range formation.',
+    stats: '24 ranked · 6.4s',
+    mcp: [
+      { tool: 'screen_market', src: 'Screener', ms: 112 },
+      { tool: 'submit_watchlist', src: 'Shortlist Gate', ms: 2 },
     ],
   },
   {
@@ -398,12 +538,32 @@ export const INITIAL_EXECUTIONS: readonly ExecutionRecord[] = [
     tags: ['target_exit'],
     pillText: 'FILLED · TRIM',
     pillTone: 'emerald',
+    kind: 'agent_run',
+    headline: 'SELL 120 filled @ $229.10 · −0.8 bps',
+    invalidation: 'Break below $225.40 intraday higher-low.',
+    model: 'qoder-pro',
+    slippageBps: -0.8,
     n1: 'PORTFOLIO_REVIEW (09:35 post-open)',
     n2: 'TARGET 9.9% (trim from 12.6%)',
     n3: 'PASS (trims exempt from no-trade band)',
     n4: 'SELL 120 filled @ $229.10 · ref plan-35:1',
     thesis: 'Taking partial gains into opening gap resistance while riding core 440 shares above rising 15m VWAP.',
     stats: '4 turns · 8.1s · 0.05 cr',
+    planDiffs: [
+      {
+        symbol: 'AAPL',
+        planId: 35,
+        prevStance: 'TARGET',
+        stance: 'TARGET',
+        prevWeight: 12.6,
+        requestedWeight: 9.9,
+        approvedWeight: 9.9,
+        prevStop: 222.0,
+        stop: 225.4,
+        tp: 235.0,
+        adjustments: [],
+      },
+    ],
     mcp: [
       { tool: 'get_market_context("AAPL,XLK", "15m", 20)', src: 'SQLite Cache', ms: 3 },
       { tool: 'submit_plan(AAPL, TARGET 9.9%)', src: 'Risk Engine Pass', ms: 2 },
