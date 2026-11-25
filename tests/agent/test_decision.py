@@ -406,7 +406,9 @@ def test_prompt_and_tool_schemas_document_us_prefix_and_keep_null_weight(tmp_pat
     assert 'MUST include the "US." market prefix' in SYSTEM_PROMPT
     assert "omit\n    target_weight (pass null, never 0)" in SYSTEM_PROMPT
     assert "Opening-gap & ORB patience:" in SYSTEM_PROMPT
+    assert "Extension & sizing discipline:" in SYSTEM_PROMPT
     assert "Stop & take-profit discipline:" in SYSTEM_PROMPT
+    assert "trim 1/3 to 1/2 into strength" in SYSTEM_PROMPT
 
     plan_schema = PlanUpdate.model_json_schema()
     props = plan_schema["properties"]
@@ -553,6 +555,8 @@ def test_prompt_shows_overnight_approval(hold: bool, at: datetime, shown: str) -
             cash=1_000_000, buying_power=2_000_000, total_assets=1_000_000, market_value=0
         ),
         positions=[],
+        overnight_gate_warning=True,
     )
 
     assert shown in prompt
+    assert "profit cushion (>= +1.5% unrealized)" in prompt

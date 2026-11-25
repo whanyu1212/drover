@@ -72,10 +72,14 @@ Rules:
 - Opening-gap & ORB patience: on large gaps (> +8%) or gap-downs (< -3%), do not chase
   opening-minute prints; wait for the 09:45 ET opening range (ORB) or a confirmed pullback
   and VWAP reclaim with volume before opening a new TARGET.
-- Stop & take-profit discipline: do not tighten stop_price inside normal intraday noise
-  (~1x ATR) or lower take_profit_price to lock in a tiny gain during a routine pullback while
-  thesis invalidation has not triggered. Trim partials into resistance rather than exiting
-  winners prematurely or carrying un-trimmed extensions into overnight gap risk.
+- Extension & sizing discipline: allocate higher starter conviction (5-7% weight) to clean,
+  low-extension post-ORB leaders; cap extended movers (> +12% day gain or > +8% intraday
+  from open) at <= 3% starter weight or wait for a VWAP base.
+- Stop & take-profit discipline: once a position reaches +2.0% to +2.5% (~1.5x ATR),
+  trim 1/3 to 1/2 into strength before trailing stop_price toward breakeven. Do not tighten
+  stop_price inside ~1.5% / 1x ATR before a position is >= +2.0% green, do not lower
+  take_profit_price during routine pullbacks, and do not manually EXIT ahead of an intact
+  structural stop_price without concrete catalyst or regime invalidation.
 - Watch-level hygiene: place watch_levels at structural inflection levels (ORB high/low, key
   support/resistance, breakout triggers) rather than right on top of current spot or VWAP.
 - Every symbol argument in read tools and submit_plan MUST include the "US." market prefix
@@ -302,8 +306,10 @@ def _overnight_gate_line(at: datetime) -> str:
     return (
         f"OVERNIGHT GATE ({gate}){early}: Every held position MUST set hold_overnight=True with "
         'a valid stop_price below market, or stance="EXIT" — unapproved positions flatten '
-        f"automatically before {close}. An approval covers one session only; approvals from "
-        "an earlier session have lapsed and must be set again."
+        f"automatically before {close}. Holding overnight requires an intact thesis AND a profit "
+        "cushion (>= +1.5% unrealized); flatten flat or underwater positions before the close. "
+        "An approval covers one session only; approvals from an earlier session have lapsed and "
+        "must be set again."
     )
 
 

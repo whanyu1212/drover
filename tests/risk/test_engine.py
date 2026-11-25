@@ -79,6 +79,8 @@ def store(tmp_path: Path) -> StateStore:
         {"max_orders_per_min": 2, "reserved_exit_orders_per_min": 2},
         {"max_orders_per_day": 10, "reserved_exit_orders_per_day": 10},
         {"max_daily_credits": 0.5, "reserved_review_credits": 0.5},
+        {"max_symbol_weight": 0.05, "extended_entry_max_weight": 0.06},
+        {"max_symbol_weight": 0.05, "overnight_unprofitable_max_weight": 0.06},
     ],
 )
 def test_rejects_inconsistent_risk_config(bad_kwargs: dict[str, Any]) -> None:
@@ -94,6 +96,13 @@ def test_accepts_equal_boundary_caps() -> None:
         sanity_collar_pct=0.01,
     )
     assert cfg.max_symbol_weight == 0.5
+    small = RiskConfig(
+        max_symbol_weight=0.02,
+        max_extended_day_gain_pct=None,
+        max_extended_intraday_gain_pct=None,
+        min_overnight_profit_pct=None,
+    )
+    assert small.max_symbol_weight == 0.02
 
 
 def test_config_round_trip_and_hash(tmp_path: Path) -> None:
@@ -891,3 +900,282 @@ def test_entry_pace_carried_adds_vs_close_and_reenter(store: StateStore) -> None
         _target("US.CARRIED", 0.05), tradable_symbols=tradable, at=t6
     )
     assert add_carried.verdict is PlanVerdict.APPROVED
+
+
+@pytest.mark.parametrize(
+    ("prev_close", "open_price", "last_price", "expected_weight"),
+    [
+        # Day gain +13% (>12%) clamps 10% -> 3%.
+        (100.0, 113.0, 113.0, 0.03),
+        # Intraday gain +9% (>8%) clamps 10% -> 3%.
+        (100.0, 100.0, 109.0, 0.03),
+        # Constructive +5% move keeps full 10%.
+        (100.0, 102.0, 105.0, 0.10),
+    ],
+)
+def test_extension_cap_clamps_new_entries(
+    store: StateStore,
+    prev_close: float,
+    open_price: float,
+    last_price: float,
+    expected_weight: float,
+) -> None:
+    quote = Quote(
+        symbol="US.NVDA",
+        last_price=last_price,
+        prev_close=prev_close,
+        open=open_price,
+        high=last_price,
+        low=open_price,
+        volume=100_000,
+        ts=T0,
+    )
+    store.upsert_quotes([quote], received_at=T0)
+    ev = RiskEngine(store).evaluate_plan(
+        _target("US.NVDA", 0.10, stop_price=last_price * 0.96),
+        tradable_symbols={"US.NVDA"},
+        at=T0,
+    )
+
+    assert ev.verdict is PlanVerdict.APPROVED and ev.plan is not None
+    assert ev.plan.approved_weight == pytest.approx(expected_weight)
+    if expected_weight < 0.10:
+        assert any("extended move cap" in adj for adj in ev.adjustments)
+
+
+def test_extension_cap_blocks_adds_allows_trims_and_can_disable(store: StateStore) -> None:
+    held = Position(symbol="US.NVDA", qty=500, avg_cost=100.0, market_value=56_500.0)
+    cash = CashBalance(
+        cash=943_500.0, buying_power=1_887_000.0, total_assets=1_000_000.0, market_value=56_500.0
+    )
+    store.publish_account([], [held], cash, at=T0)
+    ext_quote = Quote(
+        symbol="US.NVDA",
+        last_price=113.0,
+        prev_close=100.0,
+        open=113.0,
+        high=113.0,
+        low=112.0,
+        volume=100_000,
+        ts=T0,
+    )
+    store.upsert_quotes([ext_quote], received_at=T0)
+    engine = RiskEngine(store)
+
+    # Already held at ~5.65% (>= 3% cap): adding is rejected rather than forcing a trim.
+    add = engine.evaluate_plan(
+        _target("US.NVDA", 0.10, stop_price=108.0),
+        tradable_symbols={"US.NVDA"},
+        at=T0,
+    )
+    assert add.verdict is PlanVerdict.REJECTED
+    assert add.rejection_reason == "extended move cap blocks adding above current weight"
+
+    # Trimming an extended holding remains allowed.
+    trim = engine.evaluate_plan(
+        _target("US.NVDA", 0.02, stop_price=108.0),
+        tradable_symbols={"US.NVDA"},
+        at=T0,
+        bypass_min_hold=True,
+    )
+    assert trim.verdict is PlanVerdict.APPROVED and trim.plan is not None
+    assert trim.plan.approved_weight == pytest.approx(0.02)
+
+    # Disabling both thresholds lifts the cap.
+    uncapped = RiskEngine(
+        store,
+        RiskConfig(max_extended_day_gain_pct=None, max_extended_intraday_gain_pct=None),
+    )
+    allowed = uncapped.evaluate_plan(
+        _target("US.NVDA", 0.10, stop_price=108.0),
+        tradable_symbols={"US.NVDA"},
+        at=T0,
+    )
+    assert allowed.verdict is PlanVerdict.APPROVED and allowed.plan is not None
+    assert allowed.plan.approved_weight == pytest.approx(0.10)
+
+
+def test_reentry_cooldown_blocks_until_elapsed(store: StateStore) -> None:
+    sell_at = T0 + timedelta(minutes=5)
+    store.apply_orders(
+        [
+            _order("1", "US.NVDA", OrderSide.BUY, 10, 10, T0),
+            _order("2", "US.NVDA", OrderSide.SELL, 10, 10, sell_at),
+            _order("3", "US.AAPL", OrderSide.BUY, 10, 10, sell_at),
+        ],
+        synced_at=sell_at,
+    )
+    engine = RiskEngine(store)
+
+    within = sell_at + timedelta(minutes=25)
+    _refresh_inputs(store, ("US.NVDA", "US.AAPL"), within)
+    blocked = engine.evaluate_plan(
+        _target("US.NVDA", 0.05), tradable_symbols={"US.NVDA", "US.AAPL"}, at=within
+    )
+    assert blocked.verdict is PlanVerdict.REJECTED
+    assert blocked.rejection_reason is not None and "re-entry cooldown" in blocked.rejection_reason
+
+    # BUY-only fill on US.AAPL does not trigger re-entry cooldown; adding is allowed.
+    aapl_add = engine.evaluate_plan(
+        _target("US.AAPL", 0.05, stop_price=97.0),
+        tradable_symbols={"US.NVDA", "US.AAPL"},
+        at=within,
+    )
+    assert aapl_add.verdict is PlanVerdict.APPROVED
+
+    # Disabling cooldown allows re-entry immediately.
+    no_cooldown = RiskEngine(store, RiskConfig(reentry_cooldown_minutes=None))
+    assert (
+        no_cooldown.evaluate_plan(
+            _target("US.NVDA", 0.05), tradable_symbols={"US.NVDA"}, at=within
+        ).verdict
+        is PlanVerdict.APPROVED
+    )
+
+    after = sell_at + timedelta(minutes=45)
+    _refresh_inputs(store, ("US.NVDA",), after)
+    allowed = engine.evaluate_plan(_target("US.NVDA", 0.05), tradable_symbols={"US.NVDA"}, at=after)
+    assert allowed.verdict is PlanVerdict.APPROVED
+
+
+def test_overnight_cushion_gate(store: StateStore) -> None:
+    held = [Position(symbol="US.NVDA", qty=500, avg_cost=100.0, market_value=50_500.0)]
+    _refresh_inputs(store, ("US.NVDA", "US.AAPL"), T0, held)
+    store.upsert_quotes(
+        [_quote("US.NVDA", 101.0, T0), _quote("US.AAPL", 100.0, T0)], received_at=T0
+    )
+    engine = RiskEngine(store)
+
+    keep_thin = engine.evaluate_plan(
+        PlanUpdate(
+            symbol="US.NVDA",
+            stance=PlanStance.KEEP,
+            stop_price=97.0,
+            hold_overnight=True,
+            confidence=0.8,
+            thesis="Hold.",
+            invalidation="Below 97.",
+            reason="Overnight test.",
+        ),
+        tradable_symbols={"US.NVDA", "US.AAPL"},
+        at=T0,
+    )
+    assert keep_thin.verdict is PlanVerdict.APPROVED and keep_thin.plan is not None
+    assert keep_thin.plan.hold_overnight is False
+    assert any("cleared hold_overnight" in adj for adj in keep_thin.adjustments)
+
+    target_thin = engine.evaluate_plan(
+        _target("US.NVDA", 0.08, stop_price=97.0, hold_overnight=True),
+        tradable_symbols={"US.NVDA", "US.AAPL"},
+        at=T0,
+    )
+    assert target_thin.verdict is PlanVerdict.APPROVED and target_thin.plan is not None
+    assert target_thin.plan.hold_overnight is False
+
+    # Flat new entry keeps hold_overnight=True.
+    flat_new = engine.evaluate_plan(
+        _target("US.AAPL", 0.05, stop_price=97.0, hold_overnight=True),
+        tradable_symbols={"US.NVDA", "US.AAPL"},
+        at=T0,
+    )
+    assert flat_new.verdict is PlanVerdict.APPROVED and flat_new.plan is not None
+    assert flat_new.plan.hold_overnight is True
+
+    # With >= +1.5% profit cushion, hold_overnight=True is preserved.
+    t1 = T0 + timedelta(minutes=5)
+    _refresh_inputs(store, ("US.NVDA",), t1, held)
+    store.upsert_quotes([_quote("US.NVDA", 101.6, t1)], received_at=t1)
+    keep_green = engine.evaluate_plan(
+        PlanUpdate(
+            symbol="US.NVDA",
+            stance=PlanStance.KEEP,
+            stop_price=97.0,
+            hold_overnight=True,
+            confidence=0.8,
+            thesis="Hold.",
+            invalidation="Below 97.",
+            reason="Overnight green.",
+        ),
+        tradable_symbols={"US.NVDA"},
+        at=t1,
+    )
+    assert keep_green.verdict is PlanVerdict.APPROVED and keep_green.plan is not None
+    assert keep_green.plan.hold_overnight is True
+
+
+def test_keep_stop_and_tp_discipline(store: StateStore) -> None:
+    held = [Position(symbol="US.NVDA", qty=500, avg_cost=100.0, market_value=50_250.0)]
+    _refresh_inputs(store, ("US.NVDA",), T0, held)
+    store.upsert_quotes([_quote("US.NVDA", 100.5, T0)], received_at=T0)
+    engine = RiskEngine(store)
+
+    # Seed prior plan with structural stop 97.0 and TP 110.0.
+    seed = engine.evaluate_plan(
+        _target("US.NVDA", 0.05, stop_price=97.0, take_profit_price=110.0),
+        tradable_symbols={"US.NVDA"},
+        at=T0,
+    )
+    assert seed.verdict is PlanVerdict.APPROVED
+
+    # Premature tight stop (99.5, 1.0% buffer < 1.5%) and lowered TP (101.0, +1.0% < +2.0%)
+    # are rejected in place and preserved at prior values while uPnL is +0.5% (< +2.0%).
+    tight = engine.evaluate_plan(
+        PlanUpdate(
+            symbol="US.NVDA",
+            stance=PlanStance.KEEP,
+            stop_price=99.5,
+            take_profit_price=101.0,
+            confidence=0.7,
+            thesis="Hold.",
+            invalidation="Below 99.5.",
+            reason="Tighten early.",
+        ),
+        tradable_symbols={"US.NVDA"},
+        at=T0,
+    )
+    assert tight.verdict is PlanVerdict.APPROVED and tight.plan is not None
+    assert tight.plan.stop_price == 97.0
+    assert tight.plan.take_profit_price == 110.0
+    assert any("preserved stop_price 97.0" in adj for adj in tight.adjustments)
+    assert any("preserved take_profit_price 110.0" in adj for adj in tight.adjustments)
+
+    # Tightening outside the 1.5% buffer (98.0 is 2.49% below 100.5) is allowed.
+    wide_trail = engine.evaluate_plan(
+        PlanUpdate(
+            symbol="US.NVDA",
+            stance=PlanStance.KEEP,
+            stop_price=98.0,
+            take_profit_price=102.5,
+            confidence=0.7,
+            thesis="Hold.",
+            invalidation="Below 98.0.",
+            reason="Trail outside noise.",
+        ),
+        tradable_symbols={"US.NVDA"},
+        at=T0,
+    )
+    assert wide_trail.verdict is PlanVerdict.APPROVED and wide_trail.plan is not None
+    assert wide_trail.plan.stop_price == 98.0
+    assert wide_trail.plan.take_profit_price == 102.5
+
+    # Once uPnL >= +2.0% (102.5), tightening inside 1.5% buffer (101.5) is allowed.
+    t1 = T0 + timedelta(minutes=5)
+    _refresh_inputs(store, ("US.NVDA",), t1, held)
+    store.upsert_quotes([_quote("US.NVDA", 102.5, t1)], received_at=t1)
+    green_trail = engine.evaluate_plan(
+        PlanUpdate(
+            symbol="US.NVDA",
+            stance=PlanStance.KEEP,
+            stop_price=101.5,
+            take_profit_price=102.0,
+            confidence=0.8,
+            thesis="Hold winner.",
+            invalidation="Below 101.5.",
+            reason="Trail winner.",
+        ),
+        tradable_symbols={"US.NVDA"},
+        at=t1,
+    )
+    assert green_trail.verdict is PlanVerdict.APPROVED and green_trail.plan is not None
+    assert green_trail.plan.stop_price == 101.5
+    assert green_trail.plan.take_profit_price == 102.0
