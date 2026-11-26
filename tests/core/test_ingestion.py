@@ -434,14 +434,16 @@ async def test_tick_hook_receives_updates(
 
     async def on_tick(update: TickUpdate) -> None:
         seen.append(update)
-        stop.set()
+        has_quote = any(q.symbol == "US.AAPL" for u in seen for q in u.quotes)
+        has_fill = any(f.qty == 2 for u in seen for f in u.fills)
+        if has_quote and has_fill:
+            stop.set()
 
     ingestor = _ingestor(broker, store, clock)
     await asyncio.wait_for(ingestor.run(stop, on_tick=on_tick), timeout=5)
 
-    assert len(seen) == 1
-    assert [q.symbol for q in seen[0].quotes] == ["US.AAPL"]
-    assert [f.qty for f in seen[0].fills] == [2]
+    assert [q.symbol for u in seen for q in u.quotes] == ["US.AAPL"]
+    assert [f.qty for u in seen for f in u.fills] == [2]
 
 
 class MidTickFailingBroker(FakeBroker):
@@ -485,19 +487,25 @@ async def test_preserves_updates_across_mid_tick_failure(store: StateStore, cloc
     )
     stop = asyncio.Event()
     seen: list[TickUpdate] = []
+    bar_retry_advanced = False
 
     async def on_tick(update: TickUpdate) -> None:
+        nonlocal bar_retry_advanced
         seen.append(update)
-        if len(seen) == 1:
+        bars_seen = [b.symbol for u in seen for b in u.closed_bars]
+        fills_seen = [f.qty for u in seen for f in u.fills]
+        if "US.AAPL" in bars_seen and "US.MSFT" not in bars_seen and not bar_retry_advanced:
+            bar_retry_advanced = True
             clock.now += timedelta(seconds=15)  # retry the partial bar batch
-        else:
+        if "US.MSFT" in bars_seen and fills_seen == [5]:
             stop.set()
 
     await asyncio.wait_for(ingestor.run(stop, on_tick=on_tick), timeout=5)
 
-    assert [tick.poll_failed for tick in seen] == [True, False]
+    assert any(tick.poll_failed for tick in seen)
+    assert not seen[-1].poll_failed
     assert [f.qty for u in seen for f in u.fills] == [5]
-    assert [[b.symbol for b in u.closed_bars] for u in seen] == [["US.AAPL"], ["US.MSFT"]]
+    assert [b.symbol for u in seen for b in u.closed_bars] == ["US.AAPL", "US.MSFT"]
 
 
 async def test_tick_returns_partial_updates_after_error(store: StateStore, clock: Clock) -> None:
@@ -685,3 +693,201 @@ async def test_failed_polls_still_tick(store: StateStore, clock: Clock) -> None:
 
     assert [tick.poll_failed for tick in ticks] == [True, True]
     assert not any(tick.any_data for tick in ticks)
+
+
+async def test_slow_account_poll_does_not_block_quotes(store: StateStore, clock: Clock) -> None:
+    """Slow account refreshes must not delay quote delivery to Lane 0."""
+    account_started = asyncio.Event()
+    release_account = asyncio.Event()
+
+    class SlowAccountBroker(FakeBroker):
+        async def get_cash(self) -> CashBalance:
+            account_started.set()
+            await release_account.wait()
+            return await super().get_cash()
+
+    broker = SlowAccountBroker(clock=clock)
+    broker.set_quote(_quote("US.AAPL"))
+    ingestor = Ingestor(
+        broker,
+        store,
+        ["US.AAPL"],
+        IngestionConfig(quote_every_s=5, account_every_s=15),
+        clock,
+        regime_symbols=(),
+    )
+    stop = asyncio.Event()
+    quote_ticks = 0
+
+    async def on_tick(update: TickUpdate) -> None:
+        nonlocal quote_ticks
+        if update.quotes:
+            quote_ticks += 1
+            clock.now += timedelta(seconds=5)
+            if quote_ticks >= 3:
+                assert not release_account.is_set()
+                release_account.set()
+                stop.set()
+
+    try:
+        await asyncio.wait_for(ingestor.run(stop, on_tick=on_tick), timeout=5)
+    finally:
+        release_account.set()
+
+    assert account_started.is_set()
+    assert quote_ticks >= 3
+
+
+async def test_slow_bar_poll_does_not_block_quotes(store: StateStore, clock: Clock) -> None:
+    """Slow or retrying bar polls must not delay quote delivery to Lane 0."""
+    bar_started = asyncio.Event()
+    release_bars = asyncio.Event()
+
+    class SlowBarBroker(FakeBroker):
+        async def get_bars(self, symbol: str, interval: BarInterval, count: int) -> list[Bar]:
+            bar_started.set()
+            await release_bars.wait()
+            return await super().get_bars(symbol, interval, count)
+
+    broker = SlowBarBroker(clock=clock)
+    broker.set_quote(_quote("US.AAPL"))
+    ingestor = Ingestor(
+        broker,
+        store,
+        ["US.AAPL"],
+        IngestionConfig(quote_every_s=5, account_every_s=60),
+        clock,
+        regime_symbols=(),
+    )
+    stop = asyncio.Event()
+    quote_ticks = 0
+
+    async def on_tick(update: TickUpdate) -> None:
+        nonlocal quote_ticks
+        if update.quotes:
+            quote_ticks += 1
+            clock.now += timedelta(seconds=5)
+            if quote_ticks >= 3:
+                assert not release_bars.is_set()
+                release_bars.set()
+                stop.set()
+
+    try:
+        await asyncio.wait_for(ingestor.run(stop, on_tick=on_tick), timeout=5)
+    finally:
+        release_bars.set()
+
+    assert bar_started.is_set()
+    assert quote_ticks >= 3
+
+
+async def test_on_tick_calls_are_serialized(store: StateStore, clock: Clock) -> None:
+    """Concurrent poll completions must never invoke `on_tick` concurrently."""
+    broker = FakeBroker(clock=clock)
+    broker.set_quote(_quote("US.AAPL"))
+    order_id = await broker.place_limit_order(_buy("US.AAPL", 1, "plan-1:1"))
+    broker.fill(order_id, 1, 100.0)
+    ingestor = Ingestor(
+        broker,
+        store,
+        ["US.AAPL"],
+        IngestionConfig(quote_every_s=0, account_every_s=0),
+        clock,
+        regime_symbols=(),
+    )
+    stop = asyncio.Event()
+    in_flight = 0
+    max_in_flight = 0
+    calls = 0
+
+    async def on_tick(update: TickUpdate) -> None:
+        nonlocal in_flight, max_in_flight, calls
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        try:
+            calls += 1
+            await asyncio.sleep(0.05)
+            if calls >= 3:
+                stop.set()
+        finally:
+            in_flight -= 1
+
+    await asyncio.wait_for(ingestor.run(stop, on_tick=on_tick), timeout=5)
+
+    assert calls >= 3
+    assert max_in_flight == 1
+
+
+async def test_poller_auth_error_keeps_in_flight_on_tick(store: StateStore, clock: Clock) -> None:
+    """A poller BrokerAuthError must let an in-flight `on_tick` finish before raising."""
+    on_tick_entered = asyncio.Event()
+    auth_raised = asyncio.Event()
+    release_on_tick = asyncio.Event()
+    on_tick_completed = False
+
+    class AuthFailingAccountBroker(FakeBroker):
+        async def get_cash(self) -> CashBalance:
+            await on_tick_entered.wait()
+            auth_raised.set()
+            raise BrokerAuthError("refresh token expired")
+
+    broker = AuthFailingAccountBroker(clock=clock)
+    broker.set_quote(_quote("US.AAPL"))
+    ingestor = Ingestor(
+        broker,
+        store,
+        ["US.AAPL"],
+        IngestionConfig(quote_every_s=5, account_every_s=15),
+        clock,
+        regime_symbols=(),
+    )
+    stop = asyncio.Event()
+
+    async def on_tick(update: TickUpdate) -> None:
+        nonlocal on_tick_completed
+        on_tick_entered.set()
+        await release_on_tick.wait()
+        on_tick_completed = True
+
+    task = asyncio.create_task(ingestor.run(stop, on_tick=on_tick))
+    try:
+        await asyncio.wait_for(on_tick_entered.wait(), timeout=2)
+        await asyncio.wait_for(auth_raised.wait(), timeout=2)
+        await asyncio.sleep(0.05)
+        assert not task.done()
+        release_on_tick.set()
+        with pytest.raises(BrokerAuthError):
+            await asyncio.wait_for(task, timeout=5)
+    finally:
+        release_on_tick.set()
+
+    assert on_tick_completed
+
+
+async def test_on_tick_auth_error_does_not_reinvoke_on_tick(
+    store: StateStore, clock: Clock
+) -> None:
+    """A BrokerAuthError raised by `on_tick` must propagate without flushing back into `on_tick`."""
+    broker = FakeBroker(clock=clock)
+    broker.set_quote(_quote("US.AAPL"))
+    ingestor = Ingestor(
+        broker,
+        store,
+        ["US.AAPL"],
+        IngestionConfig(quote_every_s=0, account_every_s=60),
+        clock,
+        regime_symbols=(),
+    )
+    stop = asyncio.Event()
+    calls = 0
+
+    async def on_tick(update: TickUpdate) -> None:
+        nonlocal calls
+        calls += 1
+        await asyncio.sleep(0.05)
+        raise BrokerAuthError("auth failed in hook")
+
+    with pytest.raises(BrokerAuthError):
+        await asyncio.wait_for(ingestor.run(stop, on_tick=on_tick), timeout=5)
+
+    assert calls == 1
