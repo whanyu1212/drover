@@ -49,6 +49,8 @@ _INTERVAL_LENGTH = {
 _EQUITY_EVERY = timedelta(minutes=1)
 _BAR_RETRY_DELAY = timedelta(seconds=15)
 _MIN_POLL_RETRY_S = 1.0
+_MAX_POLL_WAIT_S = 0.5
+_ZERO_INTERVAL_YIELD_S = 0.05
 # Allowance for the broker's clock running ahead of ours when reaching back to a sync.
 _CLOCK_SKEW = timedelta(minutes=5)
 
@@ -316,25 +318,146 @@ class Ingestor:
         return self._clock() + timedelta(seconds=max(interval_s, _MIN_POLL_RETRY_S))
 
     async def run(self, stop: asyncio.Event, *, on_tick: OnTickHook | None = None) -> None:
-        """Poll until `stop` is set. Recoverable failures retry on per-poll deadlines.
+        """Poll account, quotes, and bars independently until `stop` is set.
+
+        Quote polling stays fresh during slow account refreshes and bar retries so stale-quote
+        gaps do not build up; Lane 0 runs unimpeded during bar retries and account retry backoffs.
+        Updates are coalesced and delivered serially to `on_tick`.
 
         Raises:
             BrokerAuthError: The login is gone; retrying cannot fix that.
         """
-        while not stop.is_set():
+        dirty = asyncio.Event()
+        delivery_stop = asyncio.Event()
+        poller_stop = asyncio.Event()
+        poll_failed = False
+        poller_auth_error: BrokerAuthError | None = None
+
+        async def wait_until(due: datetime) -> bool:
+            while not stop.is_set() and not poller_stop.is_set():
+                wait_s = (due - self._clock()).total_seconds()
+                if wait_s <= 0:
+                    await asyncio.sleep(0)
+                    return not stop.is_set() and not poller_stop.is_set()
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(stop.wait(), timeout=min(wait_s, _MAX_POLL_WAIT_S))
+            return False
+
+        async def account_loop() -> None:
+            nonlocal poll_failed
+            while await wait_until(self._next_account):
+                now = self._clock()
+                fills = await self._try_poll("account", self.poll_account)
+                if fills is None:
+                    self._next_account = self._retry_at(self._config.account_every_s)
+                    if on_tick is not None:
+                        poll_failed = True
+                        dirty.set()
+                else:
+                    self._next_account = now + timedelta(seconds=self._config.account_every_s)
+                    if on_tick is not None and fills:
+                        self._pending_fills.extend(fills)
+                        dirty.set()
+                    if self._config.account_every_s <= 0:
+                        await asyncio.sleep(_ZERO_INTERVAL_YIELD_S)
+
+        async def quote_loop() -> None:
+            nonlocal poll_failed
+            while await wait_until(self._next_quotes):
+                now = self._clock()
+                quotes = await self._try_poll("quotes", self.poll_quotes)
+                if quotes is None:
+                    self._next_quotes = self._retry_at(self._config.quote_every_s)
+                    if on_tick is not None:
+                        poll_failed = True
+                        dirty.set()
+                else:
+                    self._next_quotes = now + timedelta(seconds=self._config.quote_every_s)
+                    if on_tick is not None and quotes:
+                        self._pending_quotes.update((quote.symbol, quote) for quote in quotes)
+                        dirty.set()
+                    if self._config.quote_every_s <= 0:
+                        await asyncio.sleep(_ZERO_INTERVAL_YIELD_S)
+
+        async def bar_loop() -> None:
+            nonlocal poll_failed
+            while await wait_until(self._next_bars):
+                now = self._clock()
+                bars = await self._try_poll("bars", self.poll_bars)
+                if bars is None:
+                    self._next_bars = self._clock() + _BAR_RETRY_DELAY
+                    if on_tick is not None:
+                        poll_failed = True
+                        dirty.set()
+                    else:
+                        self._pending_bars.clear()
+                else:
+                    self._next_bars = self._next_bar_poll(now)
+                    if on_tick is not None and bars:
+                        self._pending_bars.extend(bars)
+                        dirty.set()
+
+        async def delivery_loop(hook: OnTickHook) -> None:
+            nonlocal poll_failed
             try:
-                update = await self.tick()
-            except BrokerAuthError:
-                await self._flush_pending(on_tick)
-                logger.exception("broker login lost; stopping ingestion")
-                raise
-            # Notify Lane 0 on failed polls even without data so it can detect staleness.
-            if on_tick is not None and (update.any_data or update.poll_failed):
-                await on_tick(update)
-            due = min(self._next_quotes, self._next_account, self._next_bars)
-            wait_s = max((due - self._clock()).total_seconds(), 0.5)
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(stop.wait(), timeout=wait_s)
+                while not stop.is_set() and not delivery_stop.is_set():
+                    await dirty.wait()
+                    dirty.clear()
+                    if stop.is_set() or delivery_stop.is_set():
+                        break
+                    failed = poll_failed
+                    poll_failed = False
+                    update = self._drain_pending(self._clock(), poll_failed=failed)
+                    if update.any_data or update.poll_failed:
+                        await hook(update)
+            finally:
+                poller_stop.set()
+
+        delivery_task = asyncio.create_task(delivery_loop(on_tick)) if on_tick is not None else None
+        try:
+            try:
+                async with asyncio.TaskGroup() as tg:
+                    pollers = [
+                        tg.create_task(account_loop()),
+                        tg.create_task(quote_loop()),
+                        tg.create_task(bar_loop()),
+                    ]
+                    stop_waiter = asyncio.create_task(stop.wait())
+                    poller_stop_waiter = asyncio.create_task(poller_stop.wait())
+                    try:
+                        await asyncio.wait(
+                            (stop_waiter, poller_stop_waiter),
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    finally:
+                        stop_waiter.cancel()
+                        poller_stop_waiter.cancel()
+                        await asyncio.gather(
+                            stop_waiter, poller_stop_waiter, return_exceptions=True
+                        )
+                    for task in pollers:
+                        task.cancel()
+            except* BrokerAuthError as err_group:
+                err: BrokerAuthError | BaseExceptionGroup[BrokerAuthError] = err_group.exceptions[0]
+                while isinstance(err, BaseExceptionGroup):
+                    err = err.exceptions[0]
+                poller_auth_error = err
+
+            if delivery_task is not None:
+                delivery_stop.set()
+                dirty.set()
+                await delivery_task
+            await self._flush_pending(on_tick)
+            if poller_auth_error is not None:
+                logger.exception(
+                    "broker login lost; stopping ingestion", exc_info=poller_auth_error
+                )
+                raise poller_auth_error from poller_auth_error.__cause__
+        finally:
+            if delivery_task is not None and not delivery_task.done():
+                delivery_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await delivery_task
 
     def _drain_pending(self, at: datetime, *, poll_failed: bool = False) -> TickUpdate:
         quotes = tuple(self._pending_quotes[s] for s in sorted(self._pending_quotes))
