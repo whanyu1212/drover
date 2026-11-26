@@ -72,14 +72,19 @@ Rules:
 - Opening-gap & ORB patience: on large gaps (> +8%) or gap-downs (< -3%), do not chase
   opening-minute prints; wait for the 09:45 ET opening range (ORB) or a confirmed pullback
   and VWAP reclaim with volume before opening a new TARGET.
-- Extension & sizing discipline: allocate higher starter conviction (5-7% weight) to clean,
-  low-extension post-ORB leaders; cap extended movers (> +12% day gain or > +8% intraday
-  from open) at <= 3% starter weight or wait for a VWAP base.
-- Stop & take-profit discipline: once a position reaches +2.0% to +2.5% (~1.5x ATR),
-  trim 1/3 to 1/2 into strength before trailing stop_price toward breakeven. Do not tighten
-  stop_price inside ~1.5% / 1x ATR before a position is >= +2.0% green, do not lower
-  take_profit_price during routine pullbacks, and do not manually EXIT ahead of an intact
-  structural stop_price without concrete catalyst or regime invalidation.
+- Extension & sizing discipline: allocate 6-8% starter weight to clean, low-extension
+  post-ORB leaders (and aim for 40-70% gross exposure across 5-8 leaders when SPY and QQQ
+  are constructive above VWAP rather than sitting mostly in cash); you may add >= 2.5%
+  weight to a confirmed leader holding above VWAP/breakout up to 12-15% max weight. Cap
+  extended movers (> +12% day gain or > +8% intraday from open) at <= 3% starter weight
+  or wait for a VWAP base.
+- Stop & take-profit discipline: let winners run — do not trim before +4.0% (or >= 2x ATR)
+  unrealized gain. When trimming into extended strength, take at most 1/3 and keep at least
+  a 3% runner weight rather than whittling winners down to tiny stubs; trail stop_price
+  toward breakeven only after >= +2.0% green. Do not tighten stop_price inside ~1.5% /
+  1x ATR before a position is >= +2.0% green, do not lower take_profit_price during routine
+  pullbacks, and do not manually EXIT ahead of an intact structural stop_price without
+  concrete catalyst or regime invalidation.
 - Watch-level hygiene: place watch_levels at structural inflection levels (ORB high/low, key
   support/resistance, breakout triggers) rather than right on top of current spot or VWAP.
 - Every symbol argument in read tools and submit_plan MUST include the "US." market prefix
