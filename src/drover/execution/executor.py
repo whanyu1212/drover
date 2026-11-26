@@ -95,6 +95,7 @@ class _PassLog:
 
     stale_blocked: dict[str, str] = field(default_factory=dict[str, str])
     rate_limited: set[str] = field(default_factory=set[str])
+    skipped_band: set[tuple[str, int]] = field(default_factory=set[tuple[str, int]])
 
 
 def make_order_ref(plan_id: int, attempt: int) -> str:
@@ -136,6 +137,8 @@ class OrderExecutor:
         self._stale_blocked: frozenset[str] = frozenset()
         # Symbols rate-limited on the previous pass: an episode is consecutive limited passes.
         self._rate_limited: set[str] = set()
+        # (symbol, plan_id) skipped for limit_band on the previous pass: one event per episode.
+        self._skipped_band: set[tuple[str, int]] = set()
         # plan_id -> (earliest retry, current backoff) after the broker rejected an exit.
         self._exit_backoff: dict[int, tuple[datetime, timedelta]] = {}
 
@@ -259,6 +262,7 @@ class OrderExecutor:
             discovered_fills.extend(sym_fills)
         self._log_stale_blocked_change(log.stale_blocked)
         self._rate_limited = log.rate_limited
+        self._skipped_band = log.skipped_band
         return actions, discovered_fills
 
     async def _step_symbol(
@@ -356,7 +360,7 @@ class OrderExecutor:
         if placed is not None:
             if placed.kind is ActionKind.SKIPPED_STALE:
                 log.stale_blocked[plan.symbol] = placed.detail
-            await self._record_placement_outcome(placed, log=log, at=at)
+            await self._record_placement_outcome(placed, plan_id=plan.plan_id, log=log, at=at)
             actions.append(placed)
         return actions, fills
 
@@ -374,13 +378,18 @@ class OrderExecutor:
             await self._flag_exit_blocked(plan.symbol, _EXIT_UNPRICEABLE, at=at)
 
     async def _record_placement_outcome(
-        self, action: OrderAction, *, log: _PassLog, at: datetime
+        self, action: OrderAction, *, plan_id: int, log: _PassLog, at: datetime
     ) -> None:
-        """Record a placement outcome; a symbol rate-limited on consecutive passes is one
-        episode and is recorded only on its first pass."""
+        """Record a placement outcome; consecutive RATE_LIMITED or SKIPPED_BAND passes are
+        recorded once per episode."""
         if action.kind is ActionKind.RATE_LIMITED:
             log.rate_limited.add(action.symbol)
             if action.symbol in self._rate_limited:
+                return
+        elif action.kind is ActionKind.SKIPPED_BAND:
+            key = (action.symbol, plan_id)
+            log.skipped_band.add(key)
+            if key in self._skipped_band:
                 return
         await self._record_action(action, at=at)
 
