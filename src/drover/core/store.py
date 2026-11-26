@@ -12,7 +12,8 @@ import json
 import logging
 import sqlite3
 import threading
-from collections.abc import Collection, Generator, Sequence
+from collections import defaultdict
+from collections.abc import Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, date, datetime, time, timedelta
 from itertools import groupby
@@ -770,8 +771,28 @@ class StateStore:
         applied, but it does not count as a full account sync for freshness checks.
         """
         with self._transaction() as db:
+            had_prior_account = (
+                db.execute("SELECT 1 FROM sync_state WHERE key=?", (_ACCOUNT_SYNC_KEY,)).fetchone()
+                is not None
+            )
+            old_positions = {
+                row["symbol"]: int(row["qty"])
+                for row in db.execute("SELECT symbol, qty FROM positions").fetchall()
+            }
+            old_orders = _snapshot_orders_for_reconcile(db, orders)
             fills = self.apply_orders(orders, synced_at=at)
             self.replace_positions(positions)
+            if had_prior_account:
+                new_positions = {p.symbol: p.qty for p in positions}
+                _reconcile_partial_cancels(
+                    db,
+                    orders,
+                    old_positions,
+                    new_positions,
+                    old_orders,
+                    fills,
+                    at=at,
+                )
             last = self.last_equity_time()
             due = equity_every is not None and (last is None or at - last >= equity_every)
             if complete:
@@ -958,10 +979,29 @@ class StateStore:
             )
             for order in orders:
                 row = db.execute(
-                    "SELECT status, status_code, filled_qty, avg_fill_price FROM orders "
-                    "WHERE order_id=?",
+                    "SELECT qty, status, status_code, filled_qty, avg_fill_price "
+                    "FROM orders WHERE order_id=?",
                     (order.order_id,),
                 ).fetchone()
+                if (
+                    row is not None
+                    and order.status is OrderStatus.CANCELLED
+                    and row["filled_qty"] > 0
+                    and row["filled_qty"] >= order.filled_qty
+                    and order.qty < row["qty"]
+                ):
+                    order = order.model_copy(
+                        update={
+                            "qty": row["qty"],
+                            "filled_qty": row["filled_qty"],
+                            "avg_fill_price": (
+                                row["avg_fill_price"]
+                                if row["filled_qty"] > order.filled_qty
+                                or order.avg_fill_price is None
+                                else order.avg_fill_price
+                            ),
+                        }
+                    )
                 if (
                     row is None
                     or row["status"] != order.status.value
@@ -2390,6 +2430,157 @@ def _snapshot_quality(
         age(min(received)) if received else None,
         len(held) - len(received),
     )
+
+
+def _snapshot_orders_for_reconcile(
+    db: sqlite3.Connection, orders: Sequence[Order]
+) -> dict[str, tuple[int, int, float | None, float | None]]:
+    if not orders:
+        return {}
+    order_ids = [order.order_id for order in orders]
+    placeholders = ",".join("?" for _ in order_ids)
+    rows = db.execute(
+        f"SELECT order_id, qty, filled_qty, avg_fill_price, arrival_price "
+        f"FROM orders WHERE order_id IN ({placeholders})",
+        tuple(order_ids),
+    ).fetchall()
+    return {
+        str(row["order_id"]): (
+            int(row["qty"]),
+            int(row["filled_qty"]),
+            float(row["avg_fill_price"]) if row["avg_fill_price"] is not None else None,
+            float(row["arrival_price"]) if row["arrival_price"] is not None else None,
+        )
+        for row in rows
+    }
+
+
+def _matching_partial_cancel(
+    orders: Sequence[Order],
+    old_orders: Mapping[str, tuple[int, int, float | None, float | None]],
+    *,
+    symbol: str,
+    unexplained: int,
+) -> tuple[Order, int, int, int, float | None, float | None] | None:
+    candidates: list[tuple[Order, int, int, int, float | None, float | None]] = []
+    for order in orders:
+        if order.symbol != symbol or order.status is not OrderStatus.CANCELLED:
+            continue
+        prior = old_orders.get(order.order_id)
+        if prior is None:
+            continue
+        old_qty, old_filled, old_avg, old_arrival = prior
+        if order.filled_qty not in (0, old_filled) or order.qty >= old_qty:
+            continue
+        missing_fill = (old_qty - order.qty) - old_filled
+        if missing_fill <= 0:
+            continue
+        signed = missing_fill if order.side is OrderSide.BUY else -missing_fill
+        if signed == unexplained:
+            candidates.append((order, missing_fill, old_qty, old_filled, old_avg, old_arrival))
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def _resolve_reconcile_price(
+    db: sqlite3.Connection,
+    order: Order,
+    old_arrival: float | None,
+) -> float | None:
+    quote_row = db.execute(
+        "SELECT last_price FROM quotes WHERE symbol=?", (order.symbol,)
+    ).fetchone()
+    quote_price = float(quote_row["last_price"]) if quote_row is not None else None
+    price = next(
+        (
+            float(p)
+            for p in (old_arrival, order.arrival_price, order.limit_price, quote_price)
+            if p is not None and p > 0
+        ),
+        None,
+    )
+    return round(price, 4) if price is not None else None
+
+
+def _reconcile_partial_cancels(
+    db: sqlite3.Connection,
+    orders: Sequence[Order],
+    old_positions: Mapping[str, int],
+    new_positions: Mapping[str, int],
+    old_orders: Mapping[str, tuple[int, int, float | None, float | None]],
+    fills: list[Fill],
+    *,
+    at: datetime,
+) -> None:
+    """Recover fills lost when moomoo shrinks a partially filled order's qty upon cancellation."""
+    explained: defaultdict[str, int] = defaultdict(int)
+    for fill in fills:
+        explained[fill.symbol] += fill.qty if fill.side is OrderSide.BUY else -fill.qty
+    for symbol in sorted(set(old_positions) | set(new_positions)):
+        unexplained = (new_positions.get(symbol, 0) - old_positions.get(symbol, 0)) - explained[
+            symbol
+        ]
+        if unexplained == 0:
+            continue
+        match = _matching_partial_cancel(orders, old_orders, symbol=symbol, unexplained=unexplained)
+        if match is None:
+            continue
+        order, missing_fill, old_qty, old_filled, old_avg, old_arrival = match
+        fill_price = _resolve_reconcile_price(db, order, old_arrival)
+        if fill_price is None:
+            logger.warning(
+                "cannot reconcile partial-fill-on-cancel for %s order %s: no positive price",
+                symbol,
+                order.order_id,
+            )
+            continue
+        new_cum = old_filled + missing_fill
+        inserted = db.execute(
+            "INSERT OR IGNORE INTO fills VALUES (?,?,?,?,?,?,?,?)",
+            (
+                order.order_id,
+                new_cum,
+                order.symbol,
+                order.side.value,
+                missing_fill,
+                fill_price,
+                _us(order.updated_at),
+                order.ref,
+            ),
+        ).rowcount
+        if not inserted:
+            continue
+        prior_total = (old_avg or 0.0) * old_filled
+        new_avg = round((prior_total + fill_price * missing_fill) / new_cum, 4)
+        reconciled = order.model_copy(
+            update={"qty": old_qty, "filled_qty": new_cum, "avg_fill_price": new_avg}
+        )
+        db.execute(
+            "UPDATE orders SET qty=?, filled_qty=?, avg_fill_price=? WHERE order_id=?",
+            (old_qty, new_cum, new_avg, order.order_id),
+        )
+        _insert_order_event(db, reconciled, seen_at=at, source="sync")
+        fills.append(
+            Fill(
+                order_id=order.order_id,
+                symbol=order.symbol,
+                side=order.side,
+                qty=missing_fill,
+                price=fill_price,
+                ts=order.updated_at,
+                ref=order.ref,
+            )
+        )
+        logger.warning(
+            "reconciled partial-fill-on-cancel: %s %s %d @ %.4f (%s, order %s shrank %d -> %d)",
+            order.side.value,
+            order.symbol,
+            missing_fill,
+            fill_price,
+            order.ref,
+            order.order_id,
+            old_qty,
+            order.qty,
+        )
 
 
 def _new_fill(order: Order, old_qty: int, old_avg: float) -> Fill | None:

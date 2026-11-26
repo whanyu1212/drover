@@ -1889,3 +1889,42 @@ async def test_buys_wait_for_rebased_risk(
     assert "daily risk baseline is still provisional" in decision.rejection_reason
     final, _ = risk.update_risk_mode(at=clock.now)
     assert final.mode is PortfolioRiskMode.HALTED
+
+
+async def test_skipped_band_records_once_per_episode(
+    env: tuple[FakeBroker, StateStore, RiskEngine, OrderExecutor, Lane0Runner],
+    clock: Clock,
+) -> None:
+    """Consecutive SKIPPED_BAND passes emit one event per episode until the price or plan resets."""
+    broker, store, risk, executor, _ = env
+    risk.update_risk_mode(at=clock.now)
+    risk.evaluate_plan(
+        _target(limit_band=(99.0, 101.0)), tradable_symbols={"US.NVDA"}, at=clock.now
+    )
+
+    broker.set_quote(_quote("US.NVDA", 102.0, clock.now))
+    await _poller(broker, store, clock).poll_quotes()
+    for _ in range(3):
+        actions, _ = await executor.converge(at=clock.now)
+        assert [(a.symbol, a.kind) for a in actions] == [("US.NVDA", ActionKind.SKIPPED_BAND)]
+        clock.now += timedelta(seconds=5)
+    events = [e for e in store.dashboard_state().execution_events if e.kind == "SKIPPED_BAND"]
+    assert len(events) == 1
+
+    # Price re-enters the band (or a new plan_id takes over), then leaves again -> second episode.
+    broker.set_quote(_quote("US.NVDA", 100.5, clock.now))
+    await _poller(broker, store, clock).poll_quotes()
+    placed, _ = await executor.converge(at=clock.now)
+    assert [(a.symbol, a.kind) for a in placed] == [("US.NVDA", ActionKind.PLACED)]
+    await executor.cancel_all_open(at=clock.now)
+    clock.now += timedelta(seconds=5)
+
+    broker.set_quote(_quote("US.NVDA", 102.0, clock.now))
+    await _poller(broker, store, clock).poll_quotes()
+    risk.evaluate_plan(
+        _target(limit_band=(99.0, 101.0)), tradable_symbols={"US.NVDA"}, at=clock.now
+    )
+    actions, _ = await executor.converge(at=clock.now)
+    assert [(a.symbol, a.kind) for a in actions] == [("US.NVDA", ActionKind.SKIPPED_BAND)]
+    events = [e for e in store.dashboard_state().execution_events if e.kind == "SKIPPED_BAND"]
+    assert len(events) == 2

@@ -33,6 +33,7 @@ from drover.core.models import (
     WatchlistEntry,
 )
 from drover.core.store import STATE_SCHEMA_VERSION, AccountBindingError, StateStore
+from drover.research.attribution import build_session_report
 
 T0 = datetime(2026, 11, 16, 15, 0, tzinfo=UTC)
 
@@ -1578,3 +1579,267 @@ def test_agent_identity_round_trip(store: StateStore) -> None:
         "b" * 64,
         "1.0.17",
     )
+
+
+def test_reconciles_cancelled_sell_partial_fill(store: StateStore) -> None:
+    """Recover a sell fill when moomoo shrinks a cancelled order's qty without cum_qty."""
+    nke_buy = _order(
+        order_id="10",
+        symbol="US.NKE",
+        side=OrderSide.BUY,
+        qty=107,
+        limit_price=36.92,
+        status=OrderStatus.FILLED,
+        status_code=4,
+        filled_qty=107,
+        avg_fill_price=36.919,
+        ref="plan-1:1",
+    )
+    store.upsert_quotes([_quote("US.NKE", 36.71)], received_at=T0)
+    store.publish_account(
+        [nke_buy],
+        [Position(symbol="US.NKE", qty=107, avg_cost=36.919, market_value=3927.97)],
+        _cash(),
+        at=T0,
+    )
+
+    sell_submitted = _order(
+        order_id="20",
+        symbol="US.NKE",
+        side=OrderSide.SELL,
+        qty=107,
+        limit_price=36.65,
+        status=OrderStatus.SUBMITTED,
+        status_code=2,
+        filled_qty=0,
+        avg_fill_price=None,
+        arrival_price=36.71,
+        ref="plan-2:1",
+        created_at=T0 + timedelta(minutes=1),
+        updated_at=T0 + timedelta(minutes=1),
+    )
+    store.record_submitted_order(sell_submitted, seen_at=T0 + timedelta(minutes=1))
+
+    # Moomoo reports the cancelled remainder (qty=27, cum_qty=0) after 80 shares filled.
+    cancelled_remainder = sell_submitted.model_copy(
+        update={
+            "qty": 27,
+            "status": OrderStatus.CANCELLED,
+            "status_code": 5,
+            "filled_qty": 0,
+            "avg_fill_price": None,
+            "arrival_price": None,
+            "updated_at": T0 + timedelta(minutes=2),
+        }
+    )
+    sync1_fills = store.publish_account(
+        [nke_buy, cancelled_remainder],
+        [Position(symbol="US.NKE", qty=27, avg_cost=36.919, market_value=991.17)],
+        _cash(),
+        at=T0 + timedelta(minutes=2),
+    )
+    assert [(f.order_id, f.qty, f.price) for f in sync1_fills] == [("20", 80, 36.71)]
+
+    # Subsequent syncs repeating the shrunken cancel must not overwrite the reconciled fill.
+    sync2_fills = store.publish_account(
+        [nke_buy, cancelled_remainder],
+        [Position(symbol="US.NKE", qty=27, avg_cost=36.919, market_value=991.17)],
+        _cash(),
+        at=T0 + timedelta(minutes=3),
+    )
+    assert sync2_fills == []
+    reconciled_order = next(o for o in store.orders() if o.order_id == "20")
+    assert (reconciled_order.qty, reconciled_order.filled_qty, reconciled_order.avg_fill_price) == (
+        107,
+        80,
+        36.71,
+    )
+
+    replacement_fill = _order(
+        order_id="21",
+        symbol="US.NKE",
+        side=OrderSide.SELL,
+        qty=27,
+        limit_price=36.65,
+        status=OrderStatus.FILLED,
+        status_code=4,
+        filled_qty=27,
+        avg_fill_price=36.71,
+        ref="plan-2:2",
+        created_at=T0 + timedelta(minutes=3),
+        updated_at=T0 + timedelta(minutes=4),
+    )
+    store.publish_account(
+        [nke_buy, cancelled_remainder, replacement_fill], [], _cash(), at=T0 + timedelta(minutes=4)
+    )
+    activity = store.session_activity(T0 - timedelta(hours=1), T0 + timedelta(hours=1))
+    report = build_session_report(
+        activity,
+        positions=[],
+        quotes={"US.NKE": _quote("US.NKE", 36.71)},
+        session_date=T0.date(),
+        window_start=T0,
+        window_end=T0 + timedelta(hours=1),
+    )
+    [nke_attr] = [s for s in report.symbols if s.symbol == "US.NKE"]
+    assert (nke_attr.start_qty, nke_attr.bought_qty, nke_attr.sold_qty) == (0, 107, 107)
+    assert nke_attr.realized_pnl is not None
+
+
+def test_reconciles_cancelled_buy_partial_fill(store: StateStore) -> None:
+    """Recover a buy fill when moomoo shrinks a cancelled order's qty without cum_qty."""
+    store.publish_account([], [], _cash(), at=T0)
+    buy_submitted = _order(
+        order_id="30",
+        symbol="US.AAPL",
+        side=OrderSide.BUY,
+        qty=50,
+        limit_price=100.5,
+        arrival_price=100.2,
+        created_at=T0 + timedelta(minutes=1),
+        updated_at=T0 + timedelta(minutes=1),
+    )
+    store.record_submitted_order(buy_submitted, seen_at=T0 + timedelta(minutes=1))
+
+    cancelled_remainder = buy_submitted.model_copy(
+        update={
+            "qty": 20,
+            "status": OrderStatus.CANCELLED,
+            "status_code": 5,
+            "arrival_price": None,
+            "updated_at": T0 + timedelta(minutes=2),
+        }
+    )
+    fills = store.publish_account(
+        [cancelled_remainder],
+        [Position(symbol="US.AAPL", qty=30, avg_cost=100.2, market_value=3006.0)],
+        _cash(),
+        at=T0 + timedelta(minutes=2),
+    )
+    assert [(f.order_id, f.side, f.qty, f.price) for f in fills] == [
+        ("30", OrderSide.BUY, 30, 100.2)
+    ]
+    [stored] = store.orders()
+    assert (stored.qty, stored.filled_qty, stored.avg_fill_price) == (50, 30, 100.2)
+
+
+def test_skips_reconciliation_when_ambiguous(store: StateStore) -> None:
+    """Two cancelled orders matching the same unexplained delta must not fabricate a fill."""
+    store.publish_account(
+        [],
+        [Position(symbol="US.AAPL", qty=20, avg_cost=100.0, market_value=2000.0)],
+        _cash(),
+        at=T0,
+    )
+    o1 = _order(order_id="40", side=OrderSide.SELL, qty=10, ref="plan-1:1")
+    o2 = _order(order_id="41", side=OrderSide.SELL, qty=10, ref="plan-2:1")
+    store.record_submitted_order(o1, seen_at=T0)
+    store.record_submitted_order(o2, seen_at=T0)
+
+    c1 = o1.model_copy(update={"qty": 5, "status": OrderStatus.CANCELLED, "status_code": 5})
+    c2 = o2.model_copy(update={"qty": 5, "status": OrderStatus.CANCELLED, "status_code": 5})
+    fills = store.publish_account(
+        [c1, c2],
+        [Position(symbol="US.AAPL", qty=15, avg_cost=100.0, market_value=1500.0)],
+        _cash(),
+        at=T0 + timedelta(minutes=1),
+    )
+    assert fills == []
+    assert store.fills() == []
+
+
+def test_skips_reconciliation_on_initial_sync(store: StateStore) -> None:
+    """The initial account sync on a fresh store must never fabricate synthetic fills."""
+    prior_order = _order(order_id="50", side=OrderSide.BUY, qty=10, ref="plan-1:1")
+    store.record_submitted_order(prior_order, seen_at=T0)
+    cancelled = prior_order.model_copy(
+        update={"qty": 4, "status": OrderStatus.CANCELLED, "status_code": 5}
+    )
+
+    fills = store.publish_account(
+        [cancelled],
+        [Position(symbol="US.AAPL", qty=6, avg_cost=100.0, market_value=600.0)],
+        _cash(),
+        at=T0 + timedelta(minutes=1),
+    )
+    assert fills == []
+    assert store.fills() == []
+
+
+@pytest.mark.parametrize("reported_cum_qty", [0, 30])
+def test_reconciles_cancelled_order_after_prior_partial_fill(
+    store: StateStore, reported_cum_qty: int
+) -> None:
+    """Recover incremental fill when an already-partially-filled order shrinks on cancel."""
+    store.publish_account(
+        [],
+        [Position(symbol="US.NKE", qty=107, avg_cost=36.92, market_value=3950.44)],
+        _cash(),
+        at=T0,
+    )
+    submitted = _order(
+        order_id="60",
+        symbol="US.NKE",
+        side=OrderSide.SELL,
+        qty=107,
+        limit_price=36.65,
+        arrival_price=36.75,
+        ref="plan-3:1",
+        created_at=T0 + timedelta(minutes=1),
+        updated_at=T0 + timedelta(minutes=1),
+    )
+    store.record_submitted_order(submitted, seen_at=T0 + timedelta(minutes=1))
+
+    partial_30 = submitted.model_copy(
+        update={
+            "status": OrderStatus.PARTIALLY_FILLED,
+            "status_code": 3,
+            "filled_qty": 30,
+            "avg_fill_price": 36.70,
+            "updated_at": T0 + timedelta(minutes=2),
+        }
+    )
+    first_fills = store.publish_account(
+        [partial_30],
+        [Position(symbol="US.NKE", qty=77, avg_cost=36.92, market_value=2842.84)],
+        _cash(),
+        at=T0 + timedelta(minutes=2),
+    )
+    assert [(f.qty, f.price) for f in first_fills] == [(30, 36.70)]
+
+    # 50 more fill, then cancel shrinks qty to 27 (either wiping cum_qty=0 or keeping cum_qty=30).
+    cancelled = submitted.model_copy(
+        update={
+            "qty": 27,
+            "status": OrderStatus.CANCELLED,
+            "status_code": 5,
+            "filled_qty": reported_cum_qty,
+            "avg_fill_price": 36.70 if reported_cum_qty else None,
+            "arrival_price": None,
+            "updated_at": T0 + timedelta(minutes=3),
+        }
+    )
+    second_fills = store.publish_account(
+        [cancelled],
+        [Position(symbol="US.NKE", qty=27, avg_cost=36.92, market_value=996.84)],
+        _cash(),
+        at=T0 + timedelta(minutes=3),
+    )
+    assert [(f.order_id, f.qty, f.price) for f in second_fills] == [("60", 50, 36.75)]
+    [stored] = store.orders()
+    assert (stored.qty, stored.filled_qty) == (107, 80)
+    assert stored.avg_fill_price == round((36.70 * 30 + 36.75 * 50) / 80, 4)
+    assert [(f.qty, f.price) for f in store.fills()] == [(30, 36.70), (50, 36.75)]
+
+    # Repeating the shrunken cancel must stay idempotent.
+    assert (
+        store.publish_account(
+            [cancelled],
+            [Position(symbol="US.NKE", qty=27, avg_cost=36.92, market_value=996.84)],
+            _cash(),
+            at=T0 + timedelta(minutes=4),
+        )
+        == []
+    )
+    [stored_after] = store.orders()
+    assert (stored_after.qty, stored_after.filled_qty) == (107, 80)
