@@ -891,3 +891,42 @@ async def test_on_tick_auth_error_does_not_reinvoke_on_tick(
         await asyncio.wait_for(ingestor.run(stop, on_tick=on_tick), timeout=5)
 
     assert calls == 1
+
+
+async def test_normal_shutdown_flushes_pending_fills(store: StateStore, clock: Clock) -> None:
+    """Fills buffered while `on_tick` runs must be flushed when `stop` is set."""
+    quote_tick_entered = asyncio.Event()
+
+    class DelayedAccountBroker(FakeBroker):
+        async def get_cash(self) -> CashBalance:
+            await quote_tick_entered.wait()
+            return await super().get_cash()
+
+    broker = DelayedAccountBroker(clock=clock)
+    broker.set_quote(_quote("US.AAPL"))
+    order_id = await broker.place_limit_order(_buy("US.AAPL", 4, "plan-5:1"))
+    broker.fill(order_id, 4, 100.0)
+
+    ingestor = Ingestor(
+        broker,
+        store,
+        ["US.AAPL"],
+        IngestionConfig(quote_every_s=60, account_every_s=60),
+        clock,
+        regime_symbols=(),
+    )
+    stop = asyncio.Event()
+    seen: list[TickUpdate] = []
+
+    async def on_tick(update: TickUpdate) -> None:
+        seen.append(update)
+        if update.quotes and not update.fills:
+            quote_tick_entered.set()
+            while store.last_account_update() is None:
+                await asyncio.sleep(0.005)
+            await asyncio.sleep(0)
+            stop.set()
+
+    await asyncio.wait_for(ingestor.run(stop, on_tick=on_tick), timeout=5)
+
+    assert [f.qty for u in seen for f in u.fills] == [4]

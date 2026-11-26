@@ -447,8 +447,8 @@ class Ingestor:
                 delivery_stop.set()
                 dirty.set()
                 await delivery_task
+            await self._flush_pending(on_tick)
             if poller_auth_error is not None:
-                await self._flush_pending(on_tick)
                 logger.exception(
                     "broker login lost; stopping ingestion", exc_info=poller_auth_error
                 )
