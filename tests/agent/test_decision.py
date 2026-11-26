@@ -407,8 +407,12 @@ def test_prompt_and_tool_schemas_document_us_prefix_and_keep_null_weight(tmp_pat
     assert "omit\n    target_weight (pass null, never 0)" in SYSTEM_PROMPT
     assert "Opening-gap & ORB patience:" in SYSTEM_PROMPT
     assert "Extension & sizing discipline:" in SYSTEM_PROMPT
+    assert "6-8% starter weight" in SYSTEM_PROMPT
+    assert "40-70% gross exposure" in SYSTEM_PROMPT
     assert "Stop & take-profit discipline:" in SYSTEM_PROMPT
-    assert "trim 1/3 to 1/2 into strength" in SYSTEM_PROMPT
+    assert "do not trim before +4.0%" in SYSTEM_PROMPT
+    assert "take at most 1/3" in SYSTEM_PROMPT
+    assert "3% runner weight" in SYSTEM_PROMPT
 
     plan_schema = PlanUpdate.model_json_schema()
     props = plan_schema["properties"]
