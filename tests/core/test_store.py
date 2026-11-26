@@ -1638,7 +1638,7 @@ def test_reconciles_cancelled_sell_partial_fill(store: StateStore) -> None:
         _cash(),
         at=T0 + timedelta(minutes=2),
     )
-    assert [(f.order_id, f.qty, f.price) for f in sync1_fills] == [("20", 80, 36.71)]
+    assert [(f.order_id, f.qty, f.price) for f in sync1_fills] == [("20", 80, 36.65)]
 
     # Subsequent syncs repeating the shrunken cancel must not overwrite the reconciled fill.
     sync2_fills = store.publish_account(
@@ -1652,7 +1652,7 @@ def test_reconciles_cancelled_sell_partial_fill(store: StateStore) -> None:
     assert (reconciled_order.qty, reconciled_order.filled_qty, reconciled_order.avg_fill_price) == (
         107,
         80,
-        36.71,
+        36.65,
     )
 
     replacement_fill = _order(
@@ -1717,10 +1717,10 @@ def test_reconciles_cancelled_buy_partial_fill(store: StateStore) -> None:
         at=T0 + timedelta(minutes=2),
     )
     assert [(f.order_id, f.side, f.qty, f.price) for f in fills] == [
-        ("30", OrderSide.BUY, 30, 100.2)
+        ("30", OrderSide.BUY, 30, 100.5)
     ]
     [stored] = store.orders()
-    assert (stored.qty, stored.filled_qty, stored.avg_fill_price) == (50, 30, 100.2)
+    assert (stored.qty, stored.filled_qty, stored.avg_fill_price) == (50, 30, 100.5)
 
 
 def test_skips_reconciliation_when_ambiguous(store: StateStore) -> None:
@@ -1825,11 +1825,11 @@ def test_reconciles_cancelled_order_after_prior_partial_fill(
         _cash(),
         at=T0 + timedelta(minutes=3),
     )
-    assert [(f.order_id, f.qty, f.price) for f in second_fills] == [("60", 50, 36.75)]
+    assert [(f.order_id, f.qty, f.price) for f in second_fills] == [("60", 50, 36.65)]
     [stored] = store.orders()
     assert (stored.qty, stored.filled_qty) == (107, 80)
-    assert stored.avg_fill_price == round((36.70 * 30 + 36.75 * 50) / 80, 4)
-    assert [(f.qty, f.price) for f in store.fills()] == [(30, 36.70), (50, 36.75)]
+    assert stored.avg_fill_price == round((36.70 * 30 + 36.65 * 50) / 80, 4)
+    assert [(f.qty, f.price) for f in store.fills()] == [(30, 36.70), (50, 36.65)]
 
     # Repeating the shrunken cancel must stay idempotent.
     assert (
@@ -1843,3 +1843,57 @@ def test_reconciles_cancelled_order_after_prior_partial_fill(
     )
     [stored_after] = store.orders()
     assert (stored_after.qty, stored_after.filled_qty) == (107, 80)
+
+
+@pytest.mark.parametrize(
+    ("side", "limit_price", "start_qty", "end_qty"),
+    [
+        (OrderSide.BUY, 99.9, 0, 10),
+        (OrderSide.SELL, 100.1, 20, 10),
+    ],
+)
+def test_reconciled_passive_order_price_stays_within_limit(
+    store: StateStore,
+    side: OrderSide,
+    limit_price: float,
+    start_qty: int,
+    end_qty: int,
+) -> None:
+    """Reconciled passive-order fills must respect the order's limit rather than arrival_price."""
+    initial_positions = (
+        [Position(symbol="US.AAPL", qty=start_qty, avg_cost=100.0, market_value=start_qty * 100.0)]
+        if start_qty > 0
+        else []
+    )
+    store.publish_account([], initial_positions, _cash(), at=T0)
+    submitted = _order(
+        order_id="70",
+        symbol="US.AAPL",
+        side=side,
+        qty=20,
+        limit_price=limit_price,
+        arrival_price=100.0,
+        created_at=T0 + timedelta(minutes=1),
+        updated_at=T0 + timedelta(minutes=1),
+    )
+    store.record_submitted_order(submitted, seen_at=T0 + timedelta(minutes=1))
+
+    cancelled = submitted.model_copy(
+        update={
+            "qty": 10,
+            "status": OrderStatus.CANCELLED,
+            "status_code": 5,
+            "arrival_price": None,
+            "updated_at": T0 + timedelta(minutes=2),
+        }
+    )
+    [fill] = store.publish_account(
+        [cancelled],
+        [Position(symbol="US.AAPL", qty=end_qty, avg_cost=100.0, market_value=end_qty * 100.0)],
+        _cash(),
+        at=T0 + timedelta(minutes=2),
+    )
+    if side is OrderSide.BUY:
+        assert fill.price <= limit_price
+    else:
+        assert fill.price >= limit_price

@@ -2486,6 +2486,9 @@ def _resolve_reconcile_price(
     order: Order,
     old_arrival: float | None,
 ) -> float | None:
+    """Pick a limit-compliant fill price estimate when moomoo drops cum_qty/avg_fill_price."""
+    if order.limit_price is not None and order.limit_price > 0:
+        return round(float(order.limit_price), 4)
     quote_row = db.execute(
         "SELECT last_price FROM quotes WHERE symbol=?", (order.symbol,)
     ).fetchone()
@@ -2493,7 +2496,7 @@ def _resolve_reconcile_price(
     price = next(
         (
             float(p)
-            for p in (old_arrival, order.arrival_price, order.limit_price, quote_price)
+            for p in (quote_price, old_arrival, order.arrival_price)
             if p is not None and p > 0
         ),
         None,
@@ -2571,7 +2574,8 @@ def _reconcile_partial_cancels(
             )
         )
         logger.warning(
-            "reconciled partial-fill-on-cancel: %s %s %d @ %.4f (%s, order %s shrank %d -> %d)",
+            "reconciled partial-fill-on-cancel (estimated price): %s %s %d @ %.4f "
+            "(%s, order %s shrank %d -> %d)",
             order.side.value,
             order.symbol,
             missing_fill,
