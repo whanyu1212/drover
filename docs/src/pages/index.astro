@@ -15,6 +15,9 @@ const slides = [
   { id: 'day', label: 'A sample trade' },
   { id: 'deploy', label: 'Deployment' },
   { id: 'reliability', label: 'Built for the real world' },
+  { id: 'week1', label: 'Week 1 live' },
+  { id: 'fixes', label: 'Fixed in flight' },
+  { id: 'lessons', label: 'Lessons learned' },
 ];
 const total = String(slides.length).padStart(2, '0');
 /** Whiteboard chips on slide 04, in the order runtime.ts cycles through its events. */
@@ -29,7 +32,7 @@ const runtimeChips = [
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="description" content="Drover: AI writes the trading plan, Python handles risk and execution. Nine-slide overview." />
+    <meta name="description" content="Drover: AI writes the trading plan, Python handles risk and execution. Twelve-slide overview." />
     <link rel="icon" type="image/svg+xml" href={withBase('favicon.svg')} />
     <style is:inline set:html={session.revealCss}></style>
     <title>drover · AI writes the plan. Code makes the trade.</title>
@@ -472,6 +475,159 @@ const runtimeChips = [
               <p>Mid-session 401s refresh once and force a halt on failure; stale quotes block buys; restart reconciliation prevents duplicate orders; halt writes are cancellation-safe.</p>
             </li>
           </ol>
+        </section>
+
+        <section class="deck-slide" tabindex="-1" id="week1" aria-labelledby="week1-title">
+          <p class="deck-eyebrow">10 / Week 1 live</p>
+          <h2 id="week1-title">Four live sessions. <br />Tight drawdowns, green finish.</h2>
+          <p class="deck-lede">Nov 23–27 on the challenge paper account: hard guardrails capped Week 1 loss at −0.57% while the last two sessions turned positive.</p>
+          <div class="deck-w1-grid">
+            <div class="deck-w1-chart-card">
+              <div class="deck-w1-chart-head">
+                <span class="deck-label">Daily net return</span>
+                <span class="deck-w1-legend"><span><i class="is-neg"></i>loss</span><span><i class="is-pos"></i>gain</span></span>
+              </div>
+              <svg class="deck-w1-svg" viewBox="0 0 480 196" role="img" aria-label="Daily net return bar chart: Monday −0.61%, Tuesday −0.09%, Wednesday +0.19%, Friday +0.04%">
+                <line class="w1-grid" x1="48" y1="36" x2="462" y2="36" />
+                <line class="w1-base" x1="48" y1="68" x2="462" y2="68" />
+                <line class="w1-grid" x1="48" y1="116" x2="462" y2="116" />
+                <line class="w1-grid" x1="48" y1="164" x2="462" y2="164" />
+                <text class="w1-axis" x="40" y="40" text-anchor="end">+0.2%</text>
+                <text class="w1-axis" x="40" y="72" text-anchor="end">0%</text>
+                <text class="w1-axis" x="40" y="120" text-anchor="end">−0.3%</text>
+                <text class="w1-axis" x="40" y="168" text-anchor="end">−0.6%</text>
+
+                <rect class="w1-bar is-neg" x="78" y="68" width="54" height="98" rx="5" />
+                <text class="w1-val is-neg" x="105" y="185" text-anchor="middle">−0.61%</text>
+
+                <rect class="w1-bar is-neg" x="176" y="68" width="54" height="14" rx="5" />
+                <text class="w1-val is-neg" x="203" y="99" text-anchor="middle">−0.09%</text>
+
+                <rect class="w1-bar is-pos" x="274" y="38" width="54" height="30" rx="5" />
+                <text class="w1-val is-pos" x="301" y="29" text-anchor="middle">+0.19%</text>
+
+                <rect class="w1-bar is-pos" x="372" y="61" width="54" height="7" rx="4" />
+                <text class="w1-val is-pos" x="399" y="52" text-anchor="middle">+0.04%</text>
+              </svg>
+              <div class="deck-w1-days">
+                <div><strong>Mon 11/23</strong><span>SPY −0.07%</span><span>DD 0.76%</span></div>
+                <div><strong>Tue 11/24</strong><span>SPY +0.58%</span><span>DD 0.29%</span></div>
+                <div><strong>Wed 11/25</strong><span>SPY +2.07%</span><span>DD 0.26%</span></div>
+                <div><strong>Fri 11/27</strong><span>SPY +0.47%</span><span>DD 0.17%</span></div>
+              </div>
+            </div>
+
+            <div class="deck-w1-stats">
+              <div class="deck-w1-stat">
+                <span class="deck-label">Week 1 P&amp;L</span>
+                <strong class="is-warn">−0.57%</strong>
+                <small>$99,984 → $99,417 · SPY +3.06%</small>
+              </div>
+              <div class="deck-w1-stat">
+                <span class="deck-label">Risk mode</span>
+                <strong class="is-ok">NORMAL</strong>
+                <small>0 Defensive / Halted trips</small>
+              </div>
+              <div class="deck-w1-stat">
+                <span class="deck-label">Order integrity</span>
+                <strong class="is-ok">0 / 0</strong>
+                <small>0 stale buys · 0 duplicate refs</small>
+              </div>
+              <div class="deck-w1-stat">
+                <span class="deck-label">Early-close gate</span>
+                <strong>5 exits</strong>
+                <small>12:45 ET Fri · TSLA held w/ $393 stop</small>
+              </div>
+            </div>
+          </div>
+          <p class="deck-note">Challenge paper account (Nov 23–27, 2026; Nov 26 Thanksgiving). Overnight carry into Friday added +$75; cash stayed &gt;90% at close while validating execution.</p>
+        </section>
+
+        <section class="deck-slide" tabindex="-1" id="fixes" aria-labelledby="fixes-title">
+          <p class="deck-eyebrow">11 / Fixed in flight</p>
+          <h2 id="fixes-title">Every rough edge got fixed <br />between sessions.</h2>
+          <p class="deck-lede">Real market feeds exposed issues synthetic tests missed. Each overnight release showed up directly in the next day’s telemetry.</p>
+          <ol class="deck-fixes-grid">
+            <li class="deck-fix-card">
+              <div class="deck-fix-head">
+                <span class="deck-label">Entry &amp; risk discipline</span>
+                <code>#86 · #87 · #89</code>
+              </div>
+              <p class="deck-fix-delta"><span>Max DD</span> <b>0.76%</b> <i>→</i> <b class="is-ok">0.17%</b></p>
+              <p class="deck-fix-desc">Added entry-pace guards, ORB discipline, chase caps, post-stop cooldowns, screener sector diversity, watch-level hysteresis, and overnight cushions.</p>
+            </li>
+            <li class="deck-fix-card">
+              <div class="deck-fix-head">
+                <span class="deck-label">Feed &amp; broker resilience</span>
+                <code>#88 · #96 · #97</code>
+              </div>
+              <p class="deck-fix-delta"><span>Stale gaps</span> <b>20+</b> <i>→</i> <b class="is-ok">1</b> <em>·</em> <span>Fills</span> <b>68%</b> <i>→</i> <b class="is-ok">100%</b></p>
+              <p class="deck-fix-desc">Decoupled 5-second quote polling from slower account/bar refreshes, retried rate-limited reads, skipped fresh daily-bar rebuilds, and reconciled partial-fill-on-cancel races.</p>
+            </li>
+            <li class="deck-fix-card">
+              <div class="deck-fix-head">
+                <span class="deck-label">LLM wake &amp; cost control</span>
+                <code>#90</code>
+              </div>
+              <p class="deck-fix-delta"><span>Credits</span> <b>131.9</b> <i>→</i> <b class="is-ok">39.8 / 22.0</b> <em>(−75%)</em></p>
+              <p class="deck-fix-desc">Rate-limited flat-symbol BAR_CLOSE and NEWS wakes — cutting agent runs from 989 (Mon) to 255 (Wed) and 137 (Fri half-day) while slippage improved from −25.9 to −3.7 / −5.7 bps.</p>
+            </li>
+            <li class="deck-fix-card deck-fix-card-ai">
+              <div class="deck-fix-head">
+                <span class="deck-label">Sizing &amp; observability</span>
+                <code>#91–#95 · #98</code>
+              </div>
+              <p class="deck-fix-delta"><span>Starter sizing</span> <b class="is-ai">↑</b> <em>·</em> <span>Replay</span> <b class="is-ok">Live</b></p>
+              <p class="deck-fix-desc">Raised starter sizing, constructive deployment, and winner-trim thresholds for Week 2, and shipped the decision ledger, discipline scorecard, and recorded-session replay on Drover Live.</p>
+            </li>
+          </ol>
+          <p class="deck-note">All fixes shipped as tested GCE releases between sessions — zero live edits while drover-core was running.</p>
+        </section>
+
+        <section class="deck-slide" tabindex="-1" id="lessons" aria-labelledby="lessons-title">
+          <p class="deck-eyebrow">12 / Lessons learned</p>
+          <h2 id="lessons-title">The guardrails worked. <br />Now comes the alpha.</h2>
+          <p class="deck-lede">Week 1 proved the system degrades safely under real traffic — and made it clear what to tune next.</p>
+          <div class="deck-lessons-grid">
+            <div class="deck-lessons-panel deck-lessons-good">
+              <p class="deck-label">What we did well</p>
+              <ul>
+                <li>
+                  <span class="deck-lesson-badge is-ok" aria-hidden="true">✓</span>
+                  <div><strong>Hard boundaries held</strong><p>NORMAL mode all week, zero stale buys, zero duplicate refs — the code-side fence worked as designed.</p></div>
+                </li>
+                <li>
+                  <span class="deck-lesson-badge is-ok" aria-hidden="true">✓</span>
+                  <div><strong>Fast, auditable iteration</strong><p>SQLite receipts and offline replay let us diagnose Day 1 friction and verify fixes before the next open.</p></div>
+                </li>
+                <li>
+                  <span class="deck-lesson-badge is-ok" aria-hidden="true">✓</span>
+                  <div><strong>Clean calendar &amp; gate handling</strong><p>Navigated Thanksgiving and Friday’s 13:00 ET early close cleanly without manual intervention.</p></div>
+                </li>
+              </ul>
+            </div>
+            <div class="deck-lessons-panel deck-lessons-next">
+              <p class="deck-label">Lessons for Week 2</p>
+              <ul>
+                <li>
+                  <span class="deck-lesson-tag">Infra</span>
+                  <div><strong>Isolate fast polls from slow polls</strong><p>Coupling bar/account fetches with 5 s quotes starved freshness under broker latency; decoupling (#96) fixed it immediately.</p></div>
+                </li>
+                <li>
+                  <span class="deck-lesson-tag">Cost</span>
+                  <div><strong>Event-driven still needs rate limits</strong><p>Unthrottled flat-symbol wakes burned 132 credits on Day 1 without adding edge.</p></div>
+                </li>
+                <li>
+                  <span class="deck-lesson-tag">Sizing</span>
+                  <div><strong>Safety is not alpha</strong><p>Holding &gt;90% cash capped loss at −0.57% but lagged SPY’s +3.06%; #98 now tests constructive sizing over a full 5-day week.</p></div>
+                </li>
+                <li>
+                  <span class="deck-lesson-tag">Broker</span>
+                  <div><strong>Live traffic surfaces hidden edges</strong><p>Overnight gaps (TXN, DLTR) and partial-fill-on-cancel races (#97) only showed up in real sessions — keep auditing the ledger.</p></div>
+                </li>
+              </ul>
+            </div>
+          </div>
           <p class="deck-next-links">
             <a href={dashboardUrl} target="_blank" rel="noopener noreferrer">Open Drover Live ↗</a>
             <a href="https://github.com/whanyu1212/drover" target="_blank" rel="noopener noreferrer">GitHub repository ↗</a>

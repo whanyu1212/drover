@@ -1844,6 +1844,284 @@ html[data-edition="night"] .deck-shot-paper {
 .deck-viz-guard .is-amber {
   color: var(--ed-amber);
 }
+/* Slides 10-12: Week 1 live results, between-session fixes, and retrospective lessons. */
+#week1 .deck-lede,
+#fixes .deck-lede,
+#lessons .deck-lede {
+  max-width: 680px;
+  margin: 20px 0 24px;
+}
+.deck-w1-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+  gap: 18px;
+  max-width: 1120px;
+  margin-top: 20px;
+  align-items: stretch;
+}
+.deck-w1-chart-card,
+.deck-w1-stat,
+.deck-fix-card,
+.deck-lessons-panel {
+  border: 1px solid var(--ed-border);
+  border-radius: 12px;
+  background: var(--ed-surface);
+}
+.deck-w1-chart-card {
+  display: flex;
+  flex-direction: column;
+  padding: 16px 18px;
+}
+.deck-w1-chart-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+.deck-w1-legend {
+  display: inline-flex;
+  gap: 14px;
+  font: 11px var(--ed-mono);
+  color: var(--ed-muted);
+}
+.deck-w1-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.deck-w1-legend i {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+}
+.deck-w1-legend i.is-neg {
+  background: var(--ed-warn);
+}
+.deck-w1-legend i.is-pos {
+  background: var(--ed-logo);
+}
+.deck-w1-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+.deck-w1-svg .w1-grid {
+  stroke: var(--ed-border);
+  stroke-width: 1;
+  stroke-dasharray: 3 4;
+}
+.deck-w1-svg .w1-base {
+  stroke: var(--ed-muted);
+  stroke-width: 1.2;
+}
+.deck-w1-svg .w1-axis {
+  fill: var(--ed-muted);
+  font: 10px var(--ed-mono);
+}
+.deck-w1-svg .w1-bar.is-neg {
+  fill: var(--ed-warn);
+}
+.deck-w1-svg .w1-bar.is-pos {
+  fill: var(--ed-logo);
+}
+.deck-w1-svg .w1-val {
+  font: 500 11.5px var(--ed-mono);
+}
+.deck-w1-svg .w1-val.is-neg {
+  fill: var(--ed-warn);
+}
+.deck-w1-svg .w1-val.is-pos {
+  fill: var(--ed-logo);
+}
+.deck-w1-days {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--ed-border);
+}
+.deck-w1-days > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  text-align: center;
+}
+.deck-w1-days strong {
+  font: 500 12px/1.3 var(--ed-sans);
+  color: var(--ed-fg);
+}
+.deck-w1-days span {
+  font: 11px/1.35 var(--ed-mono);
+  color: var(--ed-muted);
+}
+.deck-w1-stats {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+.deck-w1-stat {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 15px 16px;
+}
+.deck-w1-stat strong {
+  margin: 10px 0 6px;
+  font: 400 clamp(26px, 2.4vw, 34px)/1.1 var(--ed-serif);
+  letter-spacing: -1px;
+  color: var(--ed-fg);
+}
+.deck-w1-stat strong.is-ok {
+  color: var(--ed-logo);
+}
+.deck-w1-stat strong.is-warn {
+  color: var(--ed-warn);
+}
+.deck-w1-stat small {
+  font: 12.5px/1.45 var(--ed-sans);
+  color: var(--ed-muted);
+}
+
+.deck-fixes-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  list-style: none;
+  max-width: 1120px;
+  margin-top: 24px;
+}
+.deck-fix-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 18px 20px;
+  border-top: 2px solid var(--ed-logo);
+}
+.deck-fix-card-ai {
+  border-top-color: var(--ed-ai);
+}
+.deck-fix-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px 10px;
+}
+.deck-fix-head code {
+  flex: none;
+  white-space: nowrap;
+  padding: 2px 7px;
+  border: 1px solid var(--ed-border);
+  border-radius: 5px;
+  background: var(--ed-bg);
+  color: var(--ed-muted);
+  font: 11px var(--ed-mono);
+}
+.deck-fix-delta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  padding: 8px 11px;
+  border: 1px solid var(--ed-border);
+  border-radius: 8px;
+  background: var(--ed-bg);
+  font: 12px/1.4 var(--ed-mono);
+  color: var(--ed-fg);
+}
+.deck-fix-delta span {
+  color: var(--ed-muted);
+}
+.deck-fix-delta b {
+  font-weight: 500;
+}
+.deck-fix-delta i {
+  font-style: normal;
+  color: var(--ed-muted);
+}
+.deck-fix-delta em {
+  font-style: normal;
+  color: var(--ed-muted);
+}
+.deck-fix-delta .is-ok {
+  color: var(--ed-logo);
+}
+.deck-fix-delta .is-ai {
+  color: var(--ed-ai);
+}
+.deck-fix-desc {
+  color: var(--ed-muted);
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.deck-lessons-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr);
+  gap: 20px;
+  max-width: 1120px;
+  margin-top: 24px;
+}
+.deck-lessons-panel {
+  padding: 20px 22px;
+}
+.deck-lessons-good {
+  border-top: 2px solid var(--ed-logo);
+}
+.deck-lessons-next {
+  border-top: 2px solid var(--ed-amber);
+}
+.deck-lessons-panel ul {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  list-style: none;
+  margin-top: 14px;
+}
+.deck-lessons-panel li {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 12px;
+  align-items: start;
+}
+.deck-lesson-badge {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  margin-top: 2px;
+  border-radius: 50%;
+  background: var(--ed-accent-soft);
+  color: var(--ed-logo);
+  font: 600 12px var(--ed-mono);
+}
+.deck-lesson-tag {
+  display: inline-block;
+  min-width: 58px;
+  margin-top: 2px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: var(--ed-amber-soft);
+  color: var(--ed-amber);
+  font: 500 10.5px/1.5 var(--ed-mono);
+  letter-spacing: 0.4px;
+  text-align: center;
+  text-transform: uppercase;
+}
+.deck-lessons-panel strong {
+  display: block;
+  font: 500 15px/1.35 var(--ed-sans);
+  color: var(--ed-fg);
+  margin-bottom: 2px;
+}
+.deck-lessons-panel li p {
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--ed-muted);
+}
 .deck-next-links {
   display: flex;
   flex-wrap: wrap;
@@ -1970,6 +2248,21 @@ html[data-edition="night"] .deck-shot-paper {
   }
   .deck-map {
     margin-top: 18px;
+  }
+  .deck-w1-grid,
+  .deck-fixes-grid,
+  .deck-lessons-grid {
+    margin-top: 18px;
+    gap: 14px;
+  }
+  .deck-w1-chart-card,
+  .deck-fix-card,
+  .deck-lessons-panel {
+    padding: 15px 18px;
+  }
+  .deck-lessons-panel ul {
+    gap: 10px;
+    margin-top: 10px;
   }
   .deck-intro {
     grid-template-columns: minmax(0, 1fr) 320px;
@@ -2168,6 +2461,19 @@ html[data-edition="night"] .deck-shot-paper {
   .deck-pillars {
     grid-template-columns: 1fr;
     gap: 14px;
+  }
+  .deck-w1-grid,
+  .deck-fixes-grid,
+  .deck-lessons-grid {
+    grid-template-columns: 1fr;
+    gap: 14px;
+  }
+  .deck-w1-days {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .deck-w1-stats {
+    grid-template-columns: 1fr;
   }
 }
 @media (prefers-reduced-motion: reduce) {
