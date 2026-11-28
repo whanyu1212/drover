@@ -149,9 +149,9 @@ uv run python scripts/measure_polling.py --account <PAPER_ACCOUNT_ID> --seconds 
 ```bash
 # Local read-only dashboard API + frontend (http://localhost:4321)
 uv run python scripts/run_dashboard.py --db data/drover.db --config data/session.json
-cd web && npm install && PUBLIC_API_URL=http://127.0.0.1:8000 npx astro dev --background
-node --experimental-strip-types --test web/src/lib/*.test.mjs
+(cd web && npm install && PUBLIC_API_URL=http://127.0.0.1:8000 npx astro dev --background)
+node --experimental-strip-types --test 'web/src/lib/*.test.mjs'
 
 # Design deck preview (http://localhost:4322/drover/)
-cd docs && npm install && npx astro dev --background
+(cd docs && npm install && npx astro dev --background)
 ```
