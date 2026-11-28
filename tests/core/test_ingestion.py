@@ -276,6 +276,41 @@ async def test_regime_polled_not_tradable(
     assert store.quote("US.SPY") is not None
 
 
+async def test_closed_zero_position_not_tradable_or_polled(
+    broker: CountingBroker, store: StateStore, clock: Clock
+) -> None:
+    """Off-watchlist qty=0 rows are neither tradable nor polled; held and watchlist ones stay."""
+    store.publish_account(
+        orders=[],
+        positions=[
+            Position(symbol="US.AAPL", qty=0, avg_cost=0.0, market_value=0.0),
+            Position(symbol="US.NVDA", qty=5, avg_cost=100.0, market_value=500.0),
+            Position(symbol="US.PDD", qty=0, avg_cost=0.0, market_value=0.0),
+        ],
+        cash=CashBalance(
+            cash=9_500.0, buying_power=9_500.0, total_assets=10_000.0, market_value=500.0
+        ),
+        at=T0,
+    )
+    for symbol in ("US.AAPL", "US.NVDA", "US.PDD"):
+        broker.set_quote(_quote(symbol))
+        broker.set_bars(symbol, BarInterval.M15, _bars(symbol, [T0 - timedelta(minutes=7)]))
+    ingestor = _ingestor(broker, store, clock)
+
+    assert ingestor.tradable_symbols() == ["US.AAPL", "US.NVDA"]
+    assert ingestor.symbols() == ["US.AAPL", "US.NVDA"]
+
+    await ingestor.poll_quotes()
+    await ingestor.poll_bars()
+
+    assert store.quote("US.PDD") is None
+    assert store.bars("US.PDD", BarInterval.M15, 10) == []
+    assert store.quote("US.NVDA") is not None
+    assert len(store.bars("US.NVDA", BarInterval.M15, 10)) == 1
+    assert store.quote("US.AAPL") is not None
+    assert len(store.bars("US.AAPL", BarInterval.M15, 10)) == 1
+
+
 async def test_fill_recorded_once(broker: CountingBroker, store: StateStore, clock: Clock) -> None:
     ingestor = _ingestor(broker, store, clock)
     order_id = await broker.place_limit_order(_buy("US.AAPL", 10, "plan-1:1"))
