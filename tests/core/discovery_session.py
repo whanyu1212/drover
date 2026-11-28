@@ -281,8 +281,8 @@ async def record_closed_drop(path: Path) -> None:
 
     US.NVDA is entered on its first bar close and exits at its stop before the post-open
     screen, which replaces the watchlist with US.TSLA. The broker keeps the closed position as
-    a zero row, as moomoo does, so US.NVDA stays tradable and its next bar close starts a
-    Decision turn whose KEEP plan is accepted.
+    a zero row, as moomoo does, so US.NVDA must drop out of the tradable and polled sets and
+    its later bar close must not start a Decision turn.
     """
     clock = Clock(STARTED)
     broker = ZeroRowBroker(clock)

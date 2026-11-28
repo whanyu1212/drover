@@ -153,15 +153,16 @@ class Ingestor:
         """Benchmarks and sector ETFs polled for market context."""
         return sorted(self._regime_symbols)
 
+    def _held_symbols(self) -> set[str]:
+        return {position.symbol for position in self._store.positions() if position.qty != 0}
+
     def tradable_symbols(self) -> list[str]:
         """The active session watchlist plus any held position (spec section 4)."""
-        held = {position.symbol for position in self._store.positions()}
-        return sorted(self._watchlist | held)
+        return sorted(self._watchlist | self._held_symbols())
 
     def symbols(self) -> list[str]:
         """Every symbol polled for quotes and bars: regime benchmarks, watchlist and holdings."""
-        held = {position.symbol for position in self._store.positions()}
-        return sorted(self._regime_symbols | self._watchlist | held)
+        return sorted(self._regime_symbols | self._watchlist | self._held_symbols())
 
     async def rebuild(self) -> list[Fill]:
         """Load the broker's state before anything else runs.

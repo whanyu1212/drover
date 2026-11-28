@@ -42,6 +42,7 @@ from tests.core.discovery_session import (
     ADDED,
     ENTRY_AT,
     FILL_AT,
+    PICK,
     PRIMED_BAR_CLOSE,
     RESTART_AT,
     SCREEN_AT,
@@ -344,8 +345,8 @@ async def test_empty_screen_keeps_watchlist(tmp_path: Path, replayed: ReplayedSt
     assert [run.role for run in replayed.runs].count("shortlist") == 1
 
 
-async def test_closed_symbol_stays_tradable(tmp_path: Path) -> None:
-    """A dropped symbol whose position closed earlier that day keeps its accepted turn."""
+async def test_closed_dropped_symbol_ignored(tmp_path: Path) -> None:
+    """A dropped symbol whose position closed earlier that day is not polled or evaluated."""
     path = tmp_path / "closed-drop.db"
     await record_closed_drop(path)
     recording = Recording(path, SESSION_DATE)
@@ -356,8 +357,12 @@ async def test_closed_symbol_stays_tradable(tmp_path: Path) -> None:
     _assert_reproduces(result, recorded)
     assert [intent.ref for intent in result.order_intents] == ["plan-1:1", "plan-2:1"]
     assert result.fills == recorded.fills
-    assert any(
+    assert not any(
         revision.symbol == SYMBOL and revision.updated_at > SCREEN_OUTPUT
+        for revision in result.plan_revisions
+    )
+    assert any(
+        revision.symbol == PICK and revision.updated_at > SCREEN_OUTPUT
         for revision in result.plan_revisions
     )
 
