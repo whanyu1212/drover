@@ -5,6 +5,7 @@ import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 
 from drover.core.ingestion import TickUpdate
 from drover.core.models import (
@@ -21,6 +22,7 @@ from drover.core.models import (
     Urgency,
 )
 from drover.core.store import StateStore
+from drover.core.threading import finish_in_thread
 from drover.execution.executor import (
     ActionKind,
     OrderAction,
@@ -44,21 +46,19 @@ class ReflexOutcome:
 async def record_fill_triggers(store: StateStore, fills: Sequence[Fill]) -> None:
     """Persist `FILL` triggers onto the whiteboard so Lane 2 reviews position changes."""
     for fill in fills:
-        await asyncio.to_thread(
-            store.add_trigger,
-            PendingTrigger(
-                type=TriggerType.FILL,
-                symbol=fill.symbol,
-                ts=fill.ts,
-                details={
-                    "side": fill.side.value,
-                    "qty": fill.qty,
-                    "price": fill.price,
-                    "order_id": fill.order_id,
-                    "ref": fill.ref,
-                },
-            ),
+        trigger = PendingTrigger(
+            type=TriggerType.FILL,
+            symbol=fill.symbol,
+            ts=fill.ts,
+            details={
+                "side": fill.side.value,
+                "qty": fill.qty,
+                "price": fill.price,
+                "order_id": fill.order_id,
+                "ref": fill.ref,
+            },
         )
+        await finish_in_thread(partial(store.add_trigger, trigger), required=False)
 
 
 class Lane0Runner:
@@ -79,7 +79,9 @@ class Lane0Runner:
         if update.fills:
             await self._record_fill_triggers(update.fills)
 
-        risk_state, _ = await asyncio.to_thread(self._risk.update_risk_mode, at=update.at)
+        risk_state, _ = await finish_in_thread(
+            partial(self._risk.update_risk_mode, at=update.at), required=False
+        )
 
         actions: list[OrderAction] = []
         extra_fills: list[Fill] = []
@@ -144,6 +146,7 @@ class Lane0Runner:
     async def _schedule_halt_flattens(self, *, at: datetime, halted_at: datetime | None) -> None:
         positions = await asyncio.to_thread(self._store.positions)
         cfg_hash = self._risk.config.config_hash()
+        plan_updated_at = max(at, halted_at) if halted_at is not None else at
         for pos in positions:
             if pos.qty <= 0:
                 continue
@@ -161,12 +164,15 @@ class Lane0Runner:
                 invalidation="Portfolio entered HALTED mode.",
                 reason=HALT_EXIT_REASON,
             )
-            await asyncio.to_thread(
-                self._store.save_plan,
-                flatten,
-                approved_weight=0.0,
-                updated_at=at,
-                config_hash=cfg_hash,
+            await finish_in_thread(
+                partial(
+                    self._store.save_plan,
+                    flatten,
+                    approved_weight=0.0,
+                    updated_at=plan_updated_at,
+                    config_hash=cfg_hash,
+                ),
+                required=False,
             )
 
     async def _guarded_symbols(self) -> set[str]:
@@ -188,8 +194,14 @@ class Lane0Runner:
         )
         recovered = {symbol for symbol, _ in open_alerts} - keep
         if recovered:
-            await asyncio.to_thread(
-                self._store.resolve_events, ActionKind.STOP_UNPROTECTED.value, recovered, at=at
+            await finish_in_thread(
+                partial(
+                    self._store.resolve_events,
+                    ActionKind.STOP_UNPROTECTED.value,
+                    recovered,
+                    at=at,
+                ),
+                required=False,
             )
 
     async def _check_stops_and_targets(self, *, at: datetime) -> list[str]:
@@ -227,27 +239,28 @@ class Lane0Runner:
                 invalidation=plan.invalidation,
                 reason=f"Lane 0 {kind} triggered at {quote.last_price} (level {level}).",
             )
-            await asyncio.to_thread(
-                self._store.save_plan,
-                exit_update,
-                approved_weight=0.0,
-                updated_at=at,
-                config_hash=cfg_hash,
-            )
-            await asyncio.to_thread(
-                self._store.add_trigger,
-                PendingTrigger(
-                    type=TriggerType.STOP_EXIT,
-                    symbol=plan.symbol,
-                    ts=at,
-                    details={
-                        "kind": kind,
-                        "level": level,
-                        "last_price": quote.last_price,
-                        "qty": held.qty,
-                    },
+            await finish_in_thread(
+                partial(
+                    self._store.save_plan,
+                    exit_update,
+                    approved_weight=0.0,
+                    updated_at=at,
+                    config_hash=cfg_hash,
                 ),
+                required=False,
             )
+            trigger = PendingTrigger(
+                type=TriggerType.STOP_EXIT,
+                symbol=plan.symbol,
+                ts=at,
+                details={
+                    "kind": kind,
+                    "level": level,
+                    "last_price": quote.last_price,
+                    "qty": held.qty,
+                },
+            )
+            await finish_in_thread(partial(self._store.add_trigger, trigger), required=False)
             triggered.append(plan.symbol)
             logger.warning(
                 "Lane 0 %s on %s: last %s crossed %s",

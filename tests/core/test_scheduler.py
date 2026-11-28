@@ -3,7 +3,7 @@ import hashlib
 import sqlite3
 import threading
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -2716,6 +2716,235 @@ async def test_cancelled_apply_keeps_later_exit(tmp_path: Path) -> None:
         PlanStance.EXIT,
         PlanStance.TARGET,
     ]
+
+
+async def _assert_cancel_keeps_save_lock(
+    store: StateStore, lock: asyncio.Lock, start: Callable[[], Coroutine[Any, Any, Any]]
+) -> None:
+    save_started = threading.Event()
+    release_save = threading.Event()
+    save_finished = threading.Event()
+    save_plan = store.save_plan
+
+    def blocked_save(*args: Any, **kwargs: Any) -> Any:
+        save_started.set()
+        release_save.wait(timeout=5.0)
+        try:
+            return save_plan(*args, **kwargs)
+        finally:
+            save_finished.set()
+
+    lock_held_on_arrival: list[bool] = []
+    committed_before_contender: list[bool] = []
+
+    async def contender() -> None:
+        lock_held_on_arrival.append(lock.locked())
+        async with lock:
+            committed_before_contender.append(save_finished.is_set())
+
+    store.save_plan = blocked_save  # type: ignore[method-assign]
+    task = asyncio.create_task(start())
+    try:
+        assert await asyncio.to_thread(save_started.wait, 5.0)
+        task.cancel()
+        contender_task = asyncio.create_task(contender())
+        while not lock_held_on_arrival:
+            await asyncio.sleep(0)
+    finally:
+        release_save.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=5.0)
+    await asyncio.wait_for(contender_task, timeout=5.0)
+    assert lock_held_on_arrival == [True]
+    assert committed_before_contender == [True]
+
+
+async def test_cancelled_overnight_gate_keeps_lock(tmp_path: Path) -> None:
+    """Cancelling an overnight-gate write keeps the execution lock until the write commits."""
+    clock = Clock(datetime(2026, 11, 16, 20, 50, tzinfo=UTC))  # 15:50 ET
+    broker = FakeBroker(cash=1_000_000.0, clock=clock)
+    broker.set_quote(_quote("US.SPY", 600.0, clock.now))
+    broker.set_quote(_quote("US.NVDA", 141.0, clock.now))
+    store = StateStore(tmp_path / "gate-cancel.db")
+    ingestor = Ingestor(
+        broker,
+        store,
+        ("US.NVDA",),
+        IngestionConfig(quote_every_s=0.0, account_every_s=0.0),
+        clock=clock,
+        regime_symbols=("US.SPY",),
+    )
+    await ingestor.rebuild()
+    risk = RiskEngine(store, DEFAULT_RISK_CONFIG)
+    risk.update_risk_mode(at=clock.now)
+    store.save_plan(
+        PlanUpdate(
+            symbol="US.NVDA",
+            stance=PlanStance.TARGET,
+            target_weight=0.10,
+            stop_price=135.0,
+            hold_overnight=False,
+            confidence=0.8,
+            thesis="Intraday target.",
+            invalidation="Below 135.",
+            reason="Target.",
+        ),
+        approved_weight=0.10,
+        updated_at=clock.now,
+    )
+    lock = asyncio.Lock()
+
+    async def noop_runner(
+        role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]
+    ) -> AgentRun:
+        return AgentRun()
+
+    scheduler = ThreeLaneScheduler(
+        store,
+        broker,
+        risk,
+        OrderExecutor(broker, store, DEFAULT_RISK_CONFIG, clock=clock),
+        noop_runner,
+        ingestor.tradable_symbols,
+        ingestor.regime_symbols,
+        clock=clock,
+        execution_lock=lock,
+    )
+
+    await _assert_cancel_keeps_save_lock(
+        store, lock, lambda: scheduler.enforce_overnight_gate(at=clock.now)
+    )
+    active = store.plan("US.NVDA")
+    assert active is not None and active.stance is PlanStance.EXIT
+
+
+async def test_cancelled_lane0_write_keeps_lock(tmp_path: Path) -> None:
+    """Cancelling a Lane 0 stop write keeps the execution lock until the write commits."""
+    clock = Clock(T_OPEN_1012)
+    broker = FakeBroker(cash=1_000_000.0, clock=clock)
+    broker.set_quote(_quote("US.SPY", 600.0, clock.now))
+    broker.set_quote(_quote("US.NVDA", 141.0, clock.now))
+    store = StateStore(tmp_path / "lane0-cancel.db")
+    ingestor = Ingestor(
+        broker,
+        store,
+        ("US.NVDA",),
+        IngestionConfig(quote_every_s=0.0, account_every_s=0.0, bar_delay_s=5.0),
+        clock=clock,
+        regime_symbols=("US.SPY",),
+    )
+    risk = RiskEngine(store, DEFAULT_RISK_CONFIG)
+    executor = OrderExecutor(broker, store, DEFAULT_RISK_CONFIG, clock=clock)
+    lock = asyncio.Lock()
+
+    async def noop_runner(
+        role: AgentRole, prompt: str, tools: Sequence[SdkMcpTool[Any]]
+    ) -> AgentRun:
+        return AgentRun()
+
+    core = DroverCore(
+        store=store,
+        broker=broker,
+        ingestor=ingestor,
+        risk=risk,
+        executor=executor,
+        lane0=Lane0Runner(store, risk, executor),
+        detector=TriggerDetector(store, broker),
+        scheduler=ThreeLaneScheduler(
+            store,
+            broker,
+            risk,
+            executor,
+            noop_runner,
+            ingestor.tradable_symbols,
+            ingestor.regime_symbols,
+            clock=clock,
+            execution_lock=lock,
+        ),
+        execution_lock=lock,
+        clock=clock,
+    )
+    await core.startup()
+    buy_id = await broker.place_limit_order(
+        OrderRequest(
+            symbol="US.NVDA", side=OrderSide.BUY, qty=100, limit_price=141.0, ref="plan-1:1"
+        )
+    )
+    broker.fill(buy_id, 100, 141.0)
+    await ingestor.poll_account()
+    store.save_plan(
+        PlanUpdate(
+            symbol="US.NVDA",
+            stance=PlanStance.TARGET,
+            target_weight=0.10,
+            stop_price=140.0,
+            confidence=0.8,
+            thesis="Breakout.",
+            invalidation="Below 140.",
+            reason="Enter.",
+        ),
+        approved_weight=0.10,
+        updated_at=clock.now,
+    )
+    clock.now = clock.now + timedelta(seconds=5)
+    broker.set_quote(_quote("US.NVDA", 139.0, clock.now))
+
+    await _assert_cancel_keeps_save_lock(store, lock, core.tick)
+    active = store.plan("US.NVDA")
+    assert active is not None and active.stance is PlanStance.EXIT
+
+
+async def test_late_tick_halt_reuses_flatten_plan(tmp_path: Path) -> None:
+    """A halt triggered on a late tick stamps its flatten plan so later ticks reuse it."""
+    prior_at = datetime(2026, 11, 17, 5, 0, 5, tzinfo=UTC)
+    late_at = datetime(2026, 11, 17, 4, 59, 58, tzinfo=UTC)
+    clock = Clock(prior_at)
+    broker = FakeBroker(cash=1_000_000.0, clock=clock)
+    broker.set_quote(_quote("US.NVDA", 141.0, prior_at))
+    store = StateStore(tmp_path / "late-halt.db")
+    buy_id = await broker.place_limit_order(
+        OrderRequest(
+            symbol="US.NVDA", side=OrderSide.BUY, qty=100, limit_price=141.0, ref="plan-1:1"
+        )
+    )
+    broker.fill(buy_id, 100, 141.0)
+    ingestor = Ingestor(
+        broker,
+        store,
+        ("US.NVDA",),
+        IngestionConfig(quote_every_s=0.0, account_every_s=0.0),
+        clock=clock,
+        regime_symbols=(),
+    )
+    await ingestor.rebuild()
+    risk = RiskEngine(store, DEFAULT_RISK_CONFIG)
+    risk.update_risk_mode(at=prior_at)
+    lane0 = Lane0Runner(store, risk, OrderExecutor(broker, store, DEFAULT_RISK_CONFIG, clock=clock))
+
+    # Drop cash so the late tick crosses the 3.5% halt loss threshold.
+    store.publish_account(
+        [],
+        await broker.get_positions(),
+        CashBalance(
+            cash=900_000.0, buying_power=1_800_000.0, total_assets=914_100.0, market_value=14_100.0
+        ),
+        at=prior_at,
+    )
+    await lane0.on_tick(TickUpdate(at=late_at, quotes=(_quote("US.NVDA", 141.0, late_at),)))
+    first_plan = store.plan("US.NVDA")
+    assert first_plan is not None and first_plan.stance is PlanStance.EXIT
+
+    later_at = prior_at + timedelta(seconds=5)
+    clock.now = later_at
+    broker.set_quote(_quote("US.NVDA", 141.0, later_at))
+    store.upsert_quotes([_quote("US.NVDA", 141.0, later_at)], received_at=later_at)
+    await lane0.on_tick(TickUpdate(at=later_at, quotes=(_quote("US.NVDA", 141.0, later_at),)))
+
+    reused_plan = store.plan("US.NVDA")
+    assert reused_plan is not None
+    assert reused_plan.plan_id == first_plan.plan_id
+    assert len(store.plan_history("US.NVDA")) == 1
 
 
 async def test_cancelled_queued_apply_dropped(tmp_path: Path) -> None:

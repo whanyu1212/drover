@@ -7,6 +7,7 @@ from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from functools import partial
 from zoneinfo import ZoneInfo
 
 from drover.broker.base import (
@@ -32,6 +33,7 @@ from drover.core.models import (
     Urgency,
 )
 from drover.core.store import StateStore
+from drover.core.threading import finish_in_thread
 from drover.risk.config import DEFAULT_RISK_CONFIG, RiskConfig
 from drover.risk.engine import mark_equity
 from drover.risk.freshness import STALE_INPUTS_PREFIX, InputFreshness
@@ -187,7 +189,10 @@ class OrderExecutor:
             logger.warning("on-demand quote fetch failed for %s: %s", ", ".join(sorted(stale)), err)
             quotes = []
         if quotes:
-            await asyncio.to_thread(self._store.upsert_quotes, quotes, received_at=self._clock())
+            await finish_in_thread(
+                partial(self._store.upsert_quotes, quotes, received_at=self._clock()),
+                required=False,
+            )
         return await self.stale_quotes(symbols)
 
     async def stale_quotes(self, symbols: Collection[str]) -> dict[str, str]:
@@ -425,8 +430,9 @@ class OrderExecutor:
         done = flagged - still_exiting
         if done:
             logger.info("exit alerts resolved for %s", ", ".join(sorted(done)))
-            await asyncio.to_thread(
-                self._store.resolve_events, ActionKind.EXIT_BLOCKED.value, done, at=at
+            await finish_in_thread(
+                partial(self._store.resolve_events, ActionKind.EXIT_BLOCKED.value, done, at=at),
+                required=False,
             )
 
     async def _buy_block(
@@ -638,8 +644,10 @@ class OrderExecutor:
             updated_at=at,
             arrival_price=quote.last_price,
         )
-        await asyncio.to_thread(
-            self._store.record_submitted_order, submitted, seen_at=self._clock()
+        # A live broker order now exists; persist its record even if cancelled while queued.
+        await finish_in_thread(
+            partial(self._store.record_submitted_order, submitted, seen_at=self._clock()),
+            required=True,
         )
         self._exit_backoff.pop(plan.plan_id, None)
         if escalated:
@@ -706,16 +714,17 @@ class OrderExecutor:
         return actions, fills
 
     async def _record_action(self, action: OrderAction, *, at: datetime) -> None:
-        await asyncio.to_thread(
-            self._store.record_execution_event,
-            ExecutionEvent(
-                kind=action.kind.value,
-                symbol=action.symbol,
-                detail=action.detail,
-                order_id=action.order_id,
-                ref=action.ref,
-                at=at,
-            ),
+        event = ExecutionEvent(
+            kind=action.kind.value,
+            symbol=action.symbol,
+            detail=action.detail,
+            order_id=action.order_id,
+            ref=action.ref,
+            at=at,
+        )
+        await finish_in_thread(
+            partial(self._store.record_execution_event, event),
+            required=False,
         )
 
     async def _cancel_quietly(self, order_id: str) -> bool:
@@ -743,7 +752,10 @@ class OrderExecutor:
         never placed them, so the entry is dropped.
         """
         for ref, (price, since) in list(self._unknown_arrival.items()):
-            found = await asyncio.to_thread(self._store.set_arrival_price, ref, price)
+            found = await finish_in_thread(
+                partial(self._store.set_arrival_price, ref, price),
+                required=False,
+            )
             if found or at - since > _UNKNOWN_ARRIVAL_TTL:
                 del self._unknown_arrival[ref]
 
@@ -753,13 +765,16 @@ class OrderExecutor:
         cash = await self._broker.get_cash()
         # Only orders since `since` are listed, so this is not a full account sync. Stamped
         # when the broker answered, like ingestion's polls, not with the pass's start `at`.
-        fills = await asyncio.to_thread(
-            self._store.publish_account,
-            orders,
-            positions,
-            cash,
-            at=self._clock(),
-            complete=False,
+        fills = await finish_in_thread(
+            partial(
+                self._store.publish_account,
+                orders,
+                positions,
+                cash,
+                at=self._clock(),
+                complete=False,
+            ),
+            required=False,
         )
         self._unknown_since.clear()
         await self._backfill_unknown_arrivals(at=at)
@@ -824,10 +839,8 @@ async def raise_alert(
     if (symbol, detail) in open_alerts:
         return
     logger.error("%s for %s: %s", kind.value, symbol, detail)
-    await asyncio.to_thread(
-        store.record_execution_event,
-        ExecutionEvent(kind=kind.value, symbol=symbol, detail=detail, at=at),
-    )
+    event = ExecutionEvent(kind=kind.value, symbol=symbol, detail=detail, at=at)
+    await finish_in_thread(partial(store.record_execution_event, event), required=False)
 
 
 def _plan_priority(

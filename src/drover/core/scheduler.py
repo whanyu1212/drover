@@ -2,9 +2,7 @@
 
 import asyncio
 import contextlib
-import contextvars
 import logging
-import threading
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
@@ -44,6 +42,7 @@ from drover.core.models import (
     Urgency,
 )
 from drover.core.store import StateStore
+from drover.core.threading import finish_in_thread
 from drover.core.triggers import DEFAULT_TRIGGER_CONFIG, TriggerConfig, TriggerDetector
 from drover.execution.executor import OrderExecutor
 from drover.execution.reflex import Lane0Runner, record_fill_triggers
@@ -97,7 +96,9 @@ async def _lane_activity(
     operation: str,
     clock: Callable[[], datetime],
 ) -> AsyncGenerator[None]:
-    await asyncio.to_thread(store.record_lane_activity, lane, operation, "running", clock())
+    await finish_in_thread(
+        lambda: store.record_lane_activity(lane, operation, "running", clock()), required=False
+    )
     status: Literal["idle", "failed", "cancelled"] = "idle"
     try:
         yield
@@ -108,60 +109,9 @@ async def _lane_activity(
         status = "failed"
         raise
     finally:
-        await asyncio.to_thread(store.record_lane_activity, lane, operation, status, clock())
-
-
-async def _finish_in_thread[T](work: Callable[[], T], *, required: bool) -> T:
-    """Run `work` in a worker thread and, once it has started, wait for it even if cancelled.
-
-    A cancelled `asyncio.to_thread` returns at once while its thread keeps running, so a caller
-    holding a lock around the call would release it before the worker's writes land. Here a
-    cancellation is re-raised only after a started worker is done. A worker still queued behind
-    a busy executor is dropped on cancellation, unless `required`, when it is waited for too.
-    """
-    start_gate = threading.Lock()
-    started = False
-    dropped = False
-
-    def gated_work() -> T:
-        nonlocal started
-        with start_gate:
-            if dropped:
-                # Nobody sees this: the dropped worker's future is already cancelled.
-                raise RuntimeError("worker dropped before it started")
-            started = True
-        return work()
-
-    # An executor future rather than a task: loop shutdown cancels every task, and a required
-    # write has to outlive that too.
-    worker = asyncio.get_running_loop().run_in_executor(
-        None, contextvars.copy_context().run, gated_work
-    )
-    cancellation: asyncio.CancelledError | None = None
-    while not worker.done():
-        try:
-            # Unlike awaiting the worker, `wait` leaves it running when this task is cancelled.
-            await asyncio.wait([worker])
-        except asyncio.CancelledError as err:
-            cancellation = err
-            if required:
-                continue
-            with start_gate:
-                dropped = not started
-            # A worker that already failed without starting falls through to be reported.
-            if dropped and worker.cancel():
-                raise
-    failure = None if worker.cancelled() else worker.exception()
-    if worker.cancelled() or isinstance(failure, asyncio.CancelledError):
-        # Callers take a cancellation raised from here to mean the work is done, so one that
-        # came from the executor or from the work itself must not look like it.
-        raise RuntimeError(f"{work} was cancelled before it finished") from failure
-    if cancellation is None:
-        return worker.result()
-    if failure is not None:
-        logger.error("%s failed while its caller was being cancelled", work, exc_info=failure)
-        raise cancellation from failure
-    raise cancellation
+        await finish_in_thread(
+            lambda: store.record_lane_activity(lane, operation, status, clock()), required=False
+        )
 
 
 def qoder_decision_runner(qoder_token: str) -> DecisionRunner:
@@ -455,12 +405,15 @@ class ThreeLaneScheduler:
             invalidation="Pre-close overnight gate.",
             reason=reason,
         )
-        await asyncio.to_thread(
-            self._store.save_plan,
-            exit_plan,
-            approved_weight=0.0,
-            updated_at=at,
-            config_hash=cfg_hash,
+        # Runs under the execution lock: a cancelled wait must not release it mid-write.
+        await finish_in_thread(
+            lambda: self._store.save_plan(
+                exit_plan,
+                approved_weight=0.0,
+                updated_at=at,
+                config_hash=cfg_hash,
+            ),
+            required=False,
         )
 
     async def _process_lane1(self, lane1: list[PendingTrigger], *, at: datetime) -> bool:
@@ -702,8 +655,10 @@ class ThreeLaneScheduler:
             tradable = set(self._tradable_symbols_fn()) | held_syms
             if symbol in tradable or any(o.symbol == symbol for o in open_orders):
                 return False
-            await asyncio.to_thread(self._store.remove_plan, symbol)
-            await asyncio.to_thread(self._store.consume_triggers, trigger_ids)
+            await finish_in_thread(lambda: self._store.remove_plan(symbol), required=False)
+            await finish_in_thread(
+                lambda: self._store.consume_triggers(trigger_ids), required=False
+            )
             return True
 
     def _pick_ready_symbol(
@@ -1089,7 +1044,7 @@ class ThreeLaneScheduler:
                 "requires hold_overnight=True"
             )
         # Runs under the execution lock: a cancelled wait must not release it mid-evaluation.
-        evaluation = await _finish_in_thread(
+        evaluation = await finish_in_thread(
             lambda: self._risk.evaluate_plan(
                 update,
                 tradable_symbols=tradable,
@@ -1414,7 +1369,7 @@ class DroverCore:
 
     async def _record_final_status(self, status: Literal["stopped", "failed"]) -> None:
         at = self._clock()
-        await _finish_in_thread(lambda: self._store.runtime_status(status, at), required=True)
+        await finish_in_thread(lambda: self._store.runtime_status(status, at), required=True)
 
     async def _run(self, stop: asyncio.Event) -> None:
         """Run ingestion/risk, news, session handling, and agent scheduling concurrently."""
@@ -1442,7 +1397,7 @@ class DroverCore:
                 continue
         try:
             halted_at = self._clock()
-            await _finish_in_thread(
+            await finish_in_thread(
                 lambda: self._risk.update_risk_mode(
                     at=halted_at, force_halt=True, forced_reason="broker_auth_failure"
                 ),
@@ -1594,7 +1549,9 @@ class DroverCore:
                 cash = await asyncio.to_thread(self._store.cash)
                 last_pt = await asyncio.to_thread(self._store.last_equity_time)
                 if cash is not None and last_pt != at:
-                    await asyncio.to_thread(self._store.save_cash, cash, at, snapshot=True)
+                    await finish_in_thread(
+                        lambda: self._store.save_cash(cash, at, snapshot=True), required=False
+                    )
                 await self._write_session_report(at)
             await self._ingestor.poll_daily_bars()
             await asyncio.to_thread(self._store.record_session_event, "session_close", at)
@@ -1612,7 +1569,9 @@ class DroverCore:
             report = await asyncio.to_thread(session_report, self._store, at)
             if report is None:
                 return
-            await asyncio.to_thread(self._store.save_session_report, report, generated_at=at)
+            await finish_in_thread(
+                lambda: self._store.save_session_report(report, generated_at=at), required=False
+            )
         except Exception:
             # Building or saving the report must never block close housekeeping or stop the
             # core; the failure is logged in full.

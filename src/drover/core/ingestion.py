@@ -15,6 +15,7 @@ import logging
 from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from time import monotonic
 
 from drover.broker.base import BrokerAdapter, BrokerAuthError, BrokerError
@@ -22,6 +23,7 @@ from drover.core import market_calendar
 from drover.core.market_calendar import NEW_YORK
 from drover.core.models import Bar, BarInterval, Fill, Quote
 from drover.core.store import StateStore
+from drover.core.threading import finish_in_thread
 
 logger = logging.getLogger(__name__)
 
@@ -249,13 +251,16 @@ class Ingestor:
             positions = await self._broker.get_positions()
             cash = await self._broker.get_cash()
             received_at = self._clock()
-            fills = await asyncio.to_thread(
-                self._store.publish_account,
-                orders,
-                positions,
-                cash,
-                at=received_at,
-                equity_every=_EQUITY_EVERY,
+            fills = await finish_in_thread(
+                partial(
+                    self._store.publish_account,
+                    orders,
+                    positions,
+                    cash,
+                    at=received_at,
+                    equity_every=_EQUITY_EVERY,
+                ),
+                required=False,
             )
             logger.info(
                 "account_refresh received_at=%s duration_ms=%.3f",
