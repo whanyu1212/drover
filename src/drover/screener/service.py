@@ -5,6 +5,7 @@ import contextlib
 import logging
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any, Literal
 
 from qoder_agent_sdk import SdkMcpTool
@@ -31,6 +32,7 @@ from drover.core.models import (
     WatchlistSubmission,
 )
 from drover.core.store import StateStore
+from drover.core.threading import finish_in_thread
 from drover.core.triggers import TriggerDetector
 from drover.screener.config import DEFAULT_SCREENER_CONFIG, ScreenerConfig
 from drover.screener.ranker import (
@@ -375,11 +377,14 @@ class DiscoveryService:
                 config=self._config,
                 fallback_candidates=quant_candidates,
             )
-            await asyncio.to_thread(
-                self._store.replace_watchlist,
-                final_entries,
-                updated_at=commit_at,
-                screen_id=screen_id,
+            await finish_in_thread(
+                partial(
+                    self._store.replace_watchlist,
+                    final_entries,
+                    updated_at=commit_at,
+                    screen_id=screen_id,
+                ),
+                required=False,
             )
             self._ingestor.set_watchlist([entry.symbol for entry in final_entries])
 
@@ -387,11 +392,13 @@ class DiscoveryService:
             active_tradable = set(self._ingestor.tradable_symbols()) | pinned
             dropped_syms = (prior_syms | {p.symbol for p in plans}) - active_tradable
             for sym in sorted(dropped_syms):
-                await asyncio.to_thread(self._store.remove_plan, sym)
+                await finish_in_thread(partial(self._store.remove_plan, sym), required=False)
                 pending = await asyncio.to_thread(self._store.pending_triggers, sym)
                 ids = [t.trigger_id for t in pending if t.trigger_id is not None]
                 if ids:
-                    await asyncio.to_thread(self._store.consume_triggers, ids)
+                    await finish_in_thread(
+                        partial(self._store.consume_triggers, ids), required=False
+                    )
             return final_entries, prior_syms
 
     async def _record_run(

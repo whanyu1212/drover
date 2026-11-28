@@ -258,6 +258,42 @@ def test_late_tick_keeps_halt(store: StateStore, halt_at: datetime, late_tick_at
     assert following.updated_at == halt_at + timedelta(seconds=30)
 
 
+@pytest.mark.parametrize("case", ["forced", "day_loss", "missing_halted_at"])
+def test_late_tick_does_not_backdate_halted_at(store: StateStore, case: str) -> None:
+    """A halt triggered or updated on a tick older than stored risk state keeps updated_at."""
+    prior_at = datetime(2026, 11, 17, 5, 0, 5, tzinfo=UTC)
+    late_at = datetime(2026, 11, 17, 4, 59, 58, tzinfo=UTC)
+    engine = RiskEngine(store)
+    engine.update_risk_mode(at=prior_at)
+
+    if case == "day_loss":
+        store.publish_account(
+            [],
+            [],
+            CashBalance(cash=950_000, buying_power=1_900_000, total_assets=950_000, market_value=0),
+            at=prior_at,
+        )
+    elif case == "missing_halted_at":
+        store.save_risk_state(
+            RiskStateSnapshot(
+                mode=PortfolioRiskMode.HALTED,
+                day_start_equity=1_000_000,
+                session_peak_equity=1_000_000,
+                updated_at=prior_at,
+                halted_at=None,
+            )
+        )
+
+    halted, _ = engine.update_risk_mode(at=late_at, force_halt=(case == "forced"))
+    following, _ = engine.update_risk_mode(at=prior_at + timedelta(seconds=30))
+
+    assert halted.mode is PortfolioRiskMode.HALTED
+    assert halted.updated_at == prior_at
+    assert halted.halted_at == prior_at
+    assert following.mode is PortfolioRiskMode.HALTED
+    assert following.halted_at == prior_at
+
+
 def test_clamps_symbol_and_gross_weights_across_pending_plans(store: StateStore) -> None:
     cfg = RiskConfig(max_symbol_weight=0.15, max_gross_exposure=0.25)
     engine = RiskEngine(store, cfg)
